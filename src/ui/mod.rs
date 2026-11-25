@@ -277,32 +277,17 @@ pub(crate) fn describe(widget: &impl IsA<gtk4::Widget>, text: &str) {
         .update_property(&[gtk4::accessible::Property::Label(text)]);
 }
 
-pub(crate) fn page_heading(title: &str, subtitle: &str) -> gtk4::Box {
-    let head = vbox(4);
-    head.add_css_class("na-page-head");
-    let title = label(&["na-page-title"], title);
-    title.set_xalign(0.0);
-    let subtitle = label(&["na-page-subtitle"], subtitle);
-    subtitle.set_xalign(0.0);
-    subtitle.set_wrap(true);
-    head.append(&title);
-    head.append(&subtitle);
-    head
-}
-
-pub(crate) fn empty_state(icon: &str, title: &str, detail: &str) -> gtk4::Box {
+pub(crate) fn empty_state(icon: &str, detail: &str) -> gtk4::Box {
     let state = vbox(8);
     state.add_css_class("na-empty-state");
     state.set_vexpand(true);
     state.set_valign(gtk4::Align::Center);
     let glyph = label(&["na-empty-icon"], icon);
-    let title = label(&["na-empty-title"], title);
     let detail = label(&["na-empty-detail"], detail);
     detail.set_wrap(true);
     detail.set_justify(gtk4::Justification::Center);
     detail.set_max_width_chars(44);
     state.append(&glyph);
-    state.append(&title);
     state.append(&detail);
     state
 }

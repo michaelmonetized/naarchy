@@ -20,8 +20,7 @@ impl ShelfPage {
         root.set_css_classes(&["na-panel-pad"]);
 
         let head = super::hbox(8);
-        let heading = super::page_heading("Inbox", "Drop it here. Pick it up anywhere.");
-        heading.set_hexpand(true);
+        head.set_halign(gtk4::Align::End);
         let clear_btn = Button::with_label("Clear inbox");
         clear_btn.set_css_classes(&["na-btn", "ghost"]);
         {
@@ -35,7 +34,6 @@ impl ShelfPage {
             &clear_btn,
             "Clear unpinned items; original files stay in place",
         );
-        head.append(&heading);
         head.append(&clear_btn);
         root.append(&head);
 
@@ -55,7 +53,7 @@ impl ShelfPage {
         scroll.set_child(Some(&grid));
         root.append(&scroll);
 
-        let empty = super::empty_state(g::INBOX, "Your temporary landing place", "Drop files, images or text onto the island. Drag them into another app whenever you need them.");
+        let empty = super::empty_state(g::INBOX, "Drop files, images or text onto the island.");
         root.append(&empty);
         let count = label(
             &["na-mute"],

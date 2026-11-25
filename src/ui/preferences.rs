@@ -65,10 +65,6 @@ pub fn show(app: &gtk4::Application) {
     root.set_margin_bottom(20);
     root.set_margin_start(24);
     root.set_margin_end(24);
-    root.append(&super::page_heading(
-        "Your island, your way",
-        "Small details that make it feel like home.",
-    ));
 
     let scroll = gtk4::ScrolledWindow::new();
     scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
@@ -80,7 +76,6 @@ pub fn show(app: &gtk4::Application) {
     root.append(&scroll);
     let mut preferences = Vec::new();
 
-    section(&form, "Appearance");
     let theme = DropDown::from_strings(&["Follow desktop", "Dark", "Light"]);
     theme.set_selected(match cfg.appearance.theme.as_str() {
         "dark" => 1,
@@ -149,7 +144,6 @@ pub fn show(app: &gtk4::Application) {
         cfg.clock.show_in_pill,
     );
 
-    section(&form, "Interaction");
     switch(
         &form,
         &mut preferences,
@@ -195,7 +189,6 @@ pub fn show(app: &gtk4::Application) {
         cfg.behavior.hide_fullscreen,
     );
 
-    section(&form, "Features");
     let restart = label(
         &["na-dim"],
         "Changes to connected services take effect after restarting Naarchy.",
@@ -265,7 +258,6 @@ pub fn show(app: &gtk4::Application) {
         1.0,
     );
 
-    section(&form, "Calendar & privacy");
     let feeds_label = label(&["na-title"], "Calendar feed URLs");
     feeds_label.set_xalign(0.0);
     form.append(&feeds_label);
@@ -367,14 +359,6 @@ pub fn show(app: &gtk4::Application) {
     });
     WINDOW.with(|window| *window.borrow_mut() = Some(win.clone()));
     win.present();
-}
-
-fn section(form: &gtk4::Box, text: &str) {
-    let title = label(&["na-widget-heading"], text);
-    title.set_xalign(0.0);
-    title.set_margin_top(14);
-    title.set_margin_bottom(2);
-    form.append(&title);
 }
 
 fn row(form: &gtk4::Box, title: &str, detail: &str, control: &impl IsA<gtk4::Widget>) {

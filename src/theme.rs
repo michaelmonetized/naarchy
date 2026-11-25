@@ -284,26 +284,13 @@ window.naarchy box.na-drop-veil {{
 }}
 
 .na-widget {{
-  border-radius: 22px;
-  padding: 18px;
-  background-color: {glass};
-  border: 1px solid {border};
-  box-shadow: inset 0 1px 0 rgba(255,255,255,0.05);
+  padding: 8px;
 }}
 .na-widget-item {{
-  border-radius: 18px;
   padding: 16px 10px 12px 10px;
-  background-color: {glass};
-  border: 1px solid {border};
-  transition: background-color 160ms {ease}, border-color 160ms {ease}, transform 160ms {ease};
 }}
-.na-widget-item:hover {{
-  background-color: {glass_2};
-}}
-.na-widget-item.na-on {{
-  background-color: rgba({accent_rgb},0.16);
-  border-color: rgba({accent_rgb},0.45);
-}}
+.na-widget-item:hover .na-dim {{ color: {fg}; }}
+.na-widget-item.na-on .na-widget-glyph {{ color: {accent}; }}
 .na-widget-item.na-on .na-dim {{ color: {fg}; }}
 .na-widget-glyph {{
   font-family: "{icon_font}";
@@ -334,7 +321,6 @@ window.naarchy box.na-drop-veil {{
 .na-tab.active {{ background-color: {accent}; color: #0d0e12; }}
 
 .na-panel-pad {{ padding: 8px 6px 4px 6px; }}
-.na-page-head {{ margin-bottom: 8px; }}
 window.naarchy.na-preferences {{ background-color: {bg2}; }}
 .na-preference-title {{ color: {fg}; font-size: 13px; font-weight: 600; }}
 .na-preferences switch {{ background-color: {glass_3}; border-radius: 999px; }}
@@ -342,16 +328,11 @@ window.naarchy.na-preferences {{ background-color: {bg2}; }}
 .na-preferences switch slider {{ background-color: {fg}; border-radius: 999px; }}
 .na-preferences dropdown button, .na-preferences spinbutton {{ background-color: {glass}; color: {fg}; border-radius: 10px; border: 1px solid {border}; padding: 4px 8px; }}
 textview.na-entry text {{ color: {fg}; background-color: transparent; }}
-.na-page-title {{ font-size: 22px; font-weight: 800; letter-spacing: -0.6px; color: {fg}; }}
-.na-page-subtitle {{ font-size: 12px; color: {fg_dim}; }}
-.na-widget-heading {{ font-size: 11px; font-weight: 700; letter-spacing: 0.5px; color: {fg_dim}; }}
-.na-empty-state {{ padding: 24px 16px; border-radius: 22px; background-color: {glass}; border: 1px dashed {border}; }}
+.na-empty-state {{ padding: 24px 16px; }}
 .na-empty-icon {{ font-family: "{icon_font}"; font-size: 30px; color: {accent}; margin-bottom: 6px; }}
-.na-empty-title {{ font-size: 17px; font-weight: 700; color: {fg}; }}
 .na-empty-detail {{ font-size: 12px; color: {fg_dim}; }}
 .na-feedback {{ font-size: 11px; color: {accent}; }}
 .na-dock-label {{ font-size: 11px; font-weight: 600; color: {fg_dim}; }}
-.na-widget-description {{ font-size: 11px; color: {fg_dim}; }}
 button:disabled {{ opacity: 0.42; }}
 button:focus-visible, entry:focus-within, row:focus-visible, flowboxchild:focus-visible, drawingarea:focus-visible {{
   outline: 2px solid {accent};
@@ -463,15 +444,11 @@ button:focus-visible, entry:focus-within, row:focus-visible, flowboxchild:focus-
   background-color: rgba({accent_rgb},0.16);
 }}
 .na-shelf-tile {{
-  border-radius: 18px;
   padding: 10px 8px 8px 8px;
-  background-color: {glass};
-  border: 1px solid {border};
-  transition: background-color 160ms {ease}, border-color 160ms {ease}, transform 160ms {ease};
+  transition: background-color 160ms {ease};
 }}
 .na-shelf-tile:hover {{
   background-color: {glass_2};
-  border-color: rgba({accent_rgb},0.45);
 }}
 .na-shelf-thumb {{
   border-radius: 12px;
@@ -485,14 +462,12 @@ button:focus-visible, entry:focus-within, row:focus-visible, flowboxchild:focus-
 }}
 
 .na-clip-row {{
-  border-radius: 14px;
   padding: 10px 12px;
   margin: 2px 0;
-  background-color: {glass};
-  border: 1px solid {border};
-  transition: background-color 140ms {ease}, border-color 140ms {ease}, transform 140ms {ease};
+  background-color: transparent;
+  transition: background-color 140ms {ease};
 }}
-.na-clip-row:hover {{ background-color: {glass_2}; border-color: rgba({accent_rgb}, 0.22); }}
+.na-clip-row:hover {{ background-color: {glass_2}; }}
 .na-clip-preview {{
   font-size: 13px;
   font-weight: 500;
@@ -544,10 +519,7 @@ button:focus-visible, entry:focus-within, row:focus-visible, flowboxchild:focus-
   color: {accent};
 }}
 .na-cal-row {{
-  border-radius: 12px;
   padding: 8px 10px;
-  background-color: {glass};
-  border-left: 3px solid {accent};
 }}
 .na-cal-time {{
   font-feature-settings: "tnum";

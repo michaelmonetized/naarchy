@@ -35,12 +35,7 @@ impl HomePage {
         let root = vbox(12);
         root.set_css_classes(&["na-panel-pad"]);
         let head = super::hbox(12);
-        let heading = super::page_heading(
-            "Make room for your day",
-            "Your essentials, a little closer.",
-        );
-        heading.set_hexpand(true);
-        head.append(&heading);
+        head.set_halign(gtk4::Align::End);
         let customize = gtk4::Button::with_label("Customize");
         customize.set_css_classes(&["na-btn", "ghost"]);
         customize.set_valign(gtk4::Align::Center);
@@ -61,7 +56,7 @@ impl HomePage {
         grid.set_hexpand(true);
         grid.set_vexpand(true);
         root.append(&grid);
-        let empty = super::empty_state(super::g::GRID, "A space that's yours", "Choose Customize to add a timer, your music or a clock. Keep the things you use close.");
+        let empty = super::empty_state(super::g::GRID, "Choose Customize to add widgets.");
         root.append(&empty);
 
         let mut slots = Vec::new();
@@ -70,17 +65,6 @@ impl HomePage {
             slot_box.set_css_classes(&["na-widget"]);
             slot_box.set_hexpand(true);
             slot_box.set_vexpand(true);
-
-            let heading = label(
-                &["na-widget-heading"],
-                match kind {
-                    WidgetKind::Timer => "FOCUS TIMER",
-                    WidgetKind::Media => "NOW PLAYING",
-                    WidgetKind::Clock => "LOCAL TIME",
-                },
-            );
-            heading.set_xalign(0.0);
-            slot_box.append(&heading);
 
             let body = vbox(4);
             body.set_hexpand(true);

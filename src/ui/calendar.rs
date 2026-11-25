@@ -60,9 +60,6 @@ impl CalendarPage {
 
         let right = super::vbox(8);
         right.set_hexpand(true);
-        let today_h = label(&["na-title"], "TODAY");
-        today_h.set_xalign(0.0);
-        right.append(&today_h);
 
         let next = label(&["na-cal-next", "na-tier1"], "");
         next.set_wrap(true);

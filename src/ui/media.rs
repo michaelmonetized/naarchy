@@ -95,16 +95,6 @@ impl MediaPage {
         let cliamp_btn = launch_btn("cliamp", "Open cliamp");
         spotify_btn.connect_clicked(|_| crate::util::launch_spotify());
         cliamp_btn.connect_clicked(|_| crate::util::launch_cliamp());
-        let empty_title = label(&["na-empty-title"], "Set the mood");
-        empty_title.set_xalign(0.0);
-        let empty_detail = label(
-            &["na-dim"],
-            "Play something in your favorite app.\nYour music controls will appear here.",
-        );
-        empty_detail.set_xalign(0.0);
-        empty_detail.set_wrap(true);
-        launch_row.append(&empty_title);
-        launch_row.append(&empty_detail);
         let launch_buttons = hbox(8);
         launch_buttons.append(&spotify_btn);
         launch_buttons.append(&cliamp_btn);

@@ -17,11 +17,6 @@ impl DrawerPage {
         let root = vbox(10);
         root.set_css_classes(&["na-panel-pad"]);
 
-        root.append(&super::page_heading(
-            "Make it yours",
-            "Choose what lives on Home. Change your mind anytime.",
-        ));
-
         let grid = FlowBox::new();
         grid.set_max_children_per_line(4);
         grid.set_min_children_per_line(2);
@@ -54,17 +49,6 @@ impl DrawerPage {
             mark.set_css_classes(&["na-glyph", "na-mute"]);
             item.append(&icon);
             item.append(&name);
-            let detail = label(
-                &["na-widget-description"],
-                match kind {
-                    WidgetKind::Media => "Your music, in reach",
-                    WidgetKind::Timer => "Find your focus",
-                    WidgetKind::Clock => "A moment of clarity",
-                },
-            );
-            detail.set_wrap(true);
-            detail.set_justify(gtk4::Justification::Center);
-            item.append(&detail);
             item.append(&mark);
             if store.has(kind) {
                 item.add_css_class("na-on");

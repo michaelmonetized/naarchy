@@ -22,10 +22,6 @@ impl ClipPage {
     pub fn build(shared: &Rc<Shared>) -> Self {
         let root = super::vbox(10);
         root.set_css_classes(&["na-panel-pad"]);
-        root.append(&super::page_heading(
-            "Clipboard",
-            "A little memory for everything you copy.",
-        ));
 
         let head = super::hbox(8);
         let search = Entry::new();
@@ -62,11 +58,7 @@ impl ClipPage {
         scroll.set_child(Some(&list));
         root.append(&scroll);
 
-        let empty = super::empty_state(
-            g::CLIP,
-            "Ready when you copy",
-            "Copy text or an image in any app. Your recent clips will be waiting here.",
-        );
+        let empty = super::empty_state(g::CLIP, "Copy text or an image to add it here.");
         root.append(&empty);
         let status = label(&["na-mute"], "Enter to copy · Right-click for more");
         status.set_xalign(0.0);
