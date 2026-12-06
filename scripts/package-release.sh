@@ -10,9 +10,11 @@ repo="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 python3 - "$repo" "$@" <<'PY'
 import hashlib
 import json
+import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -20,7 +22,19 @@ import tempfile
 import tomllib
 
 repo = pathlib.Path(sys.argv[1])
-arm, x86 = (pathlib.Path(p).resolve(strict=True) for p in sys.argv[2:4])
+def validate_binary(raw_path):
+    raw = pathlib.Path(raw_path)
+    try:
+        st = os.lstat(raw)
+    except OSError as exc:
+        raise SystemExit(f'Invalid binary path {raw_path}: {exc}') from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f'Binary must be a regular non-symlink file: {raw_path}')
+    if (st.st_mode & 0o111) == 0:
+        raise SystemExit(f'Binary must be executable: {raw_path}')
+    return raw.resolve(strict=True)
+
+arm, x86 = (validate_binary(p) for p in sys.argv[2:4])
 out = pathlib.Path(sys.argv[4]).resolve()
 ref = sys.argv[5]
 def git(*args):
@@ -38,7 +52,7 @@ with tempfile.TemporaryDirectory(prefix='naarchy-package-') as tmp:
     tmp = pathlib.Path(tmp)
     source = out / f'naarchy-{version}-src.tar.gz'
     with source.open('wb') as dest:
-        subprocess.run(['git', 'archive', '--format=tar.gz',
+        subprocess.run(['git', '-c', 'tar.umask=0022', 'archive', '--format=tar.gz',
                         f'--prefix=naarchy-{version}/', commit],
                        cwd=repo, stdout=dest, check=True)
     with tarfile.open(source) as archive:
@@ -72,8 +86,21 @@ with tempfile.TemporaryDirectory(prefix='naarchy-package-') as tmp:
             'target': target, 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
         }, indent=2) + '\n')
         archive_path = out / f'{package.name}.tar.gz'
+        executables = {f'{package.name}/bin/naarchy', f'{package.name}/scripts/install.sh'}
+        def normalize_member(info, _execs=executables):
+            if not (info.isdir() or info.isreg()):
+                raise SystemExit(f'Refusing non-regular archive entry: {info.name}')
+            info.uid = 0
+            info.gid = 0
+            info.uname = 'root'
+            info.gname = 'root'
+            if info.isdir() or info.name in _execs:
+                info.mode = 0o755
+            else:
+                info.mode = 0o644
+            return info
         with tarfile.open(archive_path, 'w:gz') as archive:
-            archive.add(package, arcname=package.name)
+            archive.add(package, arcname=package.name, filter=normalize_member)
         names.append(archive_path.name)
     checksums = ''.join(hashlib.sha256((out / name).read_bytes()).hexdigest()
                         + '  ' + name + '\n' for name in sorted(names))

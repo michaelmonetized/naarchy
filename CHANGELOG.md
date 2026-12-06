@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.3
 
 - **Install and first-run reliability:**
   - `contrib/hyprland.conf` and `naarchy install-binds` now share a single source
@@ -47,10 +47,12 @@
     flags with exit `2`), added `wpctl` fallback for `mic` detection, and checked
     sysfs backlight before spawning `brightnessctl`.
   - Added a **Plugins** toggle (`features.plugins`) in native Preferences,
-    `Escape`-to-close, `set_accepts_tab(false)` on calendar feeds, GTK4
-    `LabelledBy`/`DescribedBy` relations, status `announce()`, focus rings for
-    switches/spinbuttons/textviews, and GTK animation-setting sync for reduced
-    motion.
+    along with `Escape`-to-close, `set_accepts_tab(false)` on calendar feeds,
+    Preferences GTK4 `LabelledBy`/`DescribedBy` relations, **Open config**
+    accessible description, and Preferences status `announce()`.
+  - Added visible focus rings for switches, spin buttons, and text views, and
+    aligned reduced-motion CSS and drop-overlay transitions with GTK's
+    `gtk-enable-animations` setting (on startup and config/theme reload).
 - **Documentation:**
   - Rewrote [README.md](README.md) with a quickstart (prebuilt binaries, source
     build, start/verify flow, keyboard shortcuts), screenshots, and aligned

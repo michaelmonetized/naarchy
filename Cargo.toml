@@ -1,9 +1,9 @@
 [package]
 name = "naarchy"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 rust-version = "1.92"
-description = "A free, open-source Linux dynamic island / notch for Hyprland, Omarchy, and Wayland — file shelf, clipboard, media, timer, calendar, HUDs, and plugins."
+description = "A free, open-source Linux dynamic island / notch for Hyprland, Omarchy, and Wayland — file shelf, clipboard, timer, media, calendar, notifications, HUDs, and plugins."
 license = "MIT"
 repository = "https://github.com/michaelmonetized/naarchy"
 readme = "README.md"

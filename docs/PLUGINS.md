@@ -60,7 +60,7 @@ are ignored.
 **Naarchy → plugin (stdin).** One line, then nothing:
 
 ```json
-{"type":"hello","api":1,"naarchy":"0.5.2","plugin":"t3-live"}
+{"type":"hello","api":1,"naarchy":"0.5.3","plugin":"t3-live"}
 ```
 
 When stdin reaches end of file, Naarchy has gone away: **exit**. Naarchy also
@@ -146,7 +146,7 @@ Test it without the daemon: `naarchy plugin install ./my-plugin && naarchy plugi
 
 ## Bundled example: T3 Code live activities
 
-[`contrib/plugins/t3-live`](../contrib/plugins/t3-live/README.md) shows active
+[`contrib/plugins/t3-live`](../contrib/plugins/t3-live/README.md) (included in the release source archive and git repository) shows active
 T3 Code agent threads (project, status, elapsed) from T3 Code's MCP server.
 
 ```bash

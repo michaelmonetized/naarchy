@@ -39,7 +39,7 @@ Optional packages:
 
 ## Start with your session
 
-Choose one autostart method. The systemd unit is recommended for source installs.
+Choose one autostart method. The systemd unit is recommended for prebuilt binary and source installs.
 
 For `scripts/install.sh` installs, `~/.config/systemd/user/naarchy.service` already points at the installed binary. For `cargo install`, generate a unit with the correct executable path:
 
@@ -134,7 +134,7 @@ above. Do not assume an AUR package or a release tag exists.
 
 ## Update or remove
 
-Update your source checkout, rebuild (`cargo build --release --locked && bash scripts/install.sh`, or `cargo install --path . --locked`), and restart with `systemctl --user restart naarchy.service`. Keep your configuration and data unless you intentionally want to remove them.
+For a prebuilt binary install, download the new release archive and `SHA256SUMS`, verify the checksum, unpack, re-run `bash scripts/install.sh`, and reload/restart with `systemctl --user daemon-reload && systemctl --user restart naarchy.service`. For a source checkout, update and rebuild (`cargo build --release --locked && bash scripts/install.sh`, or `cargo install --path . --locked`), then run `systemctl --user daemon-reload && systemctl --user restart naarchy.service`. Keep your configuration and data unless you intentionally want to remove them.
 
 If you are upgrading an existing installation (`scripts/install.sh` or `cargo install`):
 - Refresh `~/.config/systemd/user/naarchy.service` (re-run `bash scripts/install.sh`, or regenerate from `contrib/naarchy.service` for `cargo install`) to pick up `Restart=on-failure` and restart rate limits.
@@ -149,9 +149,10 @@ cargo uninstall naarchy
 ```
 
 For an installation made with `scripts/install.sh`, stop the service, then remove
-`~/.local/bin/naarchy`, `~/.local/share/applications/naarchy.desktop`, and
-`~/.local/share/icons/hicolor/scalable/apps/app.naarchy.Naarchy.svg` instead of
-running `cargo uninstall`. Adjust these paths if you set a different `PREFIX`.
+`~/.local/bin/naarchy`, `~/.local/share/applications/naarchy.desktop`,
+`~/.local/share/icons/hicolor/scalable/apps/app.naarchy.Naarchy.svg`, and
+`~/.config/systemd/user/naarchy.service` instead of running `cargo uninstall`.
+Adjust these paths if you set a different `PREFIX` or `XDG_CONFIG_HOME`.
 
 Remove the user unit or desktop autostart entry you installed, then reload
 systemd with `systemctl --user daemon-reload`. The [configuration guide](CONFIG.md#files-naarchy-owns)
