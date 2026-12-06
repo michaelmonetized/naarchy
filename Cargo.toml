@@ -3,12 +3,12 @@ name = "naarchy"
 version = "0.5.2"
 edition = "2021"
 rust-version = "1.92"
-description = "A free, open-source notch / dynamic-island layer for Omarchy & Hyprland — file shelf, clipboard, media, HUDs."
+description = "A free, open-source Linux dynamic island / notch for Hyprland, Omarchy, and Wayland — file shelf, clipboard, media, timer, calendar, HUDs, and plugins."
 license = "MIT"
 repository = "https://github.com/michaelmonetized/naarchy"
 readme = "README.md"
 categories = ["gui", "multimedia"]
-keywords = ["notch", "hyprland", "wayland", "omarchy", "shelf"]
+keywords = ["notch", "hyprland", "wayland", "omarchy", "clipboard"]
 
 [dependencies]
 gtk4 = { version = "0.11", features = ["v4_14"] }

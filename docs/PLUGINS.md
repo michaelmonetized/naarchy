@@ -47,7 +47,10 @@ Install, remove, enable, and disable take effect the next time Naarchy starts
 directories, refuses symlinks and anything over 64 MiB, and gives the copy
 owner-only permissions. Nothing is downloaded.
 
-Set `features.plugins = false` in `config.toml` to start no plugins at all.
+Set `features.plugins = false` in [config.toml](CONFIG.md) (or toggle **Plugins**
+in Preferences) to start no plugins at all. Run `naarchy doctor` for a quick summary
+of enabled, disabled, and invalid packages; see [CLI reference](CLI.md) for all
+subcommands.
 
 ## Protocol (api 1)
 
@@ -111,7 +114,10 @@ small:
 
 - The program must live inside its package (after resolving links), be a
   regular executable file owned by you, and not be group- or world-writable.
-  The package directory and manifest get the same ownership check.
+  The package directory, intermediate directories, and manifest get the same
+  ownership and permission checks. On distributions with `umask 0002`, tighten
+  permissions with `chmod go-w` if `naarchy doctor` or `naarchy plugin list`
+  reports a group-writable file or directory.
 - It is executed directly, never through a shell, with a bounded argument list.
 - It has no access to Naarchy's control socket, clipboard history, or shelf.
   It can only send bounded text to one display slot.

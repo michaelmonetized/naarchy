@@ -3,11 +3,11 @@ use gtk4::prelude::FileExt;
 
 pub fn print_help() {
     println!(
-        "naarchy {} — notch island for Omarchy/Hyprland
+        "naarchy {} - dynamic island / notch for Hyprland, Omarchy, and Wayland
 
 USAGE:
   naarchy --version               print version
-  naarchy doctor                  check desktop and optional integrations
+  naarchy doctor                  check desktop, config, plugins, and optional tools
   naarchy run                     launch (foreground)
   naarchy toggle                  expand/collapse
   naarchy expand | collapse
@@ -93,11 +93,13 @@ fn verb_from_args(verb: &str, rest: &[String]) -> Result<Verb, String> {
         "expand" => Ok(Verb::Expand),
         "collapse" => Ok(Verb::Collapse),
         "tab" => {
-            let name = rest
-                .first()
-                .ok_or_else(|| "tab requires a name".to_string())?;
+            let name = rest.first().ok_or_else(|| {
+                "tab requires a name: home, inbox, clipboard, widgets, or calendar".to_string()
+            })?;
             if crate::ui::Tab::from_cli(name).is_none() {
-                return Err(format!("unknown tab: {name}"));
+                return Err(format!(
+                    "unknown tab '{name}'; expected one of: home, inbox, clipboard, widgets, calendar"
+                ));
             }
             Ok(Verb::Tab(name.clone()))
         }
@@ -107,8 +109,8 @@ fn verb_from_args(verb: &str, rest: &[String]) -> Result<Verb, String> {
             Some("stop") | Some("reset") => Ok(Verb::TimerStop),
             Some(d) => parse_duration(d)
                 .map(Verb::Timer)
-                .ok_or_else(|| "timer needs e.g. 25m".into()),
-            None => Err("timer needs e.g. 25m".into()),
+                .ok_or_else(|| "invalid timer duration; use e.g. 30s, 25m, 1h, or stop".into()),
+            None => Err("timer requires a duration (e.g. 30s, 25m, 1h) or 'stop'".into()),
         },
         "notify" => {
             let summary = rest.first().cloned().unwrap_or_else(|| "naarchy".into());
@@ -151,17 +153,21 @@ fn verb_from_args(verb: &str, rest: &[String]) -> Result<Verb, String> {
             _ => Err("usage: naarchy clipboard paste-last".into()),
         },
         "hud" => {
-            let kind = rest
+            let has_kind = rest
                 .first()
-                .cloned()
-                .filter(|k| !k.starts_with('-'))
-                .unwrap_or_else(|| "volume".into());
+                .is_some_and(|k| !k.starts_with('-') && !k.starts_with('+'));
+            let kind = if has_kind {
+                rest[0].clone()
+            } else {
+                "volume".into()
+            };
+            let start = usize::from(has_kind);
             let mut value: Option<f64> = None;
             let mut step: Option<f64> = None;
             let mut icon = None;
             let mut label = None;
             let mut skip_next = false;
-            for (idx, a) in rest.iter().enumerate().skip(1) {
+            for (idx, a) in rest.iter().enumerate().skip(start) {
                 if skip_next {
                     skip_next = false;
                     continue;
@@ -172,14 +178,20 @@ fn verb_from_args(verb: &str, rest: &[String]) -> Result<Verb, String> {
                 } else if a == "--label" {
                     label = Some(rest.get(idx + 1).ok_or("--label requires text")?.clone());
                     skip_next = true;
+                } else if a.starts_with("--") {
+                    return Err(format!(
+                        "unknown HUD option '{a}'; run 'naarchy --help' for usage"
+                    ));
                 } else if let Some(stripped) = a.strip_prefix('+') {
-                    step = Some(stripped.parse::<f64>().map_err(|_| "invalid HUD step")?);
+                    step = Some(parse_unsigned_step(stripped)?);
                 } else if let Some(stripped) = a.strip_prefix('-') {
-                    step = Some(-stripped.parse::<f64>().map_err(|_| "invalid HUD step")?);
+                    step = Some(-parse_unsigned_step(stripped)?);
                 } else if let Ok(v) = a.parse::<f64>() {
                     value = Some(v);
                 } else if a != "auto" {
-                    return Err(format!("unknown HUD argument: {a}"));
+                    return Err(format!(
+                        "unknown HUD argument '{a}'; run 'naarchy --help' for usage"
+                    ));
                 }
             }
             if value.iter().chain(step.iter()).any(|v| !v.is_finite()) {
@@ -199,19 +211,42 @@ fn verb_from_args(verb: &str, rest: &[String]) -> Result<Verb, String> {
                 label,
             })
         }
-        other => Err(format!("unknown verb: {other}")),
+        other => Err(format!(
+            "unknown command '{other}'; run 'naarchy --help' for usage"
+        )),
     }
 }
 
+fn parse_unsigned_step(stripped: &str) -> Result<f64, String> {
+    if stripped.is_empty() || stripped.starts_with('+') || stripped.starts_with('-') {
+        return Err("invalid HUD step".into());
+    }
+    stripped
+        .parse::<f64>()
+        .map_err(|_| "invalid HUD step".into())
+}
+
 /// Best-effort current value detection for HUD auto mode.
+/// Checks `PATH` first so missing optional tools never pay a fork+exec.
 fn command_value(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new("timeout")
-        .args(["2s", program])
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+    let resolved = crate::util::find_in_path(program)?;
+    let output = if crate::util::find_in_path("timeout").is_some() {
+        std::process::Command::new("timeout")
+            .arg("1s")
+            .arg(&resolved)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?
+    } else {
+        std::process::Command::new(&resolved)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?
+    };
     output
         .status
         .success()
@@ -228,43 +263,56 @@ fn wpctl_percent(text: &str) -> Option<f64> {
     value.is_finite().then(|| (value * 100.0).clamp(0.0, 100.0))
 }
 
+fn detect_audio_level(
+    pamixer_args: &[&str],
+    wpctl_target: &str,
+    mut run: impl FnMut(&str, &[&str]) -> Option<String>,
+) -> Option<f64> {
+    run("pamixer", pamixer_args)
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .or_else(|| run("wpctl", &["get-volume", wpctl_target]).and_then(|v| wpctl_percent(&v)))
+}
+
+fn sysfs_backlight_percent() -> Option<f64> {
+    std::fs::read_dir("/sys/class/backlight")
+        .ok()?
+        .flatten()
+        .find_map(|entry| {
+            let path = entry.path();
+            let current = std::fs::read_to_string(path.join("brightness"))
+                .ok()?
+                .trim()
+                .parse::<f64>()
+                .ok()?;
+            let maximum = std::fs::read_to_string(path.join("max_brightness"))
+                .ok()?
+                .trim()
+                .parse::<f64>()
+                .ok()?;
+            (maximum > 0.0).then(|| (current * 100.0 / maximum).clamp(0.0, 100.0))
+        })
+}
+
 fn detect_value(kind: &str) -> Option<f64> {
     match kind {
-        "volume" | "vol" => command_value("pamixer", &["--get-volume"])
-            .and_then(|value| value.parse::<f64>().ok())
-            .or_else(|| {
-                command_value("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"])
-                    .and_then(|v| wpctl_percent(&v))
-            }),
-        "mic" => command_value("pamixer", &["--default-source", "--get-volume"])
-            .and_then(|value| value.parse().ok()),
+        "volume" | "vol" => {
+            detect_audio_level(&["--get-volume"], "@DEFAULT_AUDIO_SINK@", command_value)
+        }
+        "mic" => detect_audio_level(
+            &["--default-source", "--get-volume"],
+            "@DEFAULT_AUDIO_SOURCE@",
+            command_value,
+        ),
         "brightness" | "bright" => {
-            let current =
-                command_value("brightnessctl", &["get"]).and_then(|s| s.parse::<f64>().ok());
-            let maximum =
-                command_value("brightnessctl", &["max"]).and_then(|s| s.parse::<f64>().ok());
-            if let (Some(current), Some(maximum)) = (current, maximum) {
-                if maximum > 0.0 {
-                    return Some((current * 100.0 / maximum).clamp(0.0, 100.0));
-                }
+            if let Some(pct) = sysfs_backlight_percent() {
+                return Some(pct);
             }
-            std::fs::read_dir("/sys/class/backlight")
-                .ok()?
-                .flatten()
-                .find_map(|entry| {
-                    let path = entry.path();
-                    let current = std::fs::read_to_string(path.join("brightness"))
-                        .ok()?
-                        .trim()
-                        .parse::<f64>()
-                        .ok()?;
-                    let maximum = std::fs::read_to_string(path.join("max_brightness"))
-                        .ok()?
-                        .trim()
-                        .parse::<f64>()
-                        .ok()?;
-                    (maximum > 0.0).then(|| (current * 100.0 / maximum).clamp(0.0, 100.0))
-                })
+            let current =
+                command_value("brightnessctl", &["get"]).and_then(|s| s.parse::<f64>().ok())?;
+            let maximum =
+                command_value("brightnessctl", &["max"]).and_then(|s| s.parse::<f64>().ok())?;
+            (maximum > 0.0).then(|| (current * 100.0 / maximum).clamp(0.0, 100.0))
         }
         "battery" => std::fs::read_dir("/sys/class/power_supply")
             .ok()?
@@ -301,50 +349,10 @@ fn send_to_daemon(v: &Verb) {
     }
 }
 
+const HYPRLAND_BINDS: &str = include_str!("../contrib/hyprland.conf");
+
 pub fn print_binds() {
-    println!(
-        r#"# ── naarchy ─ Hyprland bindings ─────────────────────────────
-# Add to ~/.config/hypr/user-bindings.conf (or hyprland.conf).
-# Checked-in copy: contrib/hyprland.conf
-
-# So the systemd user manager sees the compositor env.
-exec-once = dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP
-
-# Toggle the notch panel
-bind = SUPER, N, exec, naarchy toggle
-
-# Inbox-focused open
-bind = SUPER SHIFT, N, exec, naarchy tab inbox
-
-# Clipboard history
-bind = SUPER, V, exec, naarchy tab clipboard
-
-# Timer presets
-bind = SUPER ALT, T, exec, naarchy timer 25m
-
-# Notifications (when features.notifications = true), Omarchy's keys
-bind = SUPER, comma, exec, naarchy notifications dismiss
-bind = SUPER SHIFT, comma, exec, naarchy notifications clear
-bind = SUPER CTRL, comma, exec, naarchy notifications dnd toggle
-bind = SUPER ALT, comma, exec, naarchy notifications invoke
-
-# HUDs that replace system overlays (chain your real volume/brightness tools).
-# `auto` is not a parser token — with no value/step, naarchy reads pamixer/brightnessctl.
-binde = , XF86AudioRaiseVolume, exec, pamixer -ui 5 && naarchy hud volume auto
-binde = , XF86AudioLowerVolume, exec, pamixer -ud 5 && naarchy hud volume auto
-bind  = , XF86AudioMute,       exec, pamixer -t && naarchy hud volume $(pamixer --get-volume)
-binde = , XF86MonBrightnessUp, exec, brightnessctl set +5% && naarchy hud brightness auto
-binde = , XF86MonBrightnessDown, exec, brightnessctl set 5%- && naarchy hud brightness auto
-
-# Liquid glass — blur the shelf so the capsule reads as glass.
-layerrule = blur, naarchy
-layerrule = ignorealpha 0.2, naarchy
-
-# Autostart: pick systemd XOR the desktop file. Do not also exec-once naarchy.
-# Packaged:  systemctl --user enable --now naarchy.service
-# cargo-install: copy contrib/naarchy.service to ~/.config/systemd/user/
-#                and set ExecStart=%h/.cargo/bin/naarchy run"#
-    );
+    print!("{HYPRLAND_BINDS}");
 }
 
 #[cfg(test)]
@@ -404,9 +412,70 @@ mod tests {
 
     #[test]
     fn hud_rejects_invalid_values() {
-        for value in ["NaN", "inf", "+nope", "--unknown"] {
-            assert!(verb_from_args("hud", &["volume".into(), value.into()]).is_err());
+        for value in ["NaN", "inf", "+nope", "--unknown", "--5", "+-5", "-+5"] {
+            assert!(
+                verb_from_args("hud", &["volume".into(), value.into()]).is_err(),
+                "{value}"
+            );
         }
+        assert!(verb_from_args("hud", &["--help".into()]).is_err());
+        assert!(verb_from_args("hud", &["--5".into()]).is_err());
+    }
+
+    #[test]
+    fn hud_handles_default_kind_with_leading_step_or_flags() {
+        let v = verb_from_args("hud", &["-5".into()]).unwrap();
+        match v {
+            Verb::Hud { kind, step, .. } => {
+                assert_eq!(kind, "volume");
+                assert_eq!(step, Some(-5.0));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let v = verb_from_args("hud", &["+5".into()]).unwrap();
+        match v {
+            Verb::Hud { kind, step, .. } => {
+                assert_eq!(kind, "volume");
+                assert_eq!(step, Some(5.0));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let v = verb_from_args("hud", &["--icon".into(), "*".into(), "40".into()]).unwrap();
+        match v {
+            Verb::Hud {
+                kind, value, icon, ..
+            } => {
+                assert_eq!(kind, "volume");
+                assert_eq!(value, Some(40.0));
+                assert_eq!(icon.as_deref(), Some("*"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mic_audio_detection_falls_back_to_wpctl() {
+        let level = detect_audio_level(
+            &["--default-source", "--get-volume"],
+            "@DEFAULT_AUDIO_SOURCE@",
+            |prog, args| match prog {
+                "pamixer" => None,
+                "wpctl" => {
+                    assert_eq!(args, &["get-volume", "@DEFAULT_AUDIO_SOURCE@"]);
+                    Some("Volume: 0.65".into())
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(level, Some(65.0));
+    }
+
+    #[test]
+    fn hyprland_binds_include_env_import_and_modern_layerrule() {
+        assert!(HYPRLAND_BINDS.contains("HYPRLAND_INSTANCE_SIGNATURE"));
+        assert!(HYPRLAND_BINDS.contains("match:namespace naarchy"));
+        assert!(HYPRLAND_BINDS.contains("naarchy tab inbox"));
+        assert!(!HYPRLAND_BINDS.contains("$(pamixer --get-volume)"));
     }
 
     #[test]

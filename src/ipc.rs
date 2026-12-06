@@ -2,7 +2,7 @@
 use crate::services::Verb;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,11 +29,65 @@ impl Server {
     }
 
     fn bind_at(path: &Path) -> io::Result<Option<Self>> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "IPC socket path has no parent directory",
+                )
+            })?;
+        match std::fs::metadata(parent) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("XDG_RUNTIME_DIR ({}) is not a directory", parent.display()),
+                    ));
+                }
+                if meta.uid() != crate::util::current_uid() || meta.mode() & 0o077 != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "runtime directory {} must be owned by you with mode 0700 (fix XDG_RUNTIME_DIR or run: chmod 700 {})",
+                            parent.display(),
+                            parent.display()
+                        ),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(|err| {
+                        io::Error::new(
+                            err.kind(),
+                            format!(
+                                "cannot create runtime directory {} (set a writable XDG_RUNTIME_DIR): {err}",
+                                parent.display()
+                            ),
+                        )
+                    })?;
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot access runtime directory {} (check XDG_RUNTIME_DIR): {error}",
+                        parent.display()
+                    ),
+                ));
+            }
+        }
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .mode(0o600)
+            .custom_flags(crate::util::O_NOFOLLOW)
             .open(path.with_extension("lock"))?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -154,6 +208,30 @@ pub fn send(verb: &Verb) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    struct RuntimeSandbox(PathBuf);
+    impl RuntimeSandbox {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for RuntimeSandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn rejects_unsafe_timer_and_unknown_tab() {
@@ -165,7 +243,8 @@ mod tests {
 
     #[test]
     fn exclusive_lock_and_cleanup() {
-        let path = std::env::temp_dir().join(format!("naarchy-ipc-{}.sock", std::process::id()));
+        let sandbox = RuntimeSandbox::new("naarchy-ipc");
+        let path = sandbox.0.join("naarchy.sock");
         let server = Server::bind_at(&path).unwrap().unwrap();
         assert!(Server::bind_at(&path).unwrap().is_none());
         assert_eq!(
@@ -176,7 +255,49 @@ mod tests {
         assert!(!path.exists());
         let replacement = Server::bind_at(&path).unwrap().unwrap();
         drop(replacement);
-        let _ = std::fs::remove_file(path.with_extension("lock"));
+    }
+
+    #[test]
+    fn bind_creates_missing_private_parent_and_rejects_unsafe_parents_or_symlink_lock() {
+        let sandbox = RuntimeSandbox::new("naarchy-ipc-hardening");
+
+        // Missing nested parent is created with mode 0700.
+        let nested = sandbox.0.join("sub/rt/naarchy.sock");
+        let server = Server::bind_at(&nested).unwrap().unwrap();
+        assert_eq!(
+            std::fs::metadata(nested.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        drop(server);
+
+        // Parent that is a file fails cleanly.
+        let blocked = sandbox.0.join("not-a-dir");
+        std::fs::write(&blocked, "file").unwrap();
+        assert!(Server::bind_at(&blocked.join("naarchy.sock")).is_err());
+
+        // Group-writable parent is rejected with chmod 700 guidance.
+        let loose = sandbox.0.join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let err = Server::bind_at(&loose.join("naarchy.sock"))
+            .err()
+            .expect("loose runtime dir must fail");
+        assert!(err.to_string().contains("chmod 700"));
+
+        // Symlinked lock file is refused via O_NOFOLLOW.
+        let sym_dir = sandbox.0.join("symlock");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&sym_dir)
+            .unwrap();
+        let target = sandbox.0.join("decoy");
+        std::fs::write(&target, "").unwrap();
+        std::os::unix::fs::symlink(&target, sym_dir.join("naarchy.lock")).unwrap();
+        assert!(Server::bind_at(&sym_dir.join("naarchy.sock")).is_err());
     }
 
     #[test]

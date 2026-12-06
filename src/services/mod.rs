@@ -94,6 +94,15 @@ impl EventTx {
             wake_ui();
         }
     }
+
+    pub fn try_send(&self, ev: Event) -> bool {
+        if self.inner.send(ev).is_ok() {
+            wake_ui();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Events flowing from async services (tokio side) into the GTK main loop.
@@ -118,6 +127,8 @@ pub enum Event {
     },
     /// Some client holds a freedesktop notification inhibition (Inhibit/UnInhibit).
     NotificationsInhibited(bool),
+    /// Omarchy's shared do-not-disturb state updated on disk.
+    OmarchyDnd(bool),
     ConfigChanged(Box<crate::config::Config>),
     /// ICS feeds were refreshed; today's meetings lived in shared.cal_events.
     CalendarReload,

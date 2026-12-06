@@ -1,6 +1,5 @@
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -309,27 +308,19 @@ impl Config {
         self.calendar.refresh_min = self.calendar.refresh_min.clamp(1, 1440);
     }
 
-    pub fn save_default_if_missing(path: &Path) {
-        // Never rewrite an existing user config during startup.
-        if path.exists() {
-            return;
-        }
-        let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new("/")));
-        let default = r##"# naarchy configuration — hot-reloads on save
+    pub(crate) const DEFAULT_CONFIG: &'static str = r##"# naarchy configuration — hot-reloads on save
 [appearance]
 theme = "auto"          # auto | dark | light
 omarchy = true          # pull accent/background/foreground from the active omarchy theme
                         # (set false to use the values below)
-# accent = "#89b4fa"    # uncomment to override the theme accent
-# pill_bg = "#000000"   # capsule color (default: solid black / omarchy background)
-# bg = "rgba(0,0,0,0.62)"
-# fg = "#cdd6f4"
+# accent = "#89b4fa"    # uncomment to override the theme accent (#RRGGBB)
+# bg = "#1e1e20"        # panel background tint (#RRGGBB)
+# fg = "#cdd6f4"        # foreground color (#RRGGBB)
 # icon_font = "JetBrainsMono Nerd Font"   # dock icon glyphs
-radius = 24
-notch_mode = false        # true = hug a physical notch (~190px pill)
+notch_mode = false      # true = hug a physical notch (~190px pill)
 # pill_width_notch = 190
 # pill_width_island = 370
-# margin_top = 0            # pixels below the top edge (0 = flush)
+# margin_top = 0        # pixels below the top edge (0 = flush)
 panel_width = 680
 panel_height = 460
 opacity = 0.98
@@ -342,7 +333,7 @@ hover_ms = 180
 hover_band_px = 8
 collapse_on_leave_ms = 180
 hide_fullscreen = true
-monitors = "all"        # all | primary
+monitors = "all"        # "all" | "primary" | ["DP-1", "HDMI-A-1"]
 
 [features]
 media = true
@@ -361,18 +352,33 @@ max_image_bytes = 8388608
 timeout_ms = 1400
 
 [notifications]
-peek = true              # one brief card per new notification; false = bell + count only
+peek = true             # one brief card per new notification; false = bell + count only
 
 [clock]
 format = "%H:%M"
-show_in_pill = false     # the bar already has a clock
+show_in_pill = false    # the bar already has a clock
 
 [calendar]
-feeds = []            # public iCloud / Google ICS feed URLs (one per line)
+feeds = []              # public iCloud / Google ICS feed URLs (one per line)
 refresh_min = 5
-travel_times = false   # optional: IP location + event addresses sent to routing providers
+travel_times = false    # optional: IP location + event addresses sent to routing providers
 "##;
-        if let Err(error) = crate::util::atomic_write_private(path, default.as_bytes()) {
+
+    pub fn save_default_if_missing(path: &Path) {
+        // Never rewrite an existing user config or broken dotfiles symlink during startup.
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                log::warn!(
+                    "cannot inspect configuration at {}: {error}",
+                    path.display()
+                );
+                return;
+            }
+        }
+        if let Err(error) = crate::util::atomic_write_private(path, Self::DEFAULT_CONFIG.as_bytes())
+        {
             log::warn!("cannot create configuration: {error}");
         }
     }
@@ -384,7 +390,7 @@ pub struct ConfigWatcher {
 }
 
 impl ConfigWatcher {
-    pub fn spawn(path: PathBuf, tx: mpsc::Sender<Config>) -> Self {
+    pub fn spawn(path: PathBuf, tx: crate::services::EventTx) -> Self {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop.clone();
         std::thread::spawn(move || {
@@ -405,7 +411,9 @@ impl ConfigWatcher {
                             last_content = Some(content.clone());
                             match Config::from_toml(&content) {
                                 Some(cfg) => {
-                                    if tx.send(cfg).is_err() {
+                                    if !tx.try_send(crate::services::Event::ConfigChanged(
+                                        Box::new(cfg),
+                                    )) {
                                         break;
                                     }
                                 }
@@ -509,5 +517,72 @@ accent = "#7aa2f7"
         assert!(!MonitorSel::List(vec!["DP-1".into()]).wants("HDMI-A-1", true));
         assert!(MonitorSel::All("primary".into()).wants("whatever", true));
         assert!(!MonitorSel::All("primary".into()).wants("whatever", false));
+    }
+
+    #[test]
+    fn default_config_template_round_trips_and_respects_privacy_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "naarchy-default-cfg-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+
+        let parsed = Config::from_toml(Config::DEFAULT_CONFIG).expect("DEFAULT_CONFIG parses");
+        let defaults = Config::default();
+        assert_eq!(parsed.appearance.theme, defaults.appearance.theme);
+        assert_eq!(
+            parsed.appearance.panel_width,
+            defaults.appearance.panel_width
+        );
+        assert_eq!(
+            parsed.features.notifications,
+            defaults.features.notifications
+        );
+        assert_eq!(parsed.features.plugins, defaults.features.plugins);
+        assert_eq!(parsed.notifications.peek, defaults.notifications.peek);
+        assert!(!Config::DEFAULT_CONFIG.contains("rgba("));
+
+        let cfg_dir = root.join("naarchy");
+        let cfg_path = cfg_dir.join("config.toml");
+        Config::save_default_if_missing(&cfg_path);
+        assert_eq!(
+            std::fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Existing files are preserved, and save_patch updates features.plugins cleanly.
+        Config::save_patch_at(
+            &cfg_path,
+            &[("features", "plugins", toml::Value::Boolean(false))],
+        )
+        .unwrap();
+        assert!(!Config::load(&cfg_path).unwrap().features.plugins);
+        Config::save_default_if_missing(&cfg_path);
+        assert!(!Config::load(&cfg_path).unwrap().features.plugins);
+
+        // Dangling dotfiles symlink must never be overwritten.
+        let broken = root.join("broken.toml");
+        std::os::unix::fs::symlink(root.join("missing-target.toml"), &broken).unwrap();
+        Config::save_default_if_missing(&broken);
+        assert!(std::fs::symlink_metadata(&broken)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!root.join("missing-target.toml").exists());
     }
 }

@@ -243,6 +243,11 @@ mod tests {
             "name = \"good\"\nversion = \"1\"\napi = 1\nexec = \"run\"\n",
         )
         .unwrap();
+        std::fs::set_permissions(
+            good.join("plugin.toml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         std::fs::write(good.join("run"), "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(good.join("run"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let found = discover(&root);

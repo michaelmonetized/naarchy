@@ -60,6 +60,21 @@ pub fn show(app: &gtk4::Application) {
         .resizable(false)
         .build();
     win.set_css_classes(&["naarchy", "na-preferences"]);
+    {
+        let key = gtk4::EventControllerKey::new();
+        let win_weak = win.downgrade();
+        key.connect_key_pressed(move |_, keyval, _, _| {
+            if keyval == gtk4::gdk::Key::Escape {
+                if let Some(window) = win_weak.upgrade() {
+                    window.close();
+                }
+                gtk4::glib::Propagation::Stop
+            } else {
+                gtk4::glib::Propagation::Proceed
+            }
+        });
+        win.add_controller(key);
+    }
     let root = vbox(16);
     root.set_margin_top(24);
     root.set_margin_bottom(20);
@@ -249,6 +264,12 @@ pub fn show(app: &gtk4::Application) {
             "Receive desktop notifications when no other notification service is active.",
             cfg.features.notifications,
         ),
+        (
+            "plugins",
+            "Plugins",
+            "Run installed plugin packages from ~/.config/naarchy/plugins.",
+            cfg.features.plugins,
+        ),
     ] {
         switch(
             &form,
@@ -284,6 +305,7 @@ pub fn show(app: &gtk4::Application) {
     form.append(&feeds_help);
     let feeds = gtk4::TextView::new();
     feeds.add_css_class("na-entry");
+    feeds.set_accepts_tab(false);
     feeds.set_wrap_mode(gtk4::WrapMode::Char);
     feeds.set_top_margin(8);
     feeds.set_bottom_margin(8);
@@ -291,7 +313,11 @@ pub fn show(app: &gtk4::Application) {
     feeds.set_right_margin(8);
     feeds.set_height_request(76);
     feeds.buffer().set_text(&cfg.calendar.feeds.join("\n"));
-    super::describe(&feeds, "Calendar feed URLs, one per line");
+    feeds.set_tooltip_text(Some("Calendar feed URLs, one per line"));
+    feeds.update_relation(&[
+        gtk4::accessible::Relation::LabelledBy(&[feeds_label.upcast_ref()]),
+        gtk4::accessible::Relation::DescribedBy(&[feeds_help.upcast_ref()]),
+    ]);
     form.append(&feeds);
     preferences.push(Preference {
         section: "calendar",
@@ -326,11 +352,23 @@ pub fn show(app: &gtk4::Application) {
     let footer = hbox(10);
     let advanced = Button::with_label("Open config");
     advanced.set_css_classes(&["na-btn", "ghost"]);
-    advanced.connect_clicked(|_| crate::util::open_config_in_editor());
+    advanced.set_tooltip_text(Some("Open configuration file in an editor"));
+    advanced.update_property(&[gtk4::accessible::Property::Description(
+        "Open configuration file in an editor",
+    )]);
     let status = label(&["na-dim"], "");
     status.set_wrap(true);
     status.set_hexpand(true);
     status.set_xalign(0.0);
+    {
+        let status = status.clone();
+        advanced.connect_clicked(move |_| {
+            if let Err(error) = crate::util::open_config_in_editor() {
+                status.set_text(&error);
+                status.announce(&error, gtk4::AccessibleAnnouncementPriority::Medium);
+            }
+        });
+    }
     let save = Button::with_label("Save changes");
     save.set_css_classes(&["na-btn", "na-timer-start"]);
     save.set_valign(gtk4::Align::Center);
@@ -339,6 +377,10 @@ pub fn show(app: &gtk4::Application) {
     footer.append(&save);
     let preferences = Rc::new(preferences);
     save.connect_clicked(move |_| {
+        let announce_status = |message: &str| {
+            status.set_text(message);
+            status.announce(message, gtk4::AccessibleAnnouncementPriority::Medium);
+        };
         let edits: Vec<_> = preferences
             .iter()
             .filter_map(|p| {
@@ -347,7 +389,7 @@ pub fn show(app: &gtk4::Application) {
             })
             .collect();
         if edits.is_empty() {
-            status.set_text("All up to date");
+            announce_status("All up to date");
             return;
         }
         match crate::config::Config::save_patch(&edits) {
@@ -359,13 +401,13 @@ pub fn show(app: &gtk4::Application) {
                 for p in preferences.iter() {
                     *p.original.borrow_mut() = (p.read)();
                 }
-                status.set_text(if restart {
+                announce_status(if restart {
                     "Saved · Restart for service changes"
                 } else {
                     "Saved. Make yourself at home."
                 });
             }
-            Err(error) => status.set_text(&format!("Could not save: {error}")),
+            Err(error) => announce_status(&format!("Could not save: {error}")),
         }
     });
     root.append(&footer);
@@ -401,7 +443,11 @@ fn row(form: &gtk4::Box, title: &str, detail: &str, control: &impl IsA<gtk4::Wid
     text.append(&title_label);
     text.append(&detail_label);
     control.set_valign(gtk4::Align::Center);
-    super::describe(control, title);
+    control.set_tooltip_text(Some(title));
+    control.as_ref().update_relation(&[
+        gtk4::accessible::Relation::LabelledBy(&[title_label.upcast_ref()]),
+        gtk4::accessible::Relation::DescribedBy(&[detail_label.upcast_ref()]),
+    ]);
     row.append(&text);
     row.append(control);
     form.append(&row);

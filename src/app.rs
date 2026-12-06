@@ -16,6 +16,8 @@ pub struct App {
     active_monitor: std::cell::Cell<usize>,
     calendar_loading: std::cell::Cell<bool>,
     hyprland: RefCell<Option<services::hyprland::HyprlandHandle>>,
+    _config_watcher: RefCell<Option<crate::config::ConfigWatcher>>,
+    dnd_writer: RefCell<notices::DndWriter>,
     pills: RefCell<Vec<PillUi>>,
     panels: RefCell<Vec<PanelUi>>,
     huds: RefCell<hud::HudManager>,
@@ -309,14 +311,9 @@ fn notice_command(app: &Rc<App>, cmd: crate::services::NoticeCmd) {
             }
         }
         NoticeCmd::Dnd(want) => {
-            let on = want.unwrap_or_else(|| !notices::omarchy_dnd());
-            if let Err(error) = notices::set_omarchy_dnd_file(on) {
-                log::warn!("could not save do-not-disturb: {error}");
+            if let Some(tx) = app.shared.ui_tx.borrow().clone() {
+                app.dnd_writer.borrow_mut().enqueue(want, tx);
             }
-            if app.shared.notices.borrow_mut().set_omarchy_dnd(on) && on {
-                app.peek.borrow_mut().hide();
-            }
-            refresh_notices(app);
         }
     }
 }
@@ -401,6 +398,7 @@ pub fn pump_once() {
 pub fn run(
     app: &gtk4::Application,
     cfg: Config,
+    cfg_path: std::path::PathBuf,
     events_rx: Receiver<Event>,
     verb_rx: Receiver<Verb>,
     event_tx: services::EventTx,
@@ -418,6 +416,8 @@ pub fn run(
         active_monitor: std::cell::Cell::new(0),
         calendar_loading: std::cell::Cell::new(false),
         hyprland: RefCell::new(None),
+        _config_watcher: RefCell::new(None),
+        dnd_writer: RefCell::new(notices::DndWriter::default()),
         pills: RefCell::new(Vec::new()),
         panels: RefCell::new(Vec::new()),
         huds: RefCell::new(hud::HudManager::new(app)),
@@ -462,6 +462,11 @@ pub fn run(
         }
     }
 
+    // Create default config only after GTK activates and first-run is recorded,
+    // then start watching so initial file creation cannot trigger a spurious reload.
+    Config::save_default_if_missing(&cfg_path);
+    *a._config_watcher.borrow_mut() = Some(crate::config::ConfigWatcher::spawn(cfg_path, event_tx));
+
     // GDK is authoritative for display additions/removals, including non-Hyprland sessions.
     if let Some(display) = gtk4::gdk::Display::default() {
         display.monitors().connect_items_changed(|_, _, _, _| {
@@ -474,8 +479,13 @@ pub fn run(
     // Do-not-disturb follows Omarchy's shell (notifications.json `dnd`).
     {
         let a4 = a.clone();
+        let dnd_cache = RefCell::new(notices::DndPollCache::default());
         let poll = move || {
-            let on = notices::omarchy_dnd();
+            if !a4.shared.cfg.borrow().features.notifications || a4.dnd_writer.borrow().is_pending()
+            {
+                return;
+            }
+            let on = dnd_cache.borrow_mut().poll();
             if a4.shared.notices.borrow_mut().set_omarchy_dnd(on) {
                 if on {
                     a4.peek.borrow_mut().hide();
@@ -741,6 +751,12 @@ fn handle_event(app: &Rc<App>, ev: Event) {
                 }
                 refresh_notices(app);
             }
+        }
+        Event::OmarchyDnd(on) => {
+            if app.shared.notices.borrow_mut().set_omarchy_dnd(on) && on {
+                app.peek.borrow_mut().hide();
+            }
+            refresh_notices(app);
         }
         Event::ConfigChanged(cfg) => {
             if !cfg.behavior.hide_fullscreen {

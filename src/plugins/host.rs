@@ -289,6 +289,11 @@ mod tests {
             "name = \"echo-test\"\nversion = \"0\"\napi = 1\nexec = \"run\"\nrestart = \"never\"\n",
         )
         .unwrap();
+        std::fs::set_permissions(
+            dir.join("plugin.toml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
         // Reads the hello line, proves it got it, then emits an activity.
         std::fs::write(
             dir.join("run"),

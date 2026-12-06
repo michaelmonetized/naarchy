@@ -253,7 +253,7 @@ impl PanelUi {
         }
         let drop_revealer = gtk4::Revealer::new();
         drop_revealer.set_transition_type(gtk4::RevealerTransitionType::Crossfade);
-        drop_revealer.set_transition_duration(180);
+        drop_revealer.set_transition_duration(if super::motion::reduced() { 0 } else { 180 });
         drop_revealer.set_reveal_child(false);
         drop_revealer.set_can_target(false);
         drop_revealer.set_hexpand(true);

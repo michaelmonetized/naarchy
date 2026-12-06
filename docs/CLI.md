@@ -13,7 +13,7 @@ live), **1** daemon missing / bind failure / missing `WAYLAND_DISPLAY`,
 
 ```
 naarchy --version               print installed version
-naarchy doctor                  read-only local setup diagnostics
+naarchy doctor                  read-only setup check (session, Hyprland IPC, config, plugins, tools)
 naarchy run                     launch (foreground). Requires WAYLAND_DISPLAY.
 naarchy toggle                  expand/collapse
 naarchy expand | collapse
@@ -32,7 +32,9 @@ naarchy plugin <list|install DIR [--force]|remove NAME|enable NAME|disable NAME|
 ```
 
 `plugin` commands manage packages on disk and do not need the daemon; see
-[Plugins](PLUGINS.md).
+[Plugins](PLUGINS.md). For notification setup and Omarchy handoff see
+[Notifications](CONFIG.md#notifications); for startup or environment issues see
+[Troubleshooting](INSTALL.md#troubleshooting).
 
 Aliases: `daemon` = `run`. `clip` = `clipboard`. `copy-last` = `paste-last`.
 
@@ -59,8 +61,10 @@ Kinds: `volume`, `brightness`, `mic`, `battery`, `caps`, `custom`.
 
 - A number is an absolute value (0–100).
 - `+N` / `-N` is a step from the last shown value.
-- No value and no step: the CLI shells out to pamixer / wpctl / brightnessctl /
-  `/sys/class/power_supply`. `auto` explicitly requests this detection.
+- No value and no step: the CLI detects the current level using `pamixer` / `wpctl`
+  (for `volume` and `mic`), `/sys/class/backlight` or `brightnessctl` (for
+  `brightness`), or `/sys/class/power_supply` (for `battery`). `auto` explicitly
+  requests this detection. Malformed flags or values exit 2.
 
 `--icon` and `--label` apply to `custom` (and override the defaults).
 

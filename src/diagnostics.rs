@@ -1,83 +1,571 @@
-//! Read-only installation diagnostics. Never prints feed URLs or clipboard data.
-use std::path::Path;
+//! Read-only installation diagnostics. Never creates files and never prints
+//! feed URLs, clipboard data, or plugin secrets.
 
-fn available(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| {
-            use std::os::unix::fs::PermissionsExt;
-            dir.join(program)
-                .metadata()
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
-    })
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Status {
+    Ok,
+    Warn,
+    Fail,
+    Info,
 }
 
-fn line(label: &str, ok: bool, help: &str) {
-    println!(
-        "{}  {label}{}",
-        if ok { "OK  " } else { "INFO" },
-        if ok {
-            String::new()
-        } else {
-            format!(" — {help}")
+impl Status {
+    fn tag(self) -> &'static str {
+        match self {
+            Status::Ok => "OK  ",
+            Status::Warn => "WARN",
+            Status::Fail => "FAIL",
+            Status::Info => "INFO",
         }
-    );
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckLine {
+    pub status: Status,
+    pub label: String,
+    pub detail: Option<String>,
+}
+
+impl CheckLine {
+    fn ok(label: impl Into<String>) -> Self {
+        Self {
+            status: Status::Ok,
+            label: label.into(),
+            detail: None,
+        }
+    }
+
+    fn with_detail(status: Status, label: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            label: label.into(),
+            detail: Some(detail.into()),
+        }
+    }
+
+    fn format(&self) -> String {
+        match &self.detail {
+            Some(detail) if !detail.is_empty() => {
+                format!("{}  {} - {}", self.status.tag(), self.label, detail)
+            }
+            _ => format!("{}  {}", self.status.tag(), self.label),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ConfigState {
+    Missing,
+    Valid {
+        plugins_enabled: bool,
+        notifications_enabled: bool,
+    },
+    InvalidToml,
+    Unreadable(String),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PluginCheck {
+    pub dir_name: String,
+    pub enabled: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Snapshot {
+    pub wayland_display: bool,
+    pub hyprland_sig: bool,
+    pub hyprland_ipc_ok: bool,
+    pub hyprland_desktop: bool,
+    pub dbus_session: bool,
+    pub cli_on_path: bool,
+    pub daemon_running: bool,
+    pub config_state: ConfigState,
+    pub plugins: Vec<PluginCheck>,
+    pub file_opening: bool,
+    pub timer_sound: bool,
+    pub volume_hud: bool,
+    pub brightness_hud: bool,
+}
+
+fn sanitize_text(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn path_has(dirs: &[PathBuf], program: &str) -> bool {
+    dirs.iter()
+        .any(|dir| crate::util::is_executable_file(&dir.join(program)))
+}
+
+fn inspect_config(path: &Path) -> ConfigState {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match crate::config::Config::from_toml(&text) {
+            Some(cfg) => ConfigState::Valid {
+                plugins_enabled: cfg.features.plugins,
+                notifications_enabled: cfg.features.notifications,
+            },
+            None => ConfigState::InvalidToml,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ConfigState::Missing,
+        Err(error) => ConfigState::Unreadable(error.kind().to_string()),
+    }
+}
+
+fn inspect_plugins(root: &Path) -> Vec<PluginCheck> {
+    crate::plugins::discover(root)
+        .into_iter()
+        .map(|found| PluginCheck {
+            dir_name: found.dir_name,
+            enabled: found.enabled,
+            error: found.package.err(),
+        })
+        .collect()
+}
+
+fn gather_snapshot(config_path: &Path, plugins_root: &Path) -> Snapshot {
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let wayland_display = crate::util::non_empty_env("WAYLAND_DISPLAY").is_some();
+    let hyprland_sig = crate::util::non_empty_env("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+    let hyprland_ipc_ok = hyprland_sig && crate::services::hyprland::request("version").is_some();
+    let hyprland_desktop =
+        desktop_mentions_hyprland(std::env::var_os("XDG_CURRENT_DESKTOP").as_deref());
+    let dbus_session = crate::util::non_empty_env("DBUS_SESSION_BUS_ADDRESS").is_some();
+    let cli_on_path = path_has(&path_dirs, "naarchy");
+    let daemon_running = std::os::unix::net::UnixStream::connect(crate::ipc::socket_path()).is_ok();
+    let config_state = inspect_config(config_path);
+    let plugins = inspect_plugins(plugins_root);
+    let file_opening = path_has(&path_dirs, "xdg-open");
+    let timer_sound = crate::chime::PLAYERS
+        .iter()
+        .any(|player| path_has(&path_dirs, player));
+    let volume_hud = path_has(&path_dirs, "pamixer") || path_has(&path_dirs, "wpctl");
+    let brightness_hud = path_has(&path_dirs, "brightnessctl")
+        || Path::new("/sys/class/backlight")
+            .read_dir()
+            .is_ok_and(|mut entries| entries.next().is_some());
+
+    Snapshot {
+        wayland_display,
+        hyprland_sig,
+        hyprland_ipc_ok,
+        hyprland_desktop,
+        dbus_session,
+        cli_on_path,
+        daemon_running,
+        config_state,
+        plugins,
+        file_opening,
+        timer_sound,
+        volume_hud,
+        brightness_hud,
+    }
+}
+
+fn desktop_mentions_hyprland(value: Option<&OsStr>) -> bool {
+    value
+        .and_then(OsStr::to_str)
+        .is_some_and(|s| s.to_ascii_lowercase().contains("hyprland"))
+}
+
+pub(crate) fn evaluate(s: &Snapshot) -> Vec<CheckLine> {
+    let mut lines = Vec::new();
+    lines.push(if s.wayland_display {
+        CheckLine::ok("Wayland session")
+    } else {
+        CheckLine::with_detail(
+            Status::Fail,
+            "Wayland session",
+            "WAYLAND_DISPLAY is not set; run inside a Wayland session or import it into systemd",
+        )
+    });
+
+    lines.push(if s.hyprland_sig && s.hyprland_ipc_ok {
+        CheckLine::ok("Hyprland integration")
+    } else if s.hyprland_sig {
+        CheckLine::with_detail(
+            Status::Warn,
+            "Hyprland integration",
+            "HYPRLAND_INSTANCE_SIGNATURE is set, but Hyprland IPC did not respond",
+        )
+    } else if s.hyprland_desktop {
+        CheckLine::with_detail(
+            Status::Warn,
+            "Hyprland integration",
+            "HYPRLAND_INSTANCE_SIGNATURE is not set; import it into systemd with dbus-update-activation-environment",
+        )
+    } else {
+        CheckLine::with_detail(
+            Status::Info,
+            "Hyprland integration",
+            "hover and fullscreen hiding require Hyprland; click and CLI work on layer-shell Wayland desktops",
+        )
+    });
+
+    lines.push(if s.dbus_session {
+        CheckLine::ok("Session bus")
+    } else {
+        CheckLine::with_detail(
+            Status::Warn,
+            "Session bus",
+            "DBUS_SESSION_BUS_ADDRESS is not set; media controls and notifications need the session D-Bus",
+        )
+    });
+
+    lines.push(if s.cli_on_path {
+        CheckLine::ok("CLI on PATH")
+    } else {
+        CheckLine::with_detail(
+            Status::Warn,
+            "CLI on PATH",
+            "naarchy not found on PATH; add ~/.local/bin or ~/.cargo/bin to PATH so desktop bindings work",
+        )
+    });
+
+    lines.push(if s.daemon_running {
+        CheckLine::ok("Daemon")
+    } else {
+        CheckLine::with_detail(
+            Status::Info,
+            "Daemon",
+            "not running; start with systemctl --user start naarchy.service or naarchy run",
+        )
+    });
+
+    let (plugins_enabled, notifications_enabled) = match &s.config_state {
+        ConfigState::Valid {
+            plugins_enabled,
+            notifications_enabled,
+        } => {
+            lines.push(CheckLine::ok("Configuration"));
+            (*plugins_enabled, *notifications_enabled)
+        }
+        ConfigState::Missing => {
+            lines.push(CheckLine::with_detail(
+                Status::Info,
+                "Configuration",
+                "defaults will be created on first launch",
+            ));
+            (true, false)
+        }
+        ConfigState::InvalidToml => {
+            lines.push(CheckLine::with_detail(
+                Status::Fail,
+                "Configuration",
+                "invalid TOML; fix config.toml before starting Naarchy (running daemon keeps last valid settings)",
+            ));
+            (true, false)
+        }
+        ConfigState::Unreadable(reason) => {
+            lines.push(CheckLine::with_detail(
+                Status::Fail,
+                "Configuration",
+                format!("cannot read config.toml ({})", sanitize_text(reason)),
+            ));
+            (true, false)
+        }
+    };
+
+    if !plugins_enabled {
+        lines.push(CheckLine::with_detail(
+            Status::Info,
+            "Plugins",
+            "disabled by features.plugins = false",
+        ));
+    } else if s.plugins.is_empty() {
+        lines.push(CheckLine::with_detail(
+            Status::Info,
+            "Plugins",
+            "none installed (optional; see docs/PLUGINS.md)",
+        ));
+    } else {
+        let enabled = s
+            .plugins
+            .iter()
+            .filter(|p| p.error.is_none() && p.enabled)
+            .count();
+        let disabled = s
+            .plugins
+            .iter()
+            .filter(|p| p.error.is_none() && !p.enabled)
+            .count();
+        let invalid: Vec<&PluginCheck> = s.plugins.iter().filter(|p| p.error.is_some()).collect();
+        if invalid.is_empty() {
+            let summary = if disabled > 0 {
+                format!("{enabled} enabled, {disabled} disabled")
+            } else {
+                format!("{enabled} enabled")
+            };
+            lines.push(CheckLine::with_detail(Status::Ok, "Plugins", summary));
+        } else {
+            lines.push(CheckLine::with_detail(
+                Status::Warn,
+                "Plugins",
+                format!(
+                    "{enabled} enabled, {disabled} disabled, {} invalid",
+                    invalid.len()
+                ),
+            ));
+            for plugin in invalid {
+                let name = sanitize_text(&plugin.dir_name);
+                let error = sanitize_text(plugin.error.as_deref().unwrap_or("invalid package"));
+                lines.push(CheckLine::with_detail(
+                    Status::Warn,
+                    format!("Plugin {name}"),
+                    error,
+                ));
+            }
+        }
+    }
+
+    if notifications_enabled {
+        lines.push(CheckLine::with_detail(
+            Status::Info,
+            "Notifications",
+            "enabled; Naarchy queues for org.freedesktop.Notifications (on Omarchy, disable omarchy.notifications in shell.json)",
+        ));
+    }
+
+    lines.push(if s.file_opening {
+        CheckLine::ok("File opening")
+    } else {
+        CheckLine::with_detail(Status::Info, "File opening", "optional: install xdg-utils")
+    });
+    lines.push(if s.timer_sound {
+        CheckLine::ok("Timer sound")
+    } else {
+        CheckLine::with_detail(
+            Status::Info,
+            "Timer sound",
+            "optional: install pipewire-audio or another supported audio player",
+        )
+    });
+    lines.push(if s.volume_hud {
+        CheckLine::ok("Volume HUD detection")
+    } else {
+        CheckLine::with_detail(
+            Status::Info,
+            "Volume HUD detection",
+            "optional: install pamixer or wireplumber",
+        )
+    });
+    lines.push(if s.brightness_hud {
+        CheckLine::ok("Brightness HUD detection")
+    } else {
+        CheckLine::with_detail(
+            Status::Info,
+            "Brightness HUD detection",
+            "optional: install brightnessctl",
+        )
+    });
+
+    lines
 }
 
 pub fn run() {
-    println!("Naarchy {} · desktop check\n", env!("CARGO_PKG_VERSION"));
-    line(
-        "Wayland session",
-        std::env::var_os("WAYLAND_DISPLAY").is_some(),
-        "run inside a Wayland session",
-    );
-    line(
-        "Hyprland integration",
-        std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some(),
-        "global hover and fullscreen detection require Hyprland",
-    );
-    line(
-        "Session bus",
-        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some(),
-        "media controls use the session D-Bus",
-    );
-    line(
-        "Daemon",
-        std::os::unix::net::UnixStream::connect(crate::ipc::socket_path()).is_ok(),
-        "start with naarchy run",
-    );
-    let path = crate::util::config_file();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => line(
-            "Configuration",
-            crate::config::Config::from_toml(&text).is_some(),
-            "invalid TOML; the running app keeps its last valid settings",
-        ),
-        Err(_) => println!("INFO  Configuration — defaults will be created on first launch"),
+    let config_path = crate::util::config_file();
+    let plugins_dir = crate::plugins::plugins_dir();
+    let snapshot = gather_snapshot(&config_path, &plugins_dir);
+    println!("Naarchy {} - desktop check\n", env!("CARGO_PKG_VERSION"));
+    for check in evaluate(&snapshot) {
+        println!("{}", check.format());
     }
-    line("File opening", available("xdg-open"), "install xdg-utils");
-    line(
-        "Timer sound",
-        ["pw-play", "paplay", "aplay", "ffplay", "canberra-gtk-play"]
-            .iter()
-            .any(|p| available(p)),
-        "install pipewire-audio or another supported audio player",
-    );
-    line(
-        "Volume HUD detection",
-        available("pamixer") || available("wpctl"),
-        "install pamixer or wireplumber",
-    );
-    line(
-        "Brightness HUD detection",
-        available("brightnessctl")
-            || Path::new("/sys/class/backlight")
-                .read_dir()
-                .is_ok_and(|mut entries| entries.next().is_some()),
-        "optional: install brightnessctl",
-    );
     println!(
-        "\nConfig: {}\nBindings: naarchy install-binds",
-        path.display()
+        "\nConfig: {}\nPlugins: {}\nBindings: naarchy install-binds",
+        config_path.display(),
+        plugins_dir.display()
     );
+    if snapshot.hyprland_sig || snapshot.hyprland_desktop {
+        println!(
+            "Systemd env: dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Sandbox(PathBuf);
+    impl Sandbox {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "{prefix}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn base_snapshot() -> Snapshot {
+        Snapshot {
+            wayland_display: true,
+            hyprland_sig: true,
+            hyprland_ipc_ok: true,
+            hyprland_desktop: true,
+            dbus_session: true,
+            cli_on_path: true,
+            daemon_running: true,
+            config_state: ConfigState::Valid {
+                plugins_enabled: true,
+                notifications_enabled: false,
+            },
+            plugins: Vec::new(),
+            file_opening: true,
+            timer_sound: true,
+            volume_hud: true,
+            brightness_hud: true,
+        }
+    }
+
+    #[test]
+    fn distinguishes_blockers_warnings_and_optional_info() {
+        let mut s = base_snapshot();
+        s.wayland_display = false;
+        s.hyprland_sig = false;
+        s.hyprland_ipc_ok = false;
+        s.hyprland_desktop = true;
+        s.cli_on_path = false;
+        s.config_state = ConfigState::InvalidToml;
+        s.timer_sound = false;
+        let checks = evaluate(&s);
+        let find = |name: &str| checks.iter().find(|c| c.label == name).unwrap();
+        assert_eq!(find("Wayland session").status, Status::Fail);
+        assert_eq!(find("Configuration").status, Status::Fail);
+        assert_eq!(find("Hyprland integration").status, Status::Warn);
+        assert_eq!(find("CLI on PATH").status, Status::Warn);
+        assert_eq!(find("Timer sound").status, Status::Info);
+    }
+
+    #[test]
+    fn reports_valid_and_invalid_plugins_and_sanitizes_control_chars() {
+        let mut s = base_snapshot();
+        s.plugins = vec![
+            PluginCheck {
+                dir_name: "good".into(),
+                enabled: true,
+                error: None,
+            },
+            PluginCheck {
+                dir_name: "bad\x1b[31m".into(),
+                enabled: true,
+                error: Some("bad\nline\x07error".into()),
+            },
+        ];
+        let checks = evaluate(&s);
+        let summary = checks.iter().find(|c| c.label == "Plugins").unwrap();
+        assert_eq!(summary.status, Status::Warn);
+        assert!(summary.detail.as_deref().unwrap().contains("1 invalid"));
+        let detail = checks
+            .iter()
+            .find(|c| c.label.starts_with("Plugin "))
+            .unwrap();
+        assert_eq!(detail.status, Status::Warn);
+        assert!(!detail.label.contains('\x1b'));
+        let msg = detail.detail.as_deref().unwrap();
+        assert!(!msg.contains('\n') && !msg.contains('\x07'));
+    }
+
+    #[test]
+    fn notifications_hint_only_appears_when_enabled() {
+        let s = base_snapshot();
+        assert!(!evaluate(&s).iter().any(|c| c.label == "Notifications"));
+        let mut s2 = base_snapshot();
+        s2.config_state = ConfigState::Valid {
+            plugins_enabled: false,
+            notifications_enabled: true,
+        };
+        let checks = evaluate(&s2);
+        assert!(checks
+            .iter()
+            .any(|c| c.label == "Notifications" && c.status == Status::Info));
+        assert!(checks.iter().any(|c| {
+            c.label == "Plugins"
+                && c.detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("features.plugins = false"))
+        }));
+    }
+
+    #[test]
+    fn invalid_config_never_leaks_secret_urls_and_inspection_is_read_only() {
+        let sandbox = Sandbox::new("naarchy-doctor-ro");
+        let missing_cfg = sandbox.0.join("missing/config.toml");
+        let missing_plugins = sandbox.0.join("missing/plugins");
+        assert!(matches!(inspect_config(&missing_cfg), ConfigState::Missing));
+        assert!(inspect_plugins(&missing_plugins).is_empty());
+        assert!(!sandbox.0.join("missing").exists());
+
+        let secret_cfg = sandbox.0.join("secret.toml");
+        std::fs::write(
+            &secret_cfg,
+            "[calendar]\nfeeds = [\"https://secret.example/private-token-999\"]\n[broken",
+        )
+        .unwrap();
+        let state = inspect_config(&secret_cfg);
+        assert!(matches!(state, ConfigState::InvalidToml));
+        let mut s = base_snapshot();
+        s.config_state = state;
+        let rendered: String = evaluate(&s)
+            .into_iter()
+            .map(|c| c.format())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!rendered.contains("private-token-999"));
+
+        // Unreadable directory at config path reports Unreadable, not Missing.
+        let dir_cfg = sandbox.0.join("cfg-dir");
+        std::fs::create_dir(&dir_cfg).unwrap();
+        assert!(matches!(
+            inspect_config(&dir_cfg),
+            ConfigState::Unreadable(_)
+        ));
+
+        // Plugin inspection surfaces chmod go-w error on group-writable plugin.toml.
+        let plug_root = sandbox.0.join("plugins");
+        let bad_plug = plug_root.join("loose");
+        std::fs::create_dir_all(&bad_plug).unwrap();
+        std::fs::set_permissions(&bad_plug, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let manifest = bad_plug.join("plugin.toml");
+        std::fs::write(
+            &manifest,
+            "name = \"loose\"\nversion = \"1\"\napi = 1\nexec = \"run\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let found = inspect_plugins(&plug_root);
+        assert_eq!(found.len(), 1);
+        assert!(found[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("chmod go-w")));
+    }
 }

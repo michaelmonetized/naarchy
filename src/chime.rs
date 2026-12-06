@@ -84,8 +84,10 @@ struct Alarm {
 
 static ALARM: Mutex<Option<Alarm>> = Mutex::new(None);
 
+pub(crate) const PLAYERS: [&str; 5] = ["pw-play", "paplay", "aplay", "ffplay", "canberra-gtk-play"];
+
 fn spawn_player(path: &str) -> Option<Child> {
-    for player in ["pw-play", "paplay", "aplay", "ffplay", "canberra-gtk-play"] {
+    for player in PLAYERS {
         let mut cmd = Command::new(player);
         if player == "ffplay" {
             cmd.arg("-nodisp")

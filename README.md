@@ -1,121 +1,140 @@
 # Naarchy
 
-A little space for everything you are doing.
+A free, open-source Linux dynamic island and notch for Hyprland, Omarchy, and Wayland — bringing a file shelf (Inbox), clipboard history, focus timer, media controls, calendar, island notifications, HUDs, and live-activity plugins to the top of your screen.
 
-Naarchy brings a file shelf, clipboard history, music controls, a focus timer,
-and your calendar to the top of your Linux desktop. Drop something in, get back
-to work, and pick it up when you need it.
+Built with Rust and GTK4 (MIT). Requires Linux on a Wayland compositor supporting `wlr-layer-shell` (Hyprland and Omarchy add hover-open, fullscreen hiding, and compositor blur; clicking the island and CLI verbs work on other layer-shell compositors). A physical display notch is optional.
 
-Built with Rust and GTK4 for Omarchy and Hyprland. Free software, licensed under MIT.
+![Naarchy Linux dynamic island Home view on Hyprland with focus timer presets, media launcher shortcuts, and bottom navigation tabs](docs/screenshots/v0.4/home.png)
 
-![Naarchy Home with timer presets, music launchers, and labeled navigation](docs/screenshots/v0.4/home.png)
+*Captured on Hyprland with demonstration content.*
 
-*The 0.4 interface, captured on Hyprland with demonstration content.*
+## Quickstart
 
-## Your everyday essentials
+### Option A: Prebuilt Linux binaries
 
-- **Inbox.** Park files, images, and text. Open or reveal files, copy paths, pin
-  the things you keep reaching for, and drag files back into another application.
-- **Clipboard.** Search text and image history, copy an item again, pin favorites,
-  and clear everything you have not pinned. History survives a restart.
-- **Focus.** Set a countdown from Home or the command line. Pause and resume it;
-  a visual bell and repeating sound announce the finish.
-- **Music.** See your current MPRIS player, album art, and transport controls.
-  When nothing is playing, launch Spotify or cliamp from Home.
-- **Calendar.** Browse the month and add ICS feeds for your agenda. Open meeting
-  links and directions. Travel estimates are optional.
-- **Make it yours.** Choose your Home widgets, follow your Omarchy colors, and
-  adjust the island's size and position. Use volume and brightness HUDs from
-  your existing desktop bindings.
+Download the latest archive (`x86_64` or `aarch64`, glibc 2.39+) and `SHA256SUMS` from [GitHub Releases](https://github.com/michaelmonetized/naarchy/releases/latest).
 
-A physical display notch is optional. Hover and fullscreen detection use Hyprland;
-clicking the island and the CLI work on compatible Wayland compositors with layer shell.
+Install the GTK 4.14+ and `gtk4-layer-shell` 1.0+ runtime libraries for your distribution:
 
-| A place to put things | Find that thing you copied |
-|---|---|
-| ![Inbox with parked files and an image](docs/screenshots/v0.4/inbox.png) | ![Searchable clipboard history](docs/screenshots/v0.4/clipboard.png) |
+- **Arch Linux / Omarchy:** `sudo pacman -S --needed gtk4 gtk4-layer-shell`
+- **Fedora:** `sudo dnf install gtk4 gtk4-layer-shell`
+- **Debian 13+ / Ubuntu 24.10+:** `sudo apt install libgtk-4-1 libgtk4-layer-shell0` (Ubuntu 24.04 LTS and older Debian releases require building `gtk4-layer-shell` from source; GTK 4.14+ and `gtk4-layer-shell` 1.0+ are required)
 
-## Get started
+Verify the checksum, unpack, and run the installer (swap `x86_64` for `aarch64` on ARM64):
 
-On Arch Linux or Omarchy, install the build dependencies and build the source:
+```bash
+sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf naarchy-x86_64-unknown-linux-gnu.tar.gz
+cd naarchy-x86_64-unknown-linux-gnu
+bash scripts/install.sh
+```
+
+`scripts/install.sh` installs `~/.local/bin/naarchy`, the desktop launcher, icon, and `~/.config/systemd/user/naarchy.service` without starting the service. Make sure `~/.local/bin` is on your `PATH`.
+
+### Option B: Build from source
+
+Building requires Rust **1.92 or newer**, a C toolchain, `pkg-config`, GTK 4.14+, and `gtk4-layer-shell` 1.0+. On Arch Linux or Omarchy:
 
 ```bash
 sudo pacman -S --needed base-devel gtk4 gtk4-layer-shell rust
 git clone https://github.com/michaelmonetized/naarchy.git
 cd naarchy
-cargo install --path . --locked
-~/.cargo/bin/naarchy run
+cargo build --release --locked
+bash scripts/install.sh
 ```
 
-Rust **1.92 or newer** is required. Run inside your Wayland desktop session.
+See [Installation and troubleshooting](docs/INSTALL.md) for Fedora/Debian build packages, `cargo install`, optional tools (`pamixer`/`wpctl`, `brightnessctl`, Nerd Fonts), updates, and removal.
 
-Prebuilt ARM64 and x86-64 Linux packages are available from
-[GitHub Releases](https://github.com/michaelmonetized/naarchy/releases/latest).
-Install GTK 4.14+ and gtk4-layer-shell 1.0+, verify `SHA256SUMS`, extract the
-package for your architecture, and run `bash scripts/install.sh` inside it.
-The installer does not start the service. See the
-[installation guide](docs/INSTALL.md#release-artifacts-and-arch-packaging).
+### Start and verify
 
-Click the island to open it, drop a file into Inbox, and try a short timer:
+Import your Wayland and Hyprland session variables into `systemd --user` and start the service:
 
 ```bash
-naarchy timer 10s
-naarchy tab clipboard
-naarchy doctor
-```
-
-To install the supplied keyboard shortcuts, review `naarchy install-binds` and
-copy the bindings you want into your Hyprland configuration. The suggested
-shortcuts are `Super+N` for the panel, `Super+Shift+N` for Inbox, and `Super+V`
-for Clipboard; they take effect after you add the bindings.
-
-For reliable autostart after a source installation:
-
-```bash
-mkdir -p ~/.config/systemd/user
-sed 's|ExecStart=/usr/bin/naarchy run|ExecStart=%h/.cargo/bin/naarchy run|' \
-  contrib/naarchy.service > ~/.config/systemd/user/naarchy.service
-dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP
+dbus-update-activation-environment --systemd \
+  WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE
 systemctl --user daemon-reload
 systemctl --user enable --now naarchy.service
 ```
 
-[Installation and troubleshooting](docs/INSTALL.md) covers optional dependencies,
-other installation methods, compositor setup, updates, and removal.
+Once the island appears at the top of your screen, verify and try it from the same terminal:
+
+```bash
+naarchy doctor
+naarchy timer 10s
+naarchy tab clipboard
+```
+
+Prefer a quick foreground test first? Run `naarchy run` in one terminal, test `naarchy doctor` and `naarchy timer 10s` from a second terminal, and stop it with `naarchy quit` before enabling `naarchy.service`.
+
+### Keyboard shortcuts
+
+Print the suggested Hyprland shortcuts, blur rules (Hyprland 0.53+ with `< 0.53` fallback), and session-environment `exec-once` line:
+
+```bash
+naarchy install-binds
+```
+
+Copy the lines you want into your Hyprland config (`Super+N` toggle, `Super+Shift+N` Inbox, `Super+V` Clipboard, plus HUD and optional notification bindings) and run `hyprctl reload`.
+
+Inside the open panel, use `Escape` to close, `Ctrl+1`–`Ctrl+5` to switch tabs, `Ctrl+F` to jump to Clipboard search, and `Tab` to move across controls.
+
+## Features
+
+- **Inbox.** Drag and drop files, images, links, and text into a temporary shelf. Open, reveal, copy paths, pin favorites, and drag files back into other apps. Removing items or clearing Inbox never deletes original files.
+- **Clipboard.** Search local text and image history, recopy with one click, pin items you reuse, and clear unpinned entries. History persists across restarts.
+- **Focus timer.** Start a countdown from Home or with `naarchy timer 25m`. Tracks progress on the collapsed island and finishes with a repeating chime and fullscreen visual bell.
+- **Music.** Displays active MPRIS track art and transport controls; offers Spotify and cliamp launchers when idle.
+- **Calendar.** Browse the month grid immediately and add iCalendar (ICS) feeds for your agenda, meeting links, directions, and opt-in travel estimates.
+- **Island notifications.** Optionally own `org.freedesktop.Notifications` (`features.notifications = true`) to show a bell counter, one brief peek card under the notch, and shared Omarchy Do Not Disturb state. See [Notifications](docs/CONFIG.md#notifications).
+- **Live-activity plugins.** Extend the island with any-language stdio plugin packages (`naarchy plugin install`), including the bundled `t3-live` plugin for active T3 Code runs. See [Plugins](docs/PLUGINS.md).
+- **HUDs and theming.** Trigger volume, brightness, microphone, battery, or custom HUDs from your desktop bindings (`naarchy hud`). Automatically follows your active Omarchy theme and supports physical-notch sizing.
+
+## Screenshots
+
+### Inbox
+
+Park files, images, links, and snippets while moving between windows, then drag them straight back out.
+
+![Naarchy Inbox file shelf showing parked files and an image thumbnail](docs/screenshots/v0.4/inbox.png)
+
+### Clipboard history
+
+Filter copied text and images with `Ctrl+F`, pin frequent snippets, and clear unpinned history in one click.
+
+![Naarchy Wayland clipboard history view with search bar and copied text entries](docs/screenshots/v0.4/clipboard.png)
+
+### Calendar
+
+Inspect the month grid out of the box; agenda rows populate once you add one or more ICS feed URLs in Preferences or `config.toml`.
+
+![Naarchy Calendar view displaying a monthly calendar grid beside the empty Today agenda panel](docs/screenshots/v0.4/calendar.png)
+
+### Widgets
+
+Choose which widgets appear on Home (Timer, Media, Clock); your layout is saved independently of feature flags.
+
+![Naarchy Widgets view showing Media, Timer, and Clock toggles for the Home panel](docs/screenshots/v0.4/widgets.png)
 
 ## Preferences and privacy
 
-The settings button opens native Preferences for appearance, motion, behavior,
-and feature controls. Advanced settings are available in
-`~/.config/naarchy/config.toml`. Appearance changes reload while Naarchy is
-running. Restart after changing service feature flags or calendar feeds. Home
-widget choices are saved separately.
+Click the settings gear in the panel to open native Preferences (`Escape` closes it; **Open config** launches `~/.config/naarchy/config.toml` in your editor). Appearance changes reload live; changes to service feature flags or calendar feeds take effect after restarting Naarchy.
 
-A fresh first start on local October 10 gets a brief binary-confetti welcome.
-On October 31 the island occasionally wears fangs, cartoon drips, or a bat.
-Both respect Reduce motion; Halloween costumes can be disabled in Preferences.
-See [seasonal details](docs/CONFIG.md#seasonal-details) for timing and first-run
-behavior.
+**Motion and accessibility.** Enabling **Reduce motion** in Preferences (or turning off GTK desktop animations) removes spring and CSS transitions, replaces the timer's flashing visual bell with a steady high-contrast screen, and skips seasonal animations. All interactive controls support keyboard navigation and visible focus rings.
 
-Clipboard and shelf content stay on your machine. Their state and image files
-are saved with owner-only permissions. Clipboard history is **not encrypted**;
-anything you copy can enter history while capture is enabled. Disable the
-Clipboard feature to stop capture, and clear unpinned history from its page.
-Parked files are references to the originals; clearing Inbox does not delete them.
+**Seasonal details.** Optional local October 10 first-run welcome and October 31 island silhouettes respect Reduce motion and can be turned off in Preferences; see [seasonal details](docs/CONFIG.md#seasonal-details).
 
-Naarchy has no telemetry. Network access is used for your configured calendar
-feeds, artwork URLs supplied by media players, and optional travel estimates.
-When enabled, travel estimates send event addresses to OpenStreetMap's Nominatim,
-request approximate location from IPinfo (with ipapi.co as a fallback), and send route coordinates to OSRM.
-Directions and meeting buttons open the relevant site only when selected.
-Private calendar feed URLs are credentials: keep your configuration private.
+**Privacy and trust.** Clipboard and Inbox data stay on your machine under owner-only permissions (`0600`/`0700`). Clipboard history is **not encrypted** — anything you copy is recorded while capture is enabled; disable Clipboard in Preferences to stop capture. Naarchy has **no telemetry**. Network requests occur only for your configured ICS calendar feeds, MPRIS artwork URLs, and optional travel estimates (IPinfo/ipapi.co for approximate location, OpenStreetMap Nominatim for geocoding, and OSRM for routing). Installed plugins execute directly as your user without a shell and must be owned by you and not group- or world-writable; see [Plugin trust and safety](docs/PLUGINS.md#trust-and-safety).
 
-## Learn more
+## Documentation
 
-[Configuration](docs/CONFIG.md) · [CLI reference](docs/CLI.md) ·
-[Plugins](docs/PLUGINS.md) · [Roadmap](ROADMAP.md) ·
-[Theming](docs/THEMING.md) · [Product scope](docs/COMPARISON.md) ·
-[Validation](docs/VALIDATION.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
-
-Linux is the supported platform. Naarchy does not currently provide every feature
-of macOS notch applications; the product scope lists the boundaries explicitly.
+- [Installation and troubleshooting](docs/INSTALL.md) — distro dependencies, autostart, notch sizing, updates, uninstall, and [Troubleshooting](docs/INSTALL.md#troubleshooting)
+- [Configuration](docs/CONFIG.md) — `config.toml` schema, notifications setup, file locations, and seasonal details
+- [CLI reference](docs/CLI.md) — every daemon and client verb, tab aliases, HUD syntax, and exit codes
+- [Plugins](docs/PLUGINS.md) — plugin package layout, JSON-lines API 1, trust model, and `t3-live`
+- [Theming](docs/THEMING.md) — Omarchy palette sync, manual hex overrides, and Hyprland blur rules
+- [Product scope](docs/COMPARISON.md) — implemented capabilities and explicit boundaries
+- [Roadmap](ROADMAP.md) — current and planned work
+- [Validation](docs/VALIDATION.md) — local testing and headless verification
+- [Changelog](CHANGELOG.md) — release history
+- [Contributing](CONTRIBUTING.md) — local check commands and pull request expectations
+- [GitHub Releases](https://github.com/michaelmonetized/naarchy/releases/latest) — prebuilt Linux tarballs and `SHA256SUMS`

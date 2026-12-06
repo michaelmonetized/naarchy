@@ -2,10 +2,12 @@
 Description=Naarchy notch island
 PartOf=graphical-session.target
 After=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 ExecStart=/usr/bin/naarchy run
-Restart=on-abnormal
+Restart=on-failure
 RestartSec=2
 
 [Install]

@@ -1,21 +1,32 @@
 use std::io::{BufRead, BufReader};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::services::{Event, EventTx};
 
-fn hypr_dirs() -> Option<(PathBuf, PathBuf)> {
-    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
-    let base: PathBuf = std::env::var("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(format!("/run/user/{}", unsafe { uid() })))
-        .join("hypr")
-        .join(&sig);
+pub(crate) fn hypr_dirs_from(
+    runtime_dir: &Path,
+    signature: Option<&std::ffi::OsStr>,
+) -> Option<(PathBuf, PathBuf)> {
+    let sig = signature.filter(|s| !s.is_empty())?;
+    let sig_path = Path::new(sig);
+    let mut parts = sig_path.components();
+    if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
+        return None;
+    }
+    let base = runtime_dir.join("hypr").join(sig_path);
     // Resolve runtime-directory aliases before connecting: sockaddr_un has a
     // 108-byte path limit even when a longer symlink names a valid socket.
     let base = socket_base(base);
     Some((base.join(".socket.sock"), base.join(".socket2.sock")))
+}
+
+fn hypr_dirs() -> Option<(PathBuf, PathBuf)> {
+    hypr_dirs_from(
+        &crate::util::runtime_dir(),
+        crate::util::non_empty_env("HYPRLAND_INSTANCE_SIGNATURE").as_deref(),
+    )
 }
 
 fn socket_base(base: PathBuf) -> PathBuf {
@@ -25,20 +36,7 @@ fn socket_base(base: PathBuf) -> PathBuf {
     }
 }
 
-unsafe fn uid() -> u32 {
-    extern "C" {
-        fn getuid() -> u32;
-    }
-    getuid()
-}
-
-pub fn available() -> bool {
-    hypr_dirs().map(|(a, _)| a.exists()).unwrap_or(false)
-}
-
-/// One-shot IPC request (e.g. "cursorpos", "monitors", "activewindow").
-pub fn request(req: &str) -> Option<String> {
-    let (cmd, _) = hypr_dirs()?;
+fn request_at(cmd: &Path, req: &str) -> Option<String> {
     let mut stream = UnixStream::connect(cmd).ok()?;
     stream
         .set_read_timeout(Some(Duration::from_millis(300)))
@@ -51,6 +49,12 @@ pub fn request(req: &str) -> Option<String> {
     // JSON replies span multiple lines; read_line returned only "[" for monitors.
     let bytes = super::read_limited(stream, 1024 * 1024).ok()?;
     Some(String::from_utf8(bytes).ok()?.trim_end().to_string())
+}
+
+/// One-shot IPC request (e.g. "cursorpos", "monitors", "activewindow", "version").
+pub fn request(req: &str) -> Option<String> {
+    let (cmd, _) = hypr_dirs()?;
+    request_at(&cmd, req)
 }
 
 pub struct HyprlandHandle {
@@ -78,7 +82,10 @@ pub struct HoverZone {
 pub fn spawn(tx: EventTx, zone: HoverZone, hover_ms: u64, hover_open: bool) -> HyprlandHandle {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    if !available() {
+    let Some((cmd_sock, ev_sock)) = hypr_dirs() else {
+        return HyprlandHandle { stop };
+    };
+    if !cmd_sock.exists() {
         return HyprlandHandle { stop };
     }
 
@@ -86,8 +93,9 @@ pub fn spawn(tx: EventTx, zone: HoverZone, hover_ms: u64, hover_open: bool) -> H
     {
         let tx = tx.clone();
         let stop2 = stop.clone();
+        let cmd = cmd_sock.clone();
+        let ev = ev_sock;
         std::thread::spawn(move || {
-            let Some((_, ev)) = hypr_dirs() else { return };
             let mut last_fullscreen = None;
             while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
                 let Ok(stream) = UnixStream::connect(&ev) else {
@@ -97,7 +105,7 @@ pub fn spawn(tx: EventTx, zone: HoverZone, hover_ms: u64, hover_open: bool) -> H
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                 let mut reader = BufReader::new(stream);
                 let mut line = String::new();
-                refresh_fullscreen(&tx, &mut last_fullscreen);
+                refresh_fullscreen(&cmd, &tx, &mut last_fullscreen);
                 loop {
                     if stop2.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
@@ -135,7 +143,7 @@ pub fn spawn(tx: EventTx, zone: HoverZone, hover_ms: u64, hover_open: bool) -> H
                         // Events describe a window transition, not necessarily the
                         // active workspace. Query current state so leaving a full-
                         // screen workspace reliably restores the island.
-                        refresh_fullscreen(&tx, &mut last_fullscreen);
+                        refresh_fullscreen(&cmd, &tx, &mut last_fullscreen);
                     }
                     line.clear();
                 }
@@ -149,24 +157,25 @@ pub fn spawn(tx: EventTx, zone: HoverZone, hover_ms: u64, hover_open: bool) -> H
     if hover_open {
         let tx = tx.clone();
         let stop2 = stop.clone();
+        let cmd = cmd_sock;
         std::thread::spawn(move || {
             let band = zone.band_px.max(1.0);
             let dwell = Duration::from_millis(hover_ms.clamp(60, 2000));
             let mut in_band_since: Option<Instant> = None;
             let mut sent_open = false;
             let mut opened_monitor = String::new();
-            let mut monitors = monitor_boxes();
+            let mut monitors = monitor_boxes(&cmd);
             let mut mon_tick = Instant::now();
             let mut last_y = 9999.0_f64;
             while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
                 if mon_tick.elapsed() > Duration::from_secs(8) {
-                    let updated = monitor_boxes();
+                    let updated = monitor_boxes(&cmd);
                     if !updated.is_empty() {
                         monitors = updated;
                     }
                     mon_tick = Instant::now();
                 }
-                let pos = request("cursorpos");
+                let pos = request_at(&cmd, "cursorpos");
                 match pos.and_then(|p| parse_pos(&p)) {
                     Some((x, y)) => {
                         let monitor = monitors.iter().find(|m| m.contains(x, y));
@@ -231,8 +240,9 @@ fn fullscreen_from_window(raw: &str) -> Option<bool> {
     }))
 }
 
-fn refresh_fullscreen(tx: &EventTx, last: &mut Option<bool>) {
-    let Some(on) = request("j/activewindow").and_then(|raw| fullscreen_from_window(&raw)) else {
+fn refresh_fullscreen(cmd: &Path, tx: &EventTx, last: &mut Option<bool>) {
+    let Some(on) = request_at(cmd, "j/activewindow").and_then(|raw| fullscreen_from_window(&raw))
+    else {
         return;
     };
     if *last != Some(on) {
@@ -266,8 +276,8 @@ impl MonitorBox {
     }
 }
 
-fn monitor_boxes() -> Vec<MonitorBox> {
-    request("j/monitors")
+fn monitor_boxes(cmd: &Path) -> Vec<MonitorBox> {
+    request_at(cmd, "j/monitors")
         .map(|raw| parse_monitors(&raw))
         .unwrap_or_default()
 }
@@ -381,5 +391,25 @@ mod tests {
             monitors[0].width,
             &zone
         ));
+    }
+
+    #[test]
+    fn hypr_dirs_rejects_empty_and_traversal_signatures() {
+        use std::ffi::OsStr;
+        let rt = Path::new("/run/user/1000");
+        assert!(hypr_dirs_from(rt, None).is_none());
+        assert!(hypr_dirs_from(rt, Some(OsStr::new(""))).is_none());
+        assert!(hypr_dirs_from(rt, Some(OsStr::new("../other"))).is_none());
+        assert!(hypr_dirs_from(rt, Some(OsStr::new("a/b"))).is_none());
+        assert!(hypr_dirs_from(rt, Some(OsStr::new("/abs"))).is_none());
+        let (cmd, ev) = hypr_dirs_from(rt, Some(OsStr::new("sig_123"))).unwrap();
+        assert_eq!(
+            cmd,
+            PathBuf::from("/run/user/1000/hypr/sig_123/.socket.sock")
+        );
+        assert_eq!(
+            ev,
+            PathBuf::from("/run/user/1000/hypr/sig_123/.socket2.sock")
+        );
     }
 }

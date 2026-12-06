@@ -1,5 +1,61 @@
 # Changelog
 
+## Unreleased
+
+- **Install and first-run reliability:**
+  - `contrib/hyprland.conf` and `naarchy install-binds` now share a single source
+    of truth, import `HYPRLAND_INSTANCE_SIGNATURE` into `systemd --user`, use
+    Hyprland 0.53+ `layerrule = blur on, ignore_alpha 0.2, match:namespace naarchy`
+    (with `< 0.53` commented fallback), and route `XF86AudioMute` through
+    `naarchy hud volume auto`.
+  - `contrib/naarchy.service` now uses `Restart=on-failure` with burst limits
+    (`StartLimitIntervalSec=60`, `StartLimitBurst=5`, `RestartSec=2`) so
+    `naarchy quit` stops cleanly and fatal Wayland/GTK startup failures are
+    propagated via process exit code instead of exiting `0`.
+  - `scripts/install.sh` selects `bin/naarchy` cleanly in release tarballs,
+    honors `CARGO_TARGET_DIR`, validates and normalizes `PREFIX`/`DESTDIR`
+    trailing slashes, uses separate Desktop Entry vs systemd `ExecStart=`
+    escaping, installs via `mktemp` + `install -Dm644`, warns when the install
+    directory is missing from `PATH`, and prints exact session-import commands.
+  - Default `config.toml` creation and `ConfigWatcher` startup now run after GTK
+    activation and first-run recording so pre-UI startup failures do not consume
+    first-run eligibility or trigger a spurious reload.
+  - `Config::DEFAULT_CONFIG` aligns with [docs/CONFIG.md](docs/CONFIG.md)
+    (removing unsupported `rgba()` examples and dead keys, adding `[notifications]`),
+    never overwrites dangling dotfiles symlinks, and creates `~/.config/naarchy`
+    with `0o700` permissions.
+  - Hardened IPC startup (`0o700` parent directory creation/validation and
+    `O_NOFOLLOW` on `naarchy.lock`), plugin manifest/directory checks
+    (`O_NOFOLLOW`, bounded 16 KiB read, private intermediate directory check,
+    `chmod go-w` remediation note for `umask 0002` distros), and env-path
+    validation (`WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`, `XDG_STATE_HOME`, `HOME`,
+    `HYPRLAND_INSTANCE_SIGNATURE`).
+  - Reworked **Open config** in Preferences to launch editors directly without
+    `sh -c`, avoid blocking the GTK thread, and report missing-editor errors in
+    the Preferences status line.
+  - Made Omarchy Do Not Disturb persistence atomic (`0o600`), serialized on a
+    background worker thread, and corruption-safe (backs up invalid JSON before
+    rewriting and aborts if backup fails); gated the 2s DND poll on
+    `features.notifications` with stat-caching.
+- **Diagnostics, CLI, and accessibility:**
+  - Upgraded `naarchy doctor` (strictly read-only, exits `0`) to verify Wayland,
+    live Hyprland IPC, D-Bus, `naarchy` on `PATH`, running daemon, config syntax
+    (without leaking file contents or feed URLs), installed plugin packages
+    (closing the doctor follow-up from [#4](https://github.com/michaelmonetized/naarchy/issues/4)),
+    and optional tools.
+  - Fixed `naarchy hud` argument parsing (rejecting malformed `--5`/`+-5`/`--*`
+    flags with exit `2`), added `wpctl` fallback for `mic` detection, and checked
+    sysfs backlight before spawning `brightnessctl`.
+  - Added a **Plugins** toggle (`features.plugins`) in native Preferences,
+    `Escape`-to-close, `set_accepts_tab(false)` on calendar feeds, GTK4
+    `LabelledBy`/`DescribedBy` relations, status `announce()`, focus rings for
+    switches/spinbuttons/textviews, and GTK animation-setting sync for reduced
+    motion.
+- **Documentation:**
+  - Rewrote [README.md](README.md) with a quickstart (prebuilt binaries, source
+    build, start/verify flow, keyboard shortcuts), screenshots, and aligned
+    install/config/CLI/plugin/theming guides.
+
 ## 0.5.2
 
 - `naarchy notifications dismiss | clear | invoke | dnd [toggle|on|off]`, so
@@ -9,7 +65,7 @@
   `naarchy install-binds` and `contrib/hyprland.conf` include the bindings.
 - When another daemon owns `org.freedesktop.Notifications`, Naarchy now queues
   for the name and takes over when it exits, instead of giving up until restart.
-- docs/CONFIG.md: how to hand the name over from Omarchy's shell.
+- [docs/CONFIG.md](docs/CONFIG.md#notifications): how to hand the name over from Omarchy's shell.
 
 ## 0.5.1
 
@@ -20,7 +76,7 @@
   group/world-writable), run without a shell, restart with backoff, and can
   show at most 8 bounded activities. New `naarchy plugin` commands install,
   list, remove, enable, disable, and run packages; `features.plugins` turns
-  the host off. See docs/PLUGINS.md.
+  the host off. See [docs/PLUGINS.md](docs/PLUGINS.md).
 - Bundled example plugin `contrib/plugins/t3-live`: active T3 Code agent
   threads with project, status, and elapsed time, read from T3 Code's MCP
   server with a read-only credential.

@@ -170,42 +170,196 @@ pub fn parse_omarchy_dnd(raw: &str) -> Option<bool> {
 }
 
 fn omarchy_state_path() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(std::path::Path::new(&home).join(".local/state/omarchy/notifications.json"))
+    crate::omarchy::state_root().map(|dir| dir.join("notifications.json"))
 }
 
-pub fn omarchy_dnd() -> bool {
-    omarchy_state_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|raw| parse_omarchy_dnd(&raw))
-        .unwrap_or(false)
+/// Stat-cached reader for Omarchy's `notifications.json` `dnd` flag.
+/// Strictly read-only: never modifies or backs up files on read.
+#[derive(Default)]
+pub struct DndPollCache {
+    stamp: Option<(std::time::SystemTime, u64, u64)>,
+    value: bool,
+}
+
+impl DndPollCache {
+    pub fn poll(&mut self) -> bool {
+        match omarchy_state_path() {
+            Some(path) => self.poll_at(&path),
+            None => {
+                self.stamp = None;
+                self.value = false;
+                false
+            }
+        }
+    }
+
+    pub(crate) fn poll_at(&mut self, path: &std::path::Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let stamp = meta.modified().ok().map(|t| (t, meta.len(), meta.ino()));
+                if stamp.is_some() && stamp == self.stamp {
+                    return self.value;
+                }
+                match std::fs::read_to_string(path) {
+                    Ok(raw) => {
+                        self.stamp = stamp;
+                        self.value = parse_omarchy_dnd(&raw).unwrap_or(false);
+                    }
+                    Err(_) => {
+                        self.stamp = None;
+                        self.value = false;
+                    }
+                }
+                self.value
+            }
+            Err(_) => {
+                self.stamp = None;
+                self.value = false;
+                false
+            }
+        }
+    }
 }
 
 /// Omarchy's state file with `dnd` set, other keys kept. A missing or broken
 /// file starts from Omarchy's own shape (`{"version":3}`).
+#[cfg(test)]
 pub fn with_omarchy_dnd(raw: Option<&str>, on: bool) -> String {
-    let mut value = raw
+    let parsed = raw
         .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
-        .filter(|v| v.is_object())
-        .unwrap_or_else(|| serde_json::json!({ "version": 3 }));
+        .filter(|v| v.is_object());
+    format_omarchy_dnd_value(parsed, on)
+}
+
+fn format_omarchy_dnd_value(parsed: Option<serde_json::Value>, on: bool) -> String {
+    let mut value = parsed.unwrap_or_else(|| serde_json::json!({ "version": 3 }));
     value["dnd"] = serde_json::Value::Bool(on);
     let mut out = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
     out.push('\n');
     out
 }
 
+fn backup_corrupt_dnd_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state path has no filename",
+        )
+    })?;
+    let mut backup_name = name.to_os_string();
+    backup_name.push(format!(
+        ".recovery-{}-{}-{}",
+        crate::util::now_unix(),
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let backup_path = path.with_file_name(backup_name);
+    crate::util::atomic_write_private(&backup_path, bytes)?;
+    log::warn!(
+        "backed up invalid {} to {}",
+        path.display(),
+        backup_path.display()
+    );
+    Ok(())
+}
+
 /// Persist do-not-disturb where Omarchy keeps it, so the setting is shared and
-/// survives restarts. Written atomically (temp file + rename).
-pub fn set_omarchy_dnd_file(on: bool) -> std::io::Result<()> {
-    let path = omarchy_state_path()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "HOME is not set"))?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+/// survives restarts. Written atomically with `0o600` permissions; invalid
+/// existing files are backed up first and non-`NotFound` read errors abort.
+pub(crate) fn set_omarchy_dnd_file_at(
+    path: &std::path::Path,
+    want: Option<bool>,
+) -> std::io::Result<bool> {
+    let existing = match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let parsed = existing
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+        .filter(|v| v.is_object());
+    if let (Some(bytes), None) = (existing.as_deref(), &parsed) {
+        backup_corrupt_dnd_file(path, bytes)?;
     }
-    let raw = std::fs::read_to_string(&path).ok();
-    let tmp = path.with_extension("json.naarchy-tmp");
-    std::fs::write(&tmp, with_omarchy_dnd(raw.as_deref(), on))?;
-    std::fs::rename(&tmp, &path)
+    let current_on = parsed
+        .as_ref()
+        .and_then(|v| v.get("dnd"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let on = want.unwrap_or(!current_on);
+    let out = format_omarchy_dnd_value(parsed, on);
+    crate::util::atomic_write_private(path, out.as_bytes())?;
+    Ok(on)
+}
+
+pub fn set_omarchy_dnd_file(want: Option<bool>) -> std::io::Result<bool> {
+    let path = omarchy_state_path().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "neither XDG_STATE_HOME nor HOME is set to an absolute path",
+        )
+    })?;
+    set_omarchy_dnd_file_at(&path, want)
+}
+
+struct PendingGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Serialized background writer for Omarchy's `notifications.json`.
+/// Keeps the GTK loop responsive and prevents toggle races or stale 2s polls.
+#[derive(Default)]
+pub struct DndWriter {
+    tx: Option<std::sync::mpsc::Sender<(Option<bool>, crate::services::EventTx)>>,
+    pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl DndWriter {
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+
+    pub fn enqueue(&mut self, want: Option<bool>, event_tx: crate::services::EventTx) {
+        if self.tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<(Option<bool>, crate::services::EventTx)>();
+            let pending = self.pending.clone();
+            match std::thread::Builder::new()
+                .name("naarchy-dnd".into())
+                .spawn(move || {
+                    while let Ok((want, event_tx)) = rx.recv() {
+                        let _guard = PendingGuard(pending.clone());
+                        match set_omarchy_dnd_file(want) {
+                            Ok(on) => event_tx.send(Event::OmarchyDnd(on)),
+                            Err(error) => log::warn!("could not save do-not-disturb: {error}"),
+                        }
+                    }
+                }) {
+                Ok(_) => self.tx = Some(tx),
+                Err(error) => {
+                    log::warn!("could not start do-not-disturb writer: {error}");
+                    return;
+                }
+            }
+        }
+        let Some(sender) = self.tx.as_ref() else {
+            return;
+        };
+        self.pending
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if sender.send((want, event_tx)).is_err() {
+            self.pending
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            self.tx = None;
+        }
+    }
 }
 
 // ---------- gestures ----------
@@ -329,27 +483,8 @@ fn valid_desktop_id(entry: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
-fn which(name: &str) -> Option<std::path::PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|d| d.join(name))
-            .find(|p| p.is_file())
-    })
-}
-
 fn omarchy_focus_helper() -> Option<std::path::PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(p) = std::env::var_os("OMARCHY_PATH") {
-        dirs.push(std::path::PathBuf::from(p).join("bin"));
-    }
-    if let Some(h) = std::env::var_os("HOME") {
-        dirs.push(std::path::PathBuf::from(h).join(".local/share/omarchy/bin"));
-    }
-    dirs.push("/usr/share/omarchy/bin".into());
-    dirs.into_iter()
-        .map(|d| d.join("omarchy-hyprland-focus-app"))
-        .find(|p| p.is_file())
-        .or_else(|| which("omarchy-hyprland-focus-app"))
+    crate::omarchy::find_bin("omarchy-hyprland-focus-app")
 }
 
 /// Raise the sender's window (Omarchy's helper when present, else Hyprland
@@ -390,7 +525,7 @@ fn focus_source(entry: String, app_name: String, launch_if_missing: bool) {
         }
         if launch_if_missing && valid_desktop_id(&entry) {
             let id = entry.trim_end_matches(".desktop");
-            if which("gtk-launch").is_some() {
+            if crate::util::find_in_path("gtk-launch").is_some() {
                 spawn_detached(&["gtk-launch", id]);
             }
         }
@@ -860,5 +995,120 @@ mod tests {
     #[test]
     fn markup_is_stripped_and_entities_decoded() {
         assert_eq!(strip_markup("<b>Tom</b> &amp; Jerry"), "Tom & Jerry");
+    }
+
+    #[test]
+    fn set_omarchy_dnd_file_preserves_data_and_backs_up_corrupt_files() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "naarchy-dnd-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+                let _ = std::fs::set_permissions(
+                    self.0.join("omarchy"),
+                    std::fs::Permissions::from_mode(0o700),
+                );
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+
+        let state = root.join("omarchy/notifications.json");
+        // Missing file -> creates with private permissions and toggles false -> true.
+        assert!(set_omarchy_dnd_file_at(&state, None).unwrap());
+        assert_eq!(
+            std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Toggle true -> false.
+        assert!(!set_omarchy_dnd_file_at(&state, None).unwrap());
+
+        // Corrupt existing JSON is backed up before replacement.
+        std::fs::write(&state, b"{not valid json").unwrap();
+        assert!(set_omarchy_dnd_file_at(&state, Some(true)).unwrap());
+        let parent = state.parent().unwrap();
+        let backups: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("notifications.json.recovery-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read(backups[0].path()).unwrap(),
+            b"{not valid json"
+        );
+        assert_eq!(
+            std::fs::metadata(backups[0].path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // If backup cannot be written (read-only directory), abort without clobbering.
+        std::fs::write(&state, b"[1, 2, 3]").unwrap();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = set_omarchy_dnd_file_at(&state, Some(false));
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&state).unwrap(), b"[1, 2, 3]");
+
+        // Non-NotFound read error (directory at file path) propagates without writing.
+        let as_dir = root.join("as-dir");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert!(set_omarchy_dnd_file_at(&as_dir, Some(true)).is_err());
+        assert!(as_dir.is_dir());
+    }
+
+    #[test]
+    fn dnd_poll_cache_tracks_changes_and_missing_file_read_only() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "naarchy-dnd-poll-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+
+        let state = root.join("notifications.json");
+        let mut cache = DndPollCache::default();
+        assert!(!cache.poll_at(&state));
+
+        std::fs::write(&state, r#"{"version":3,"dnd":true}"#).unwrap();
+        assert!(cache.poll_at(&state));
+        assert!(cache.poll_at(&state));
+
+        // Corrupt JSON is never modified or backed up by polling.
+        std::fs::write(&state, "{broken").unwrap();
+        assert!(!cache.poll_at(&state));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+
+        // Removing the file resets cached state to false.
+        std::fs::write(&state, r#"{"version":3,"dnd":true}"#).unwrap();
+        assert!(cache.poll_at(&state));
+        std::fs::remove_file(&state).unwrap();
+        assert!(!cache.poll_at(&state));
     }
 }

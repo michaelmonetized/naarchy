@@ -59,6 +59,9 @@ max_image_bytes = 8388608
 [hud]
 timeout_ms = 1400
 
+[notifications]
+peek = true               # one brief card per new notification; false = bell + count only
+
 [clock]
 format = "%H:%M"
 show_in_pill = false      # the bar already has a clock
@@ -106,7 +109,8 @@ items and clear again, or remove each pinned entry.
 ## Calendar privacy
 
 Feed URLs may contain private access tokens. Keep this file private and avoid
-including the URLs in logs or screenshots. With `travel_times = false`, Naarchy
+including the URLs in logs or screenshots. (`naarchy doctor` checks config syntax
+without printing file contents or feed URLs.) With `travel_times = false`, Naarchy
 does not request automatic geolocation or send calendar addresses to routing
 services. Enabling it uses IPinfo (or ipapi.co) for an approximate starting location, Nominatim
 for event addresses, and OSRM for estimated driving time. Estimates are approximate.
@@ -124,8 +128,9 @@ and notifications live on the island instead of piling up as cards:
   without a timeout stay until you act. `[notifications] peek = false` turns peek
   cards off: bell and count only.
 - **Left click** anywhere on a notification runs its default action (the
-  freedesktop `default` action, else its first action; Omarchy's `omarchy-exec`
-  hint when present), focuses the sending app's window (Omarchy's
+  freedesktop `default` action, else its first action; or when Omarchy's
+  `omarchy-exec` hint is present, runs that hint's command via `sh -c`, matching
+  Omarchy's own notification behavior), focuses the sending app's window (Omarchy's
   `omarchy-hyprland-focus-app` when installed, else Hyprland IPC by window class
   from the `desktop-entry` hint or app name), and dismisses it. When there is no
   action and no window, the app's desktop entry is launched with `gtk-launch`.

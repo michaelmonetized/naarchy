@@ -353,7 +353,7 @@ textview.na-entry text {{ color: {fg}; background-color: transparent; }}
 .na-dock-label {{ font-size: 11px; font-weight: 600; color: {fg_dim}; }}
 .na-widget-description {{ font-size: 11px; color: {fg_dim}; }}
 button:disabled {{ opacity: 0.42; }}
-button:focus-visible, entry:focus-within, row:focus-visible, flowboxchild:focus-visible, drawingarea:focus-visible {{
+button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus-within, textview:focus-visible, row:focus-visible, flowboxchild:focus-visible, drawingarea:focus-visible {{
   outline: 2px solid {accent};
   outline-offset: 3px;
 }}

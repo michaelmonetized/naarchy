@@ -212,7 +212,9 @@ impl Shared {
             let pal = crate::theme::resolve(&cfg, self.dark.get());
             *self.cached_palette.borrow_mut() = pal;
             let mut css = crate::theme::build_css(&cfg, self.dark.get());
-            if cfg.appearance.reduce_motion {
+            let reduced = cfg.appearance.reduce_motion
+                || gtk4::Settings::default().is_some_and(|s| !s.is_gtk_enable_animations());
+            if reduced {
                 css.push_str("\n* { transition-duration: 0ms; animation: none; }\n");
             }
             css

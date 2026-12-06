@@ -23,6 +23,7 @@ use services::{Event, Verb};
 
 struct Startup {
     cfg: Config,
+    cfg_path: std::path::PathBuf,
     first_run: Option<first_run::FirstRun>,
     event_rx: mpsc::Receiver<Event>,
     verb_rx: mpsc::Receiver<Verb>,
@@ -77,8 +78,10 @@ fn main() {
 }
 
 fn start_daemon() {
-    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        eprintln!("naarchy: WAYLAND_DISPLAY is not set");
+    if util::non_empty_env("WAYLAND_DISPLAY").is_none() {
+        eprintln!(
+            "naarchy: WAYLAND_DISPLAY is not set (start Naarchy inside a Wayland session, or import WAYLAND_DISPLAY into systemd --user)"
+        );
         std::process::exit(1);
     }
 
@@ -103,7 +106,6 @@ fn start_daemon() {
                 None
             }
         };
-    Config::save_default_if_missing(&cfg_path);
     let cfg = match Config::load(&cfg_path) {
         Ok(cfg) => cfg,
         Err(error) => {
@@ -193,18 +195,6 @@ fn start_daemon() {
         services::clipboard::spawn(tx);
     }
 
-    // Config hot-reload → forwarded as events
-    {
-        let tx = event_tx.clone();
-        std::thread::spawn(move || {
-            let (ctx, crx) = mpsc::channel::<Config>();
-            let _watcher = config::ConfigWatcher::spawn(cfg_path, ctx);
-            while let Ok(new_cfg) = crx.recv() {
-                tx.send(Event::ConfigChanged(Box::new(new_cfg)));
-            }
-        });
-    }
-
     // GTK application
     let gtk_app = gtk4::Application::builder()
         .application_id("app.naarchy.Naarchy")
@@ -214,6 +204,7 @@ fn start_daemon() {
     {
         *STARTUP.lock().unwrap() = Some(Startup {
             cfg,
+            cfg_path,
             first_run,
             event_rx,
             verb_rx,
@@ -225,6 +216,7 @@ fn start_daemon() {
                 app::run(
                     gtk_app,
                     s.cfg,
+                    s.cfg_path,
                     s.event_rx,
                     s.verb_rx,
                     s.event_tx,
@@ -241,9 +233,18 @@ fn start_daemon() {
         crate::app::dismiss_welcome();
         crate::app::stop_seasonal();
         crate::chime::alarm_stop();
-        if let Some(host) = PLUGIN_HOST.lock().ok().and_then(|mut h| h.take()) {
-            host.shutdown();
-        }
+        shutdown_plugins();
     });
-    gtk_app.run_with_args(&["naarchy"]);
+    let exit_code = gtk_app.run_with_args(&["naarchy"]);
+    shutdown_plugins();
+    drop(server);
+    if exit_code != gtk4::glib::ExitCode::SUCCESS {
+        std::process::exit(i32::from(exit_code));
+    }
+}
+
+fn shutdown_plugins() {
+    if let Some(host) = PLUGIN_HOST.lock().ok().and_then(|mut h| h.take()) {
+        host.shutdown();
+    }
 }

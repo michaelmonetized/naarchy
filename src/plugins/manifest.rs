@@ -118,51 +118,84 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
 /// between install and launch, so the host refuses to execute them.
 fn private_enough(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    meta.uid() == current_uid() && meta.mode() & 0o022 == 0
+    meta.uid() == crate::util::current_uid() && meta.mode() & 0o022 == 0
 }
 
-pub(crate) fn current_uid() -> u32 {
-    extern "C" {
-        fn getuid() -> u32;
-    }
-    // SAFETY: getuid has no preconditions and cannot fail.
-    unsafe { getuid() }
+fn permission_error(label: &str, path: &Path) -> String {
+    format!(
+        "{label} must be owned by you and not group/world-writable (run: chmod go-w {})",
+        path.display()
+    )
 }
 
 /// Validate a package directory: manifest, ownership, and the program file.
 pub fn load(dir: &Path) -> Result<Package, String> {
+    use std::io::Read;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
     let dir_meta = std::fs::symlink_metadata(dir).map_err(|e| format!("cannot read: {e}"))?;
     if !dir_meta.is_dir() {
         return Err("not a directory".into());
     }
     if !private_enough(&dir_meta) {
-        return Err("directory must be yours and not group/world-writable".into());
+        return Err(permission_error("directory", dir));
     }
     let manifest_path = dir.join(MANIFEST_FILE);
-    let meta = std::fs::symlink_metadata(&manifest_path)
-        .map_err(|_| format!("missing {MANIFEST_FILE}"))?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::util::O_NOFOLLOW)
+        .open(&manifest_path)
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => format!("missing {MANIFEST_FILE}"),
+            _ => format!("{MANIFEST_FILE} must be a regular file ({error})"),
+        })?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
         return Err(format!(
             "{MANIFEST_FILE} must be a regular file under 16 KiB"
         ));
     }
-    let text = std::fs::read_to_string(&manifest_path).map_err(|e| e.to_string())?;
+    if !private_enough(&meta) {
+        return Err(permission_error(MANIFEST_FILE, &manifest_path));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "{MANIFEST_FILE} must be a regular file under 16 KiB"
+        ));
+    }
+    let text =
+        String::from_utf8(bytes).map_err(|_| format!("{MANIFEST_FILE} must be valid UTF-8"))?;
     let manifest = parse(&text)?;
     let program = dir.join(relative_inside(&manifest.exec).expect("validated by parse"));
     let canonical_dir = dir.canonicalize().map_err(|e| e.to_string())?;
     let canonical = program
         .canonicalize()
         .map_err(|_| format!("exec {} does not exist", manifest.exec))?;
-    if !canonical.starts_with(&canonical_dir) {
+    if canonical == canonical_dir || !canonical.starts_with(&canonical_dir) {
         return Err("exec resolves outside the plugin directory".into());
     }
+    // Every intermediate directory between package root and exec must also be private.
+    let mut ancestor = canonical.parent();
+    while let Some(step) = ancestor {
+        if step == canonical_dir {
+            break;
+        }
+        let step_meta = std::fs::symlink_metadata(step).map_err(|e| e.to_string())?;
+        if !step_meta.is_dir() || !private_enough(&step_meta) {
+            return Err(permission_error("subdirectory", step));
+        }
+        ancestor = step.parent();
+    }
     let meta = std::fs::metadata(&canonical).map_err(|e| e.to_string())?;
-    use std::os::unix::fs::PermissionsExt;
     if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
         return Err(format!("exec {} is not an executable file", manifest.exec));
     }
     if !private_enough(&meta) {
-        return Err("exec must be yours and not group/world-writable".into());
+        return Err(permission_error("exec", &canonical));
     }
     Ok(Package {
         dir: canonical_dir,
@@ -219,25 +252,69 @@ exec = "bin/t3-live"
     #[test]
     fn load_checks_the_program_on_disk() {
         use std::os::unix::fs::PermissionsExt;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let dir =
             std::env::temp_dir().join(format!("naarchy-plugin-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(dir.clone());
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::write(dir.join(MANIFEST_FILE), GOOD).unwrap();
+        std::fs::set_permissions(dir.join("bin"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let manifest_path = dir.join(MANIFEST_FILE);
+        std::fs::write(&manifest_path, GOOD).unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(load(&dir).unwrap_err().contains("does not exist"));
         let program = dir.join("bin/t3-live");
         std::fs::write(&program, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(load(&dir).unwrap_err().contains("not an executable"));
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o766)).unwrap();
-        assert!(load(&dir).unwrap_err().contains("group/world-writable"));
+        assert!(load(&dir).unwrap_err().contains("chmod go-w"));
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Group/world-writable manifest is rejected with chmod go-w guidance.
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+        let err = load(&dir).unwrap_err();
+        assert!(err.contains("plugin.toml") && err.contains("chmod go-w"));
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o646)).unwrap();
+        assert!(load(&dir).unwrap_err().contains("chmod go-w"));
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Oversized (>16 KiB) manifest is rejected before parsing.
+        std::fs::write(
+            &manifest_path,
+            format!("{GOOD}\n# {}\n", "a".repeat(17_000)),
+        )
+        .unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load(&dir).unwrap_err().contains("under 16 KiB"));
+
+        // Symlinked manifest is refused via O_NOFOLLOW.
+        let outside = dir.join("real-manifest.toml");
+        std::fs::write(&outside, GOOD).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&manifest_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &manifest_path).unwrap();
+        assert!(load(&dir).is_err());
+        std::fs::remove_file(&manifest_path).unwrap();
+        std::fs::remove_file(&outside).unwrap();
+        std::fs::write(&manifest_path, GOOD).unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Group-writable intermediate subdirectory (bin/) is rejected.
+        std::fs::set_permissions(dir.join("bin"), std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(load(&dir).unwrap_err().contains("subdirectory"));
+        std::fs::set_permissions(dir.join("bin"), std::fs::Permissions::from_mode(0o700)).unwrap();
+
         let package = load(&dir).unwrap();
         assert!(package.program.ends_with("bin/t3-live"));
         // A symlink pointing out of the package is refused.
         std::fs::remove_file(&program).unwrap();
         std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
         assert!(load(&dir).unwrap_err().contains("outside"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

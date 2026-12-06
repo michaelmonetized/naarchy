@@ -15,12 +15,16 @@ On Arch Linux / Omarchy:
 sudo pacman -S --needed base-devel gtk4 gtk4-layer-shell rust
 git clone https://github.com/michaelmonetized/naarchy.git
 cd naarchy
-cargo install --path . --locked
+cargo build --release --locked
+bash scripts/install.sh
 ```
 
-The binary is installed to `~/.cargo/bin/naarchy`. Add `~/.cargo/bin` to your
-session's `PATH`, or use the full path. Verify with `naarchy --version` and
-`naarchy doctor`, then start `naarchy run` from a terminal in your desktop.
+On Fedora or Debian 13+ / Ubuntu 24.10+, install the matching development packages before building:
+
+- **Fedora:** `sudo dnf install gcc pkgconf-pkg-config gtk4-devel gtk4-layer-shell-devel rust cargo`
+- **Debian 13+ / Ubuntu 24.10+:** `sudo apt install build-essential pkg-config libgtk-4-dev libgtk4-layer-shell-dev` (plus Rust 1.92+ via `rustup`; Ubuntu 24.04 LTS and older Debian releases require building `gtk4-layer-shell` from source; GTK 4.14+ and `gtk4-layer-shell` 1.0+ are required)
+
+`scripts/install.sh` installs `~/.local/bin/naarchy`, the desktop launcher, icon, and `~/.config/systemd/user/naarchy.service` (without starting it). Alternatively, `cargo install --path . --locked` installs only `~/.cargo/bin/naarchy`. Make sure the install directory is on your session's `PATH`, then verify with `naarchy --version` and `naarchy doctor`.
 
 Optional packages:
 
@@ -37,13 +41,19 @@ Optional packages:
 
 Choose one autostart method. The systemd unit is recommended for source installs.
 
-For `cargo install`, generate a unit with the correct executable path:
+For `scripts/install.sh` installs, `~/.config/systemd/user/naarchy.service` already points at the installed binary. For `cargo install`, generate a unit with the correct executable path:
 
 ```bash
 mkdir -p ~/.config/systemd/user
 sed 's|ExecStart=/usr/bin/naarchy run|ExecStart=%h/.cargo/bin/naarchy run|' \
   contrib/naarchy.service > ~/.config/systemd/user/naarchy.service
-dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP
+```
+
+Then import your Wayland and Hyprland session variables and start the user service:
+
+```bash
+dbus-update-activation-environment --systemd \
+  WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE
 systemctl --user daemon-reload
 systemctl --user enable --now naarchy.service
 ```
@@ -55,7 +65,7 @@ environment. Ensure your desktop starts `graphical-session.target`.
 Add this line to Hyprland so future logins import the same environment:
 
 ```ini
-exec-once = dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP
+exec-once = dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE
 ```
 
 Alternatively, copy `contrib/naarchy.desktop` to `~/.config/autostart/` on a
@@ -77,7 +87,7 @@ rejected. The application remains usable without compositor blur.
 ## Physical notch and scaling
 
 The default island width is 370 logical pixels. Use [appearance
-settings](CONFIG.md) to match your display and compositor scale. For a physical
+settings](CONFIG.md#schema-defaults) to match your display and compositor scale. For a physical
 notch, adjust these values to fit your own hardware:
 
 ```toml
@@ -95,11 +105,22 @@ and ARM64, including the binary, desktop launcher, icon, and user service.
 and choose `naarchy-x86_64-unknown-linux-gnu.tar.gz` or
 `naarchy-aarch64-unknown-linux-gnu.tar.gz` to match your machine.
 Binaries require glibc 2.39+ and dynamically link GTK 4.14+ and gtk4-layer-shell
-1.0+, so runtime dependencies must be installed. Verify the accompanying
-SHA-256 checksums before installation.
+1.0+, so runtime dependencies must be installed:
 
-After extracting the package, run `bash scripts/install.sh` from its directory.
-This installs into `~/.local/bin`, your application menu, and the user systemd
+- **Arch Linux / Omarchy:** `sudo pacman -S --needed gtk4 gtk4-layer-shell`
+- **Fedora:** `sudo dnf install gtk4 gtk4-layer-shell`
+- **Debian 13+ / Ubuntu 24.10+:** `sudo apt install libgtk-4-1 libgtk4-layer-shell0` (Ubuntu 24.04 LTS and older Debian releases require building `gtk4-layer-shell` from source)
+
+Verify the accompanying SHA-256 checksums before installation:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS
+tar -xzf naarchy-x86_64-unknown-linux-gnu.tar.gz
+cd naarchy-x86_64-unknown-linux-gnu
+bash scripts/install.sh
+```
+
+`scripts/install.sh` installs into `~/.local/bin`, your application menu, and the user systemd
 unit directory. It does not start the service. Add `~/.local/bin` to your `PATH`,
 then use the autostart steps above (the unit already contains the correct path).
 
@@ -113,9 +134,12 @@ above. Do not assume an AUR package or a release tag exists.
 
 ## Update or remove
 
-Update your source checkout, repeat `cargo install --path . --locked`, and
-restart with `systemctl --user restart naarchy.service`. Keep your configuration
-and data unless you intentionally want to remove them.
+Update your source checkout, rebuild (`cargo build --release --locked && bash scripts/install.sh`, or `cargo install --path . --locked`), and restart with `systemctl --user restart naarchy.service`. Keep your configuration and data unless you intentionally want to remove them.
+
+If you are upgrading an existing installation (`scripts/install.sh` or `cargo install`):
+- Refresh `~/.config/systemd/user/naarchy.service` (re-run `bash scripts/install.sh`, or regenerate from `contrib/naarchy.service` for `cargo install`) to pick up `Restart=on-failure` and restart rate limits.
+- Add `HYPRLAND_INSTANCE_SIGNATURE` to your `dbus-update-activation-environment` command and Hyprland `exec-once` line, then run `systemctl --user daemon-reload && systemctl --user restart naarchy.service`.
+- On Hyprland 0.53+, check `naarchy install-binds` for the updated `layerrule = blur on, ignore_alpha 0.2, match:namespace naarchy` syntax.
 
 To stop and uninstall a `cargo install` installation:
 
@@ -130,26 +154,29 @@ For an installation made with `scripts/install.sh`, stop the service, then remov
 running `cargo uninstall`. Adjust these paths if you set a different `PREFIX`.
 
 Remove the user unit or desktop autostart entry you installed, then reload
-systemd with `systemctl --user daemon-reload`. The [configuration guide](CONFIG.md)
+systemd with `systemctl --user daemon-reload`. The [configuration guide](CONFIG.md#files-naarchy-owns)
 lists data locations if you separately choose to erase your history.
 
 ## Troubleshooting
 
-Start with `naarchy doctor`. It reports local setup without printing feed URLs
-or clipboard content. For a systemd installation, inspect
+Start with `naarchy doctor`. It checks your Wayland session, Hyprland IPC, D-Bus,
+`PATH`, daemon socket, configuration syntax, installed plugin packages, and
+optional helper tools without writing files or printing feed URLs or clipboard
+content. For a systemd installation, inspect
 `journalctl --user -u naarchy.service -b`.
 
 | Symptom | What to check |
 |---|---|
-| `status=203/EXEC` | Source installs need `%h/.cargo/bin/naarchy run` in the user unit |
-| Missing `WAYLAND_DISPLAY` | Import the compositor environment and start from your graphical session |
+| `status=203/EXEC` | Source installs need `%h/.cargo/bin/naarchy run` (or `~/.local/bin/naarchy run`) in the user unit |
+| Missing `WAYLAND_DISPLAY` | Import the compositor environment (`WAYLAND_DISPLAY`, `HYPRLAND_INSTANCE_SIGNATURE`) and start from your graphical session |
 | Already running | A daemon already owns the socket; the second launch exits successfully |
-| No hover | Enable `hover_open` and run on Hyprland, or click / use `naarchy toggle` |
+| No hover | Enable `hover_open`, import `HYPRLAND_INSTANCE_SIGNATURE`, and run on Hyprland — or click / use `naarchy toggle` |
 | Missing glyphs | Install the Nerd Font or configure `appearance.icon_font` |
 | No clipboard capture | Enable the clipboard feature and use a compatible Wayland clipboard protocol |
 | No calendar entries | Verify the ICS URL, restart after changing feeds, and check logs |
+| Plugin skipped or invalid | Run `naarchy doctor` and `naarchy plugin list`; on distros with `umask 0002`, tighten permissions with `chmod go-w` |
 | Another notification daemon stops working | Leave `features.notifications = false` to retain mako or dunst |
-| Flat background | Check the compositor blur rules; this does not affect functionality |
+| Flat background | Check Hyprland blur rules (`layerrule = blur on, ignore_alpha 0.2, match:namespace naarchy` on Hyprland 0.53+; see `naarchy install-binds`) |
 
 When reporting an issue, include `naarchy --version`, your compositor version,
 display scale, and relevant logs with personal content and private feed URLs removed.

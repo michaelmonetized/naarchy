@@ -14,9 +14,8 @@ maintaining an unverifiable competitor pricing matrix.
 | Media | MPRIS player discovery, artwork, and transport; launchers when idle | No lyrics, media queue editor, or audio visualizer |
 | Timer | Countdown, pause/resume, live activity, visual bell, sound | No scheduled reminders, persistent countdown after process exit, or automatic Pomodoro cycles |
 | Calendar | Month and ICS agenda; meeting links; directions; optional travel estimates | Read-only feed integration; no event editing or account OAuth; bounded recurring-event expansion; complex provider-specific exceptions may need verification |
-| Desktop | CLI HUDs, optional notification service, keyboard bindings, Omarchy theme follow | No macOS build, AirDrop, camera mirror, terminal, or plugin marketplace |
+| Notifications | Optional `org.freedesktop.Notifications` daemon with island bell counter, single peek card, click-to-focus, and Omarchy DND sync | Off by default (`features.notifications = false`) to coexist with mako/dunst/Omarchy shell; no grouped history archive beyond 50 active notices |
+| Plugins | Any-language stdio plugin packages (`api = 1`) for the island live-activity slot (`naarchy plugin`), plus bundled `t3-live` example | Proof of concept; no hot reload, click actions, Home widget slot, sandbox, or marketplace |
+| Desktop | CLI HUDs, keyboard bindings, Omarchy theme follow, native Preferences, `naarchy doctor` diagnostics | No macOS build, AirDrop, camera mirror, or embedded terminal |
 
-The current source is an improvement on the 0.3 series. Production readiness
-still requires successful CI, release artifact verification, and hands-on testing
-on the desktop and hardware you intend to support. Screenshots and a source
-build alone do not establish parity with another product.
+Release builds, tests, and packaging run locally (see [Local desktop releases](RELEASE.md) and [Validation](VALIDATION.md)). Verify the binaries and checksums on the desktop, compositor version, and display scale you intend to use; screenshots and a source build alone do not establish parity with another product.
