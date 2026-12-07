@@ -146,8 +146,10 @@ Test it without the daemon: `naarchy plugin install ./my-plugin && naarchy plugi
 
 ## Bundled example: T3 Code live activities
 
-[`contrib/plugins/t3-live`](../contrib/plugins/t3-live/README.md) (included in the release source archive and git repository) shows active
+[`contrib/plugins/t3-live`](../contrib/plugins/t3-live/README.md) ships in the git repository and release source archive (`naarchy-*-src.tar.gz`, not inside the binary tarballs) and shows active
 T3 Code agent threads (project, status, elapsed) from T3 Code's MCP server.
+
+From a git checkout or unpacked source archive:
 
 ```bash
 naarchy plugin install contrib/plugins/t3-live

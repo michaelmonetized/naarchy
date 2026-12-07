@@ -75,10 +75,10 @@ with tempfile.TemporaryDirectory(prefix='naarchy-package-') as tmp:
         shutil.copy2(binary, package / 'bin/naarchy')
         for folder in ('contrib', 'scripts'):
             (package / folder).mkdir()
-        for name in ('naarchy.desktop', 'naarchy.service', 'app.naarchy.Naarchy.svg', 'hyprland.conf'):
+        for name in ('naarchy.desktop', 'naarchy.service', 'app.naarchy.Naarchy.svg', 'hyprland.conf', 'hyprland.lua'):
             shutil.copy2(source_root / 'contrib' / name, package / 'contrib' / name)
         shutil.copy2(source_root / 'scripts/install.sh', package / 'scripts/install.sh')
-        for name in ('README.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'LICENSE'):
+        for name in ('README.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'ROADMAP.md', 'LICENSE'):
             shutil.copy2(source_root / name, package / name)
         shutil.copytree(source_root / 'docs', package / 'docs')
         (package / 'BUILDINFO.json').write_text(json.dumps({

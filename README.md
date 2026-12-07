@@ -68,13 +68,15 @@ Prefer a quick foreground test first? Run `naarchy run` in one terminal, test `n
 
 ### Keyboard shortcuts
 
-Print the suggested Hyprland shortcuts, blur rules (Hyprland 0.53+ with `< 0.53` fallback), and session-environment `exec-once` line:
+Print the suggested Hyprland `.conf` shortcuts, blur rules (Hyprland 0.53–0.56 with `< 0.53` fallback), and session-environment `exec-once` line:
 
 ```bash
 naarchy install-binds
 ```
 
-Copy the lines you want into your Hyprland config (`Super+N` toggle, `Super+Shift+N` Inbox, `Super+V` Clipboard, plus HUD and optional notification bindings) and run `hyprctl reload`.
+On **Hyprland 0.57+ (Lua config / Omarchy 3.x)**, use [contrib/hyprland.lua](contrib/hyprland.lua) instead of `.conf` syntax (`hl.bind(...)` and `hl.layer_rule({ name = "naarchy-blur", match = { namespace = "^naarchy$" }, blur = true, ignore_alpha = 0.2 })`).
+
+Copy the lines you want into your Hyprland config (`Super+N` toggle, `Super+Shift+N` Inbox, `Super+V` Clipboard, plus HUD and optional notification bindings — resolving any existing shortcuts on Omarchy) and run `hyprctl reload`.
 
 Inside the open panel, use `Escape` to close, `Ctrl+1`–`Ctrl+5` to switch tabs, `Ctrl+F` to jump to Clipboard search, and `Tab` to move across controls.
 

@@ -92,6 +92,35 @@ echo "$binds" | grep -F 'match:namespace naarchy'
 echo "$binds" | grep -F 'HYPRLAND_INSTANCE_SIGNATURE'
 echo "$binds" | grep -F 'dbus-update-activation-environment'
 
+# Hyprland 0.57+ Lua template & release-packaging manifest parity.
+[[ -f contrib/hyprland.lua ]]
+grep -Fq 'naarchy tab inbox' contrib/hyprland.lua
+if grep -Fq 'tab shelf' contrib/hyprland.lua; then
+  echo "contrib/hyprland.lua still contains tab shelf" >&2
+  exit 1
+fi
+grep -Fq 'hl.layer_rule' contrib/hyprland.lua
+grep -Fq 'namespace = "^naarchy$"' contrib/hyprland.lua
+grep -Fq 'HYPRLAND_INSTANCE_SIGNATURE' contrib/hyprland.lua
+grep -Fq 'dbus-update-activation-environment' contrib/hyprland.lua
+grep -Fq 'naarchy hud volume auto' contrib/hyprland.lua
+if command -v luac >/dev/null; then
+  luac -p contrib/hyprland.lua
+fi
+for pkg_file in \
+  contrib/naarchy.desktop \
+  contrib/naarchy.service \
+  contrib/app.naarchy.Naarchy.svg \
+  contrib/hyprland.conf \
+  contrib/hyprland.lua \
+  README.md \
+  CHANGELOG.md \
+  CONTRIBUTING.md \
+  ROADMAP.md \
+  LICENSE; do
+  [[ -f "$pkg_file" ]]
+done
+
 # Exercise installation in a temporary staging tree, never the real desktop.
 DESTDIR="$SMOKE_RT/install" PREFIX=/usr/ XDG_CONFIG_HOME=/home/test/.config \
   bash scripts/install.sh "$BIN" >/dev/null

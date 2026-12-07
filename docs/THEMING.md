@@ -49,20 +49,31 @@ There is no user CSS file. CSS is generated into a `CssProvider` scoped to
 Hyprland does the blur. Naarchy paints a translucent capsule with a hairline
 and a bottom fade.
 
-Hyprland 0.53+:
+Hyprland 0.57+ (Lua config / Omarchy 3.x):
+
+```lua
+hl.layer_rule({
+    name = "naarchy-blur",
+    match = { namespace = "^naarchy$" },
+    blur = true,
+    ignore_alpha = 0.2,
+})
+```
+
+Hyprland 0.53–0.56 (`.conf`):
 
 ```ini
 layerrule = blur on, ignore_alpha 0.2, match:namespace naarchy
 ```
 
-Hyprland `< 0.53`:
+Hyprland `< 0.53` (`.conf`):
 
 ```ini
 layerrule = blur, naarchy
 layerrule = ignorealpha 0.2, naarchy
 ```
 
-The layer namespace is `naarchy`. That string is the `layerrule` target.
+The layer namespace is `naarchy`. That string is the layer rule target.
 
 ## Notch vs island
 
