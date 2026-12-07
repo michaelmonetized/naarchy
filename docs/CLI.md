@@ -28,11 +28,17 @@ naarchy clipboard paste-last
 naarchy timer <30s|25m|1h> | stop
 naarchy quit
 naarchy install-binds [--conf|--lua|--help]
-naarchy plugin <list|install DIR [--force]|remove NAME|enable NAME|disable NAME|run NAME|path>
+naarchy plugin <list|install DIR [--force]|remove NAME|enable NAME|disable NAME|reload|run NAME|path>
 ```
 
-`plugin` commands manage packages on disk and do not need the daemon; see
-[Plugins](PLUGINS.md). For notification setup and Omarchy handoff see
+`plugin list`, `path`, and `run` operate locally without the daemon. `install`,
+`remove`, `enable`, and `disable` update packages on disk and trigger a
+best-effort live reload if Naarchy is running (still succeeding offline).
+`naarchy plugin reload` talks to the running daemon over IPC and waits
+synchronously (up to 2.5 s server wait / 4 s client timeout) until package
+reconciliation finishes, exiting **1** if the daemon is not running. See
+[Plugins](PLUGINS.md) and [Plugin system design](PLUGIN-SYSTEM-DESIGN.md). For
+notification setup and Omarchy handoff see
 [Notifications](CONFIG.md#notifications); for startup or environment issues see
 [Troubleshooting](INSTALL.md#troubleshooting).
 

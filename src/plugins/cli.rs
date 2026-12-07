@@ -1,127 +1,482 @@
-//! `naarchy plugin …`: manage packages without the daemon.
+//! `naarchy plugin …`: manage packages locally and signal live daemon reload.
 
-use super::{discover, manifest, plugins_dir, DISABLED_MARKER};
-use std::path::Path;
+use super::{
+    check_root, discover_checked, host, manifest, plugins_dir, plugins_dir_checked, DISABLED_MARKER,
+};
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-const USAGE: &str = "usage: naarchy plugin <list|install DIR [--force]|remove NAME|enable NAME|disable NAME|run NAME|path>";
+const USAGE: &str =
+    "usage: naarchy plugin <list|install DIR [--force]|remove NAME|enable NAME|disable NAME|reload|run NAME|path>";
 /// Packages are small scripts or binaries plus assets, not datasets.
 const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TREE_DEPTH: usize = 16;
+const MAX_PACKAGE_FILES: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallOutcome {
+    pub name: String,
+    pub preserved_disabled: bool,
+}
+
+enum ReloadFeedback {
+    Applied,
+    AppliedWhileDisabled,
+    Offline,
+    DaemonTooOld,
+    Other(String),
+}
+
+fn next_temp_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn sanitize_cli_text(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn plugins_feature_disabled() -> bool {
+    let path = crate::util::config_file();
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| crate::config::Config::from_toml(&text))
+        .is_some_and(|cfg| !cfg.features.plugins)
+}
+
+fn print_plugin_help() {
+    println!(
+        "{USAGE}
+
+COMMANDS:
+  list                      list installed plugin packages (no daemon)
+  path                      print the plugin package directory (no daemon)
+  install DIR [--force]     copy a local package into the plugins directory
+  remove NAME               stop, uninstall, and remove a package's private data
+  enable NAME               remove .disabled and notify a running daemon
+  disable NAME              mark a package .disabled and notify a running daemon
+  reload                    reconcile installed packages in the running daemon
+  run NAME                  run one package in the foreground (Ctrl-C to stop)"
+    );
+}
+
+fn parse_install_args(args: &[String]) -> Result<(&Path, bool), String> {
+    let mut source: Option<&Path> = None;
+    let mut force = false;
+    for arg in args {
+        if arg == "--force" {
+            if force {
+                return Err("usage: naarchy plugin install DIR [--force]".into());
+            }
+            force = true;
+        } else if arg.starts_with('-') {
+            return Err(format!(
+                "unknown install option '{arg}'; usage: naarchy plugin install DIR [--force]"
+            ));
+        } else if source.is_none() {
+            source = Some(Path::new(arg.as_str()));
+        } else {
+            return Err("usage: naarchy plugin install DIR [--force]".into());
+        }
+    }
+    let dir = source.ok_or_else(|| "usage: naarchy plugin install DIR [--force]".to_string())?;
+    Ok((dir, force))
+}
+
+fn notify_daemon_reload() -> ReloadFeedback {
+    match crate::ipc::send(&crate::services::Verb::PluginReload) {
+        Ok(()) => {
+            if plugins_feature_disabled() {
+                ReloadFeedback::AppliedWhileDisabled
+            } else {
+                ReloadFeedback::Applied
+            }
+        }
+        Err(err) if err.starts_with("daemon not running") => ReloadFeedback::Offline,
+        Err(err) if err == "error: invalid command" => ReloadFeedback::DaemonTooOld,
+        Err(err) => ReloadFeedback::Other(err),
+    }
+}
+
+fn print_reload_note(feedback: ReloadFeedback, offline_msg: &str, upgrade_msg: &str) {
+    match feedback {
+        ReloadFeedback::Applied => println!("Reloaded running Naarchy."),
+        ReloadFeedback::AppliedWhileDisabled => println!(
+            "Note: plugins are disabled in config.toml (features.plugins = false). Enable features.plugins in Preferences or config.toml to run plugins."
+        ),
+        ReloadFeedback::Offline => println!("{offline_msg}"),
+        ReloadFeedback::DaemonTooOld => println!("{upgrade_msg}"),
+        ReloadFeedback::Other(err) => println!(
+            "Could not notify running Naarchy ({err}); wait for the 2s rescan or restart Naarchy."
+        ),
+    }
+}
 
 pub fn run(args: &[String]) {
-    let root = plugins_dir();
-    let result = match (args.first().map(String::as_str), args.get(1)) {
-        (None | Some("list"), _) => {
-            list(&root);
-            Ok(())
+    match args.first().map(String::as_str) {
+        Some("--help" | "-h" | "help") if args.len() == 1 => {
+            print_plugin_help();
+            return;
         }
-        (Some("path"), _) => {
-            println!("{}", root.display());
-            Ok(())
+        Some("--help" | "-h" | "help") => {
+            eprintln!("naarchy: {USAGE}");
+            std::process::exit(2);
         }
-        (Some("install"), Some(source)) => {
-            let force = args.iter().skip(2).any(|a| a == "--force");
-            install(Path::new(source), &root, force).map(|name| {
-                println!("Installed {name} in {}", root.join(&name).display());
-                println!("Restart Naarchy to start it: systemctl --user restart naarchy (or naarchy quit && naarchy run)");
-            })
+        Some("path") => {
+            if args.len() != 1 {
+                eprintln!("naarchy: usage: naarchy plugin path");
+                std::process::exit(2);
+            }
+            println!("{}", plugins_dir().display());
+            return;
         }
-        (Some("remove" | "uninstall"), Some(name)) => {
-            remove(name, &root).map(|()| println!("Removed {name}. Restart Naarchy to stop it."))
+        Some("reload") => {
+            if args.len() != 1 {
+                eprintln!("naarchy: usage: naarchy plugin reload");
+                std::process::exit(2);
+            }
+            match crate::ipc::send(&crate::services::Verb::PluginReload) {
+                Ok(()) => {
+                    if plugins_feature_disabled() {
+                        println!(
+                            "Plugins are disabled in config.toml (features.plugins = false). Enable features.plugins in Preferences or config.toml to run plugins."
+                        );
+                    } else {
+                        println!("Reloaded plugins.");
+                    }
+                    return;
+                }
+                Err(err) if err == "error: invalid command" => {
+                    eprintln!(
+                        "naarchy: running daemon is an older version without live plugin reload; restart Naarchy to apply changes (systemctl --user restart naarchy)"
+                    );
+                    std::process::exit(1);
+                }
+                Err(err) => {
+                    eprintln!("naarchy: {err}");
+                    std::process::exit(1);
+                }
+            }
         }
-        (Some("enable"), Some(name)) => set_enabled(name, &root, true)
-            .map(|()| println!("Enabled {name}. Restart Naarchy to start it.")),
-        (Some("disable"), Some(name)) => set_enabled(name, &root, false)
-            .map(|()| println!("Disabled {name}. Restart Naarchy to stop it.")),
-        (Some("run"), Some(name)) => run_foreground(name, &root),
-        _ => Err(USAGE.to_string()),
+        _ => {}
+    }
+
+    let root = match plugins_dir_checked() {
+        Some(dir) => dir,
+        None => {
+            eprintln!("naarchy: cannot determine plugins directory (set XDG_CONFIG_HOME or HOME)");
+            std::process::exit(2);
+        }
     };
+
+    let result = dispatch_with_root(args, &root);
+
     if let Err(error) = result {
         eprintln!("naarchy: {error}");
         std::process::exit(2);
     }
 }
 
-fn list(root: &Path) {
-    let found = discover(root);
-    if found.is_empty() {
-        println!("No plugins in {}", root.display());
-        return;
-    }
-    for f in found {
-        match f.package {
-            Ok(p) => println!(
-                "{:<20} {:<10} {:<9} {:<14} {}",
-                p.manifest.name,
-                p.manifest.version,
-                if f.enabled { "enabled" } else { "disabled" },
-                p.manifest.slot.as_str(),
-                p.manifest.description
-            ),
-            Err(error) => println!(
-                "{:<20} {:<10} {:<9} {:<14} {error}",
-                f.dir_name, "?", "invalid", "-"
-            ),
+fn dispatch_with_root(args: &[String], root: &Path) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        None => list(root),
+        Some("list") => {
+            if args.len() != 1 {
+                Err("usage: naarchy plugin list".into())
+            } else {
+                list(root)
+            }
         }
+        Some("install") => {
+            let (source, force) = parse_install_args(&args[1..])?;
+            let outcome = install(source, root, force)?;
+            let name = &outcome.name;
+            println!("Installed {name} in {}", root.join(name).display());
+            if outcome.preserved_disabled {
+                println!("Kept {name} disabled (re-enable with: naarchy plugin enable {name})");
+            }
+            let feedback = notify_daemon_reload();
+            if !(outcome.preserved_disabled && matches!(feedback, ReloadFeedback::Applied)) {
+                print_reload_note(
+                    feedback,
+                    &format!(
+                        "Naarchy is not running; {name} will start automatically the next time Naarchy runs."
+                    ),
+                    &format!(
+                        "Running Naarchy is an older version without live reload; restart it to start {name}: systemctl --user restart naarchy"
+                    ),
+                );
+            }
+            println!("Test output: naarchy plugin run {name}");
+            Ok(())
+        }
+        Some("remove" | "uninstall") => match args.get(1) {
+            Some(name) if args.len() == 2 => {
+                let mut feedback = None;
+                let data_root = host::data_root_checked();
+                remove_in(name, root, data_root.as_deref(), || {
+                    feedback = Some(notify_daemon_reload());
+                })?;
+                println!("Removed {name}.");
+                if let Some(fb) = feedback {
+                    print_reload_note(
+                        fb,
+                        "Naarchy is not running.",
+                        &format!(
+                            "Running Naarchy is an older version without live reload; restart it to stop {name}: systemctl --user restart naarchy"
+                        ),
+                    );
+                }
+                Ok(())
+            }
+            _ => Err("usage: naarchy plugin remove NAME".into()),
+        },
+        Some("enable") => match args.get(1) {
+            Some(name) if args.len() == 2 => {
+                set_enabled(name, root, true)?;
+                println!("Enabled {name}.");
+                print_reload_note(
+                    notify_daemon_reload(),
+                    &format!(
+                        "Naarchy is not running; {name} will start automatically the next time Naarchy runs."
+                    ),
+                    &format!(
+                        "Running Naarchy is an older version without live reload; restart it to start {name}: systemctl --user restart naarchy"
+                    ),
+                );
+                Ok(())
+            }
+            _ => Err("usage: naarchy plugin enable NAME".into()),
+        },
+        Some("disable") => match args.get(1) {
+            Some(name) if args.len() == 2 => {
+                set_enabled(name, root, false)?;
+                println!("Disabled {name}.");
+                print_reload_note(
+                    notify_daemon_reload(),
+                    "Naarchy is not running.",
+                    &format!(
+                        "Running Naarchy is an older version without live reload; restart it to stop {name}: systemctl --user restart naarchy"
+                    ),
+                );
+                Ok(())
+            }
+            _ => Err("usage: naarchy plugin disable NAME".into()),
+        },
+        Some("run") => match args.get(1) {
+            Some(name) if args.len() == 2 => run_foreground(name, root),
+            _ => Err("usage: naarchy plugin run NAME".into()),
+        },
+        _ => Err(USAGE.to_string()),
     }
 }
 
-fn installed_dir(name: &str, root: &Path) -> Result<std::path::PathBuf, String> {
+fn list(root: &Path) -> Result<(), String> {
+    let found = discover_checked(root)?;
+    if found.is_empty() {
+        println!("No plugins in {}", root.display());
+    } else {
+        for f in found {
+            match f.package {
+                Ok(p) => println!(
+                    "{:<20} {:<10} {:<9} {:<14} {}",
+                    sanitize_cli_text(&p.manifest.name),
+                    sanitize_cli_text(&p.manifest.version),
+                    if f.enabled { "enabled" } else { "disabled" },
+                    p.manifest.slot.as_str(),
+                    sanitize_cli_text(&p.manifest.description)
+                ),
+                Err(error) => println!(
+                    "{:<20} {:<10} {:<9} {:<14} {}",
+                    sanitize_cli_text(&f.dir_name),
+                    "?",
+                    "invalid",
+                    "-",
+                    sanitize_cli_text(&error)
+                ),
+            }
+        }
+    }
+    if plugins_feature_disabled() {
+        println!("Note: plugins are disabled in config.toml (features.plugins = false).");
+    }
+    Ok(())
+}
+
+fn installed_dir(name: &str, root: &Path) -> Result<PathBuf, String> {
     if !manifest::valid_name(name) {
         return Err(format!("{name:?} is not a plugin name"));
     }
+    if !check_root(root)? {
+        return Err(format!("{name} is not installed"));
+    }
     let dir = root.join(name);
     let meta = std::fs::symlink_metadata(&dir).map_err(|_| format!("{name} is not installed"))?;
-    if !meta.is_dir() || !dir.join(manifest::MANIFEST_FILE).exists() {
+    if meta.file_type().is_symlink()
+        || !meta.is_dir()
+        || !dir.join(manifest::MANIFEST_FILE).exists()
+    {
         return Err(format!("{} is not a plugin package", dir.display()));
     }
     Ok(dir)
 }
 
-/// Copy a local package directory into the plugins directory. Symlinks and
-/// special files are refused, so nothing outside the package comes along.
-pub fn install(source: &Path, root: &Path, force: bool) -> Result<String, String> {
-    let text = std::fs::read_to_string(source.join(manifest::MANIFEST_FILE))
-        .map_err(|e| format!("{}: {e}", source.join(manifest::MANIFEST_FILE).display()))?;
-    let name = manifest::parse(&text)?.name;
-    let mut total = 0u64;
-    check_tree(source, &mut total)?;
-    let dest = root.join(&name);
-    if dest.exists() {
-        if !force {
-            return Err(format!(
-                "{name} is already installed; pass --force to replace it"
-            ));
-        }
-        installed_dir(&name, root)?;
+fn resolve_path(path: &Path) -> Option<PathBuf> {
+    let mut cur = path.to_path_buf();
+    let mut tail = Vec::new();
+    while !cur.exists() {
+        tail.push(cur.file_name()?.to_os_string());
+        cur = cur.parent()?.to_path_buf();
     }
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(root)
-            .map_err(|e| e.to_string())?;
+    let mut base = cur.canonicalize().ok()?;
+    for part in tail.into_iter().rev() {
+        base.push(part);
     }
-    let staging = root.join(format!(".{name}.installing.{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&staging);
-    let copied = copy_tree(source, &staging).and_then(|()| {
-        manifest::load(&staging)?;
-        if dest.exists() {
-            std::fs::remove_dir_all(&dest).map_err(|e| e.to_string())?;
-        }
-        std::fs::rename(&staging, &dest).map_err(|e| e.to_string())
-    });
-    if copied.is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
-    }
-    copied.map(|()| name)
+    Some(base)
 }
 
-fn check_tree(dir: &Path, total: &mut u64) -> Result<(), String> {
+/// Copy a local package directory into the plugins directory. Symlinks and
+/// special files are refused, so nothing outside the package comes along.
+pub fn install(source: &Path, root: &Path, force: bool) -> Result<InstallOutcome, String> {
+    let src_meta = std::fs::metadata(source).map_err(|e| format!("{}: {e}", source.display()))?;
+    if !src_meta.is_dir() {
+        return Err(format!("{} is not a directory", source.display()));
+    }
+    check_root(root)?;
+
+    let manifest_path = source.join(manifest::MANIFEST_FILE);
+    let (bytes, _) = crate::util::read_file_limited_with_meta(
+        &manifest_path,
+        manifest::MAX_MANIFEST_BYTES,
+        false,
+    )
+    .map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidData => {
+            format!(
+                "{}: must be a regular file under 16 KiB",
+                manifest_path.display()
+            )
+        }
+        _ => format!("{}: {e}", manifest_path.display()),
+    })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("{} must be valid UTF-8", manifest_path.display()))?;
+    let name = manifest::parse(&text)?.name;
+
+    let canonical_source = source
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", source.display()))?;
+    if let Some(resolved_root) = resolve_path(root) {
+        if resolved_root == canonical_source || resolved_root.starts_with(&canonical_source) {
+            return Err("cannot install a directory that contains the plugins directory".into());
+        }
+    }
+
+    let dest = root.join(&name);
+    let (dest_exists, had_disabled) = match std::fs::symlink_metadata(&dest) {
+        Ok(dest_meta) => {
+            if !force {
+                return Err(format!(
+                    "{name} is already installed; pass --force to replace it"
+                ));
+            }
+            if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
+                return Err(format!("{} is not a plugin directory", dest.display()));
+            }
+            if !manifest::private_enough(&dest_meta) {
+                return Err(manifest::permission_error("plugin directory", &dest));
+            }
+            if let Ok(canonical_dest) = dest.canonicalize() {
+                if canonical_source == canonical_dest
+                    || canonical_source.starts_with(&canonical_dest)
+                {
+                    return Err(
+                        "source directory is already inside the destination plugin directory"
+                            .into(),
+                    );
+                }
+            }
+            let disabled = std::fs::symlink_metadata(dest.join(DISABLED_MARKER)).is_ok();
+            (true, disabled)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, false),
+        Err(error) => return Err(format!("cannot inspect {}: {error}", dest.display())),
+    };
+
+    let mut total_bytes = 0u64;
+    let mut total_files = 0usize;
+    check_tree(source, 0, &mut total_bytes, &mut total_files)?;
+
+    host::ensure_private_dir(root, 0o700).map_err(|e| e.to_string())?;
+    let seq = next_temp_seq();
+    let staging = root.join(format!(".{name}.installing.{}.{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+
+    let mut copied_bytes = 0u64;
+    let mut copied_files = 0usize;
+    let swapped =
+        copy_tree(source, &staging, 0, &mut copied_bytes, &mut copied_files).and_then(|()| {
+            manifest::load(&staging)?;
+            if had_disabled {
+                OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .custom_flags(crate::util::O_NOFOLLOW)
+                    .open(staging.join(DISABLED_MARKER))
+                    .map_err(|e| e.to_string())?;
+            }
+            if dest_exists {
+                let backup = root.join(format!(".{name}.old.{}.{seq}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&backup);
+                std::fs::rename(&dest, &backup).map_err(|e| e.to_string())?;
+                match std::fs::rename(&staging, &dest) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_dir_all(&backup);
+                        Ok(())
+                    }
+                    Err(err) => {
+                        let _ = std::fs::rename(&backup, &dest);
+                        Err(err.to_string())
+                    }
+                }
+            } else {
+                std::fs::rename(&staging, &dest).map_err(|e| e.to_string())
+            }
+        });
+    if swapped.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    swapped.map(|()| InstallOutcome {
+        name,
+        preserved_disabled: had_disabled,
+    })
+}
+
+fn check_tree(
+    dir: &Path,
+    depth: usize,
+    total_bytes: &mut u64,
+    total_files: &mut usize,
+) -> Result<(), String> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(format!(
+            "package directory nesting exceeds {MAX_TREE_DEPTH} levels"
+        ));
+    }
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        let meta = entry.metadata().map_err(|e| e.to_string())?; // does not follow symlinks
         let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
         if meta.file_type().is_symlink() {
             return Err(format!(
                 "{} is a symlink; packages must not contain links",
@@ -132,10 +487,14 @@ fn check_tree(dir: &Path, total: &mut u64) -> Result<(), String> {
             if entry.file_name() == ".git" {
                 continue;
             }
-            check_tree(&path, total)?;
+            check_tree(&path, depth + 1, total_bytes, total_files)?;
         } else if meta.is_file() {
-            *total += meta.len();
-            if *total > MAX_PACKAGE_BYTES {
+            *total_files += 1;
+            if *total_files > MAX_PACKAGE_FILES {
+                return Err(format!("package exceeds {MAX_PACKAGE_FILES} files"));
+            }
+            *total_bytes = total_bytes.saturating_add(meta.len());
+            if *total_bytes > MAX_PACKAGE_BYTES {
                 return Err("package is larger than 64 MiB".into());
             }
         } else {
@@ -145,41 +504,138 @@ fn check_tree(dir: &Path, total: &mut u64) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_tree(source: &Path, dest: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+fn copy_tree(
+    source: &Path,
+    dest: &Path,
+    depth: usize,
+    copied_bytes: &mut u64,
+    copied_files: &mut usize,
+) -> Result<(), String> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(format!(
+            "package directory nesting exceeds {MAX_TREE_DEPTH} levels"
+        ));
+    }
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(dest)
         .map_err(|e| e.to_string())?;
+    std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| e.to_string())?;
+
+    let mut buf = [0u8; 16 * 1024];
     for entry in std::fs::read_dir(source).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        let meta = entry.metadata().map_err(|e| e.to_string())?;
+        let src_path = entry.path();
+        let meta = std::fs::symlink_metadata(&src_path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{} is a symlink; packages must not contain links",
+                src_path.display()
+            ));
+        }
         let target = dest.join(entry.file_name());
         if meta.is_dir() {
             if entry.file_name() == ".git" {
                 continue;
             }
-            copy_tree(&entry.path(), &target)?;
+            copy_tree(&src_path, &target, depth + 1, copied_bytes, copied_files)?;
         } else if meta.is_file() {
-            std::fs::copy(entry.path(), &target).map_err(|e| e.to_string())?;
-            // Keep the execute bits, drop group/world write.
-            let mode = if meta.permissions().mode() & 0o111 != 0 {
+            *copied_files += 1;
+            if *copied_files > MAX_PACKAGE_FILES {
+                return Err(format!("package exceeds {MAX_PACKAGE_FILES} files"));
+            }
+            let mut src_file = OpenOptions::new()
+                .read(true)
+                .custom_flags(crate::util::O_NOFOLLOW | crate::util::O_NONBLOCK)
+                .open(&src_path)
+                .map_err(|e| e.to_string())?;
+            let fd_meta = src_file.metadata().map_err(|e| e.to_string())?;
+            if !fd_meta.is_file() {
+                return Err(format!("{} is not a regular file", src_path.display()));
+            }
+            let mode = if fd_meta.permissions().mode() & 0o111 != 0 {
                 0o700
             } else {
                 0o600
             };
+            let mut dst_file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&target)
+                .map_err(|e| e.to_string())?;
+            loop {
+                let n = src_file.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                *copied_bytes = copied_bytes.saturating_add(n as u64);
+                if *copied_bytes > MAX_PACKAGE_BYTES {
+                    return Err("package is larger than 64 MiB".into());
+                }
+                dst_file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            }
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
                 .map_err(|e| e.to_string())?;
+        } else {
+            return Err(format!("{} is not a regular file", src_path.display()));
         }
     }
     Ok(())
 }
 
-pub fn remove(name: &str, root: &Path) -> Result<(), String> {
+fn remove_private_plugin_data(data_root: &Path, name: &str) {
+    if let Some(parent) = data_root.parent() {
+        let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+            return;
+        };
+        if parent_meta.file_type().is_symlink()
+            || !parent_meta.is_dir()
+            || !manifest::private_enough(&parent_meta)
+        {
+            return;
+        }
+    }
+    let Ok(root_meta) = std::fs::symlink_metadata(data_root) else {
+        return;
+    };
+    if root_meta.file_type().is_symlink()
+        || !root_meta.is_dir()
+        || !manifest::private_enough(&root_meta)
+    {
+        return;
+    }
+    let target = data_root.join(name);
+    let Ok(target_meta) = std::fs::symlink_metadata(&target) else {
+        return;
+    };
+    if !target_meta.file_type().is_symlink()
+        && target_meta.is_dir()
+        && manifest::private_enough(&target_meta)
+    {
+        let _ = std::fs::remove_dir_all(&target);
+    }
+}
+
+pub(crate) fn remove_in(
+    name: &str,
+    root: &Path,
+    data_root: Option<&Path>,
+    on_hidden: impl FnOnce(),
+) -> Result<(), String> {
     let dir = installed_dir(name, root)?;
-    std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
-    // Private plugin data (tokens, caches) goes too.
-    let _ = std::fs::remove_dir_all(super::host::data_root().join(name));
+    let seq = next_temp_seq();
+    let hidden = root.join(format!(".{name}.removing.{}.{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&hidden);
+    std::fs::rename(&dir, &hidden).map_err(|e| e.to_string())?;
+    // Notify the running daemon while the directory is hidden so the plugin
+    // exits BEFORE its private data directory is deleted.
+    on_hidden();
+    std::fs::remove_dir_all(&hidden).map_err(|e| e.to_string())?;
+    if let Some(data_root) = data_root {
+        remove_private_plugin_data(data_root, name);
+    }
     Ok(())
 }
 
@@ -191,27 +647,36 @@ fn set_enabled(name: &str, root: &Path, enabled: bool) -> Result<(), String> {
             _ => Ok(()),
         }
     } else {
-        std::fs::write(&marker, b"").map_err(|e| e.to_string())
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(crate::util::O_NOFOLLOW)
+            .open(&marker)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 }
 
 /// Run one plugin in the foreground and print what the island would show.
 /// For plugin authors; Ctrl-C to stop.
 fn run_foreground(name: &str, root: &Path) -> Result<(), String> {
-    let package = manifest::load(&installed_dir(name, root)?)?;
-    let mut package = package;
+    let mut package = manifest::load(&installed_dir(name, root)?)?;
     package.manifest.restart = manifest::Restart::Never;
+    let data_root = host::data_root_checked()
+        .ok_or_else(|| "cannot determine data directory (set XDG_DATA_HOME or HOME)".to_string())?;
     let (tx, rx) = std::sync::mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
-    let sink: super::host::Sink = std::sync::Arc::new(move |u| {
+    let sink: host::Sink = std::sync::Arc::new(move |u| {
         if let Ok(tx) = tx.lock() {
             let _ = tx.send(u);
         }
     });
-    let _host = super::host::Host::start(vec![package], super::host::data_root(), sink);
+    let _host = host::Host::start_foreground(package, data_root, sink);
     let mut board = super::Board::default();
     while let Ok(update) = rx.recv() {
-        let done = matches!(update, super::host::Update::Clear { id: None, .. });
+        let done = matches!(update, host::Update::Clear { id: None, .. });
         println!("{update:?}");
         board.apply(update);
         match board.headline(crate::util::now_unix()) {
@@ -232,13 +697,48 @@ fn run_foreground(name: &str, root: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
-    fn install_copies_privately_and_refuses_links() {
-        use std::os::unix::fs::PermissionsExt;
+    fn parse_install_args_accepts_force_either_side_and_rejects_bad_flags() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_install_args(&args(&["./pkg"])),
+            Ok((Path::new("./pkg"), false))
+        );
+        assert_eq!(
+            parse_install_args(&args(&["./pkg", "--force"])),
+            Ok((Path::new("./pkg"), true))
+        );
+        assert_eq!(
+            parse_install_args(&args(&["--force", "./pkg"])),
+            Ok((Path::new("./pkg"), true))
+        );
+        for bad in [
+            &[][..],
+            &["--force"],
+            &["--bogus", "./pkg"],
+            &["./pkg", "--bogus"],
+            &["./a", "./b"],
+            &["--force", "./pkg", "--force"],
+        ] {
+            assert!(parse_install_args(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn install_copies_privately_preserves_disabled_and_refuses_links_or_self_install() {
         let base =
             std::env::temp_dir().join(format!("naarchy-inst-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(base.clone());
         let src = base.join("src");
         let root = base.join("plugins");
+        let data = base.join("data");
         std::fs::create_dir_all(src.join("bin")).unwrap();
         std::fs::write(
             src.join("plugin.toml"),
@@ -248,7 +748,10 @@ mod tests {
         std::fs::write(src.join("bin/run"), "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(src.join("bin/run"), std::fs::Permissions::from_mode(0o775))
             .unwrap();
-        assert_eq!(install(&src, &root, false).unwrap(), "demo");
+
+        let out = install(&src, &root, false).unwrap();
+        assert_eq!(out.name, "demo");
+        assert!(!out.preserved_disabled);
         let mode = std::fs::metadata(root.join("demo/bin/run"))
             .unwrap()
             .permissions()
@@ -256,22 +759,58 @@ mod tests {
         assert_eq!(mode & 0o777, 0o700);
         assert!(manifest::load(&root.join("demo")).is_ok());
         assert!(install(&src, &root, false).unwrap_err().contains("--force"));
-        assert!(install(&src, &root, true).is_ok());
 
+        // Disable then force-reinstall: .disabled must survive with mode 0600!
+        set_enabled("demo", &root, false).unwrap();
+        assert!(root.join("demo").join(DISABLED_MARKER).exists());
+        assert_eq!(
+            std::fs::symlink_metadata(root.join("demo").join(DISABLED_MARKER))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let out2 = install(&src, &root, true).unwrap();
+        assert!(out2.preserved_disabled);
+        assert!(root.join("demo").join(DISABLED_MARKER).exists());
+
+        // Self-install from destination into itself is rejected.
+        assert!(install(&root.join("demo"), &root, true).is_err());
+
+        // Symlinks inside source are refused and leave previous install intact.
         std::os::unix::fs::symlink("/etc/passwd", src.join("leak")).unwrap();
         assert!(install(&src, &root, true).unwrap_err().contains("symlink"));
         assert!(
             root.join("demo/plugin.toml").exists(),
             "failed reinstall keeps the old copy"
         );
+        std::fs::remove_file(src.join("leak")).unwrap();
 
-        set_enabled("demo", &root, false).unwrap();
-        assert!(root.join("demo").join(DISABLED_MARKER).exists());
+        // Re-enable removes .disabled cleanly.
         set_enabled("demo", &root, true).unwrap();
         assert!(!root.join("demo").join(DISABLED_MARKER).exists());
-        assert!(remove("../etc", &root).is_err());
-        std::fs::remove_dir_all(root.join("demo")).unwrap();
-        assert!(remove("demo", &root).is_err());
-        std::fs::remove_dir_all(base).unwrap();
+
+        // Remove hides dir before on_hidden callback and cleans private plugin data.
+        std::fs::create_dir_all(data.join("demo")).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(data.join("demo"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::write(data.join("demo/state"), "x").unwrap();
+
+        let mut hidden_before_callback = false;
+        let mut data_alive_during_callback = false;
+        remove_in("demo", &root, Some(&data), || {
+            hidden_before_callback = !root.join("demo").exists();
+            data_alive_during_callback = data.join("demo/state").exists();
+        })
+        .unwrap();
+        assert!(hidden_before_callback);
+        assert!(data_alive_during_callback);
+        assert!(!data.join("demo").exists());
+
+        assert!(remove_in("../etc", &root, Some(&data), || {}).is_err());
+        assert!(remove_in("demo", &root, Some(&data), || {}).is_err());
     }
 }

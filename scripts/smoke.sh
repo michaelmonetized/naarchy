@@ -45,14 +45,16 @@ for bad_hud in --help --5 +-5 - +; do
   [[ "$ec" -eq 2 ]]
 done
 
-# help lists the real tabs (grep the tab *usage line* so a later "media widget"
-# one-liner cannot false-positive)
-tab_line="$("$BIN" --help | grep -E '^  naarchy tab ')"
+# help lists the real tabs and updated commands (grep specific usage lines)
+help_out="$("$BIN" --help)"
+tab_line="$(echo "$help_out" | grep -E '^  naarchy tab ')"
 echo "$tab_line" | grep -F 'home|inbox|clipboard|widgets|calendar'
 if echo "$tab_line" | grep -Eq 'media|settings'; then
   echo "help tab line still advertises media/settings" >&2
   exit 1
 fi
+echo "$help_out" | grep -Fq 'naarchy install-binds [--conf|--lua]'
+echo "$help_out" | grep -Fq 'naarchy plugin enable NAME | disable NAME | reload | run NAME'
 
 # naarchy tab (no name) already exits 2
 set +e
@@ -91,6 +93,17 @@ fi
 echo "$binds" | grep -F 'match:namespace naarchy'
 echo "$binds" | grep -F 'HYPRLAND_INSTANCE_SIGNATURE'
 echo "$binds" | grep -F 'dbus-update-activation-environment'
+cmp -s <("$BIN" install-binds --conf) contrib/hyprland.conf
+cmp -s <("$BIN" install-binds --lua) contrib/hyprland.lua
+"$BIN" install-binds --help >/dev/null
+for bad_binds in "--bogus" "lua" "--lua --conf" "--lua extra"; do
+  set +e
+  # shellcheck disable=SC2086
+  "$BIN" install-binds $bad_binds >/dev/null 2>&1
+  ec=$?
+  set -e
+  [[ "$ec" -eq 2 ]]
+done
 
 # Hyprland 0.57+ Lua template & release-packaging manifest parity.
 [[ -f contrib/hyprland.lua ]]
@@ -106,13 +119,16 @@ grep -Fq 'dbus-update-activation-environment' contrib/hyprland.lua
 grep -Fq 'naarchy hud volume auto' contrib/hyprland.lua
 if command -v luac >/dev/null; then
   luac -p contrib/hyprland.lua
+  "$BIN" install-binds --lua | luac -p -
 fi
+grep -Fq 'contrib/hyprland.lua' contrib/PKGBUILD
 for pkg_file in \
   contrib/naarchy.desktop \
   contrib/naarchy.service \
   contrib/app.naarchy.Naarchy.svg \
   contrib/hyprland.conf \
   contrib/hyprland.lua \
+  docs/PLUGIN-SYSTEM-DESIGN.md \
   README.md \
   CHANGELOG.md \
   CONTRIBUTING.md \
@@ -149,7 +165,8 @@ grep -Fq 'ExecStart="/opt/naarchy$$1%%2`x/bin/naarchy" run' \
   "$SMOKE_RT/tarball-stage/home/test/.config/systemd/user/naarchy.service"
 rm -rf "$SMOKE_RT/tarball" "$SMOKE_RT/tarball-stage"
 
-# Plugin packages: install, list, doctor checks, disable, remove in the isolated config.
+# Plugin packages: help, install, list, doctor checks, disable, enable, reload, remove.
+"$BIN" plugin --help >/dev/null
 "$BIN" plugin list | grep -F 'No plugins'
 "$BIN" plugin install contrib/plugins/t3-live >/dev/null
 "$BIN" plugin list | grep -E '^t3-live +0\.1\.0 +enabled +live-activity'
@@ -178,6 +195,19 @@ rm -rf "$BAD_PLUGIN"
 
 "$BIN" plugin disable t3-live >/dev/null
 "$BIN" plugin list | grep -E '^t3-live .* disabled '
+"$BIN" plugin enable t3-live >/dev/null
+"$BIN" plugin list | grep -E '^t3-live .* enabled '
+set +e
+reload_out="$("$BIN" plugin reload 2>&1)"
+ec=$?
+set -e
+[[ "$ec" -eq 1 ]]
+echo "$reload_out" | grep -Fq 'daemon not running'
+set +e
+"$BIN" plugin reload extra >/dev/null 2>&1
+ec=$?
+set -e
+[[ "$ec" -eq 2 ]]
 set +e
 "$BIN" plugin remove ../etc >/dev/null 2>&1
 ec=$?
@@ -187,6 +217,96 @@ set -e
 "$BIN" plugin list | grep -F 'No plugins'
 if command -v python3 >/dev/null; then
   PYTHONDONTWRITEBYTECODE=1 python3 contrib/plugins/t3-live/test_t3_live.py
+  PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+import pathlib, re, sys
+
+repo = pathlib.Path('.').resolve()
+tarball_files = {
+    'README.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'ROADMAP.md', 'LICENSE',
+    'scripts/install.sh',
+    'contrib/naarchy.desktop', 'contrib/naarchy.service', 'contrib/app.naarchy.Naarchy.svg',
+    'contrib/hyprland.conf', 'contrib/hyprland.lua',
+}
+for p in (repo / 'docs').rglob('*'):
+    if p.is_file():
+        tarball_files.add(p.relative_to(repo).as_posix())
+
+def strip_code(text):
+    out = []
+    in_fence = False
+    fence_char = None
+    for line in text.splitlines(True):
+        m = re.match(r'^\s*(`{3,}|~{3,})', line)
+        if m:
+            ch = m.group(1)[0]
+            if not in_fence:
+                in_fence = True
+                fence_char = ch
+            elif ch == fence_char:
+                in_fence = False
+                fence_char = None
+            continue
+        if not in_fence:
+            out.append(re.sub(r'`[^`]*`', '', line))
+    return ''.join(out)
+
+def slugify(heading):
+    s = heading.strip().lower()
+    s = re.sub(r'`([^`]*)`', r'\1', s)
+    s = re.sub(r'[^\w\s-]', '', s, flags=re.UNICODE)
+    s = re.sub(r' ', '-', s)
+    return s
+
+def headings_of(path):
+    counts = {}
+    anchors = set()
+    for line in strip_code(path.read_text(encoding='utf-8')).splitlines():
+        m = re.match(r'^#{1,6}\s+(.*?)\s*#*\s*$', line)
+        if m:
+            base = slugify(m.group(1))
+            n = counts.get(base, 0)
+            counts[base] = n + 1
+            anchors.add(base if n == 0 else f'{base}-{n}')
+    return anchors
+
+md_files = [
+    repo / 'README.md', repo / 'CHANGELOG.md', repo / 'CONTRIBUTING.md', repo / 'ROADMAP.md',
+    *(sorted((repo / 'docs').glob('*.md'))),
+    repo / 'contrib/plugins/t3-live/README.md',
+]
+
+issues = []
+for src in md_files:
+    rel_src = src.relative_to(repo).as_posix()
+    in_tarball = rel_src in tarball_files
+    cleaned = strip_code(src.read_text(encoding='utf-8'))
+    for m in re.finditer(r'!?\[[^\]]+\]\(([^)]+)\)', cleaned):
+        raw = m.group(1).strip().split()[0]
+        if raw.startswith(('http://', 'https://', 'mailto:')):
+            continue
+        if '#' in raw:
+            path_part, anchor = raw.split('#', 1)
+        else:
+            path_part, anchor = raw, None
+        target = src if not path_part else (src.parent / path_part).resolve()
+        try:
+            rel_target = target.relative_to(repo).as_posix()
+        except ValueError:
+            issues.append(f'{rel_src}: escapes repo -> {raw}')
+            continue
+        if not target.exists():
+            issues.append(f'{rel_src}: missing target -> {raw}')
+            continue
+        if in_tarball and rel_target not in tarball_files:
+            issues.append(f'{rel_src}: missing in binary tarball -> {raw} ({rel_target})')
+        if anchor is not None and target.suffix == '.md':
+            if anchor not in headings_of(target):
+                issues.append(f'{rel_src}: missing anchor #{anchor} in {rel_target}')
+
+if issues:
+    print('\n'.join(issues), file=sys.stderr)
+    sys.exit(1)
+PY
 fi
 
 echo "smoke ok"

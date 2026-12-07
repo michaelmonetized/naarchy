@@ -31,7 +31,7 @@ USAGE:
                                   print recommended Hyprland binds (.conf or 0.57+ Lua)
   naarchy plugin list | path      installed plugin packages (no daemon)
   naarchy plugin install DIR [--force] | remove NAME
-  naarchy plugin enable NAME | disable NAME | run NAME",
+  naarchy plugin enable NAME | disable NAME | reload | run NAME",
         env!("CARGO_PKG_VERSION")
     );
 }

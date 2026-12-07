@@ -6,9 +6,11 @@ opens this file in your desktop editor. Preferences updates only the settings yo
 changed, preserving other settings. Saving through Preferences removes TOML
 comments; use the editor when you want to preserve comments.
 
-Naarchy writes defaults on first run. Valid appearance changes apply while it is
-running, including resizing the surfaces. Invalid edits leave the last working
-configuration active. Restart after changing service feature flags or calendar
+Naarchy writes defaults on first run. Valid appearance changes, `features.shelf`,
+`features.timer`, and `features.plugins` apply while it is running, including
+resizing the surfaces and starting or stopping plugin packages. Invalid edits
+leave the last working configuration active. Restart after changing service
+feature flags (`media`, `clipboard`, `calendar`, `notifications`) or calendar
 feeds: `systemctl --user restart naarchy.service`.
 
 Existing configuration files are never rewritten during startup. Add a calendar
@@ -84,9 +86,11 @@ them. Its shape follows the island geometry and active theme.
 
 ## Features and Home widgets
 
-The feature flags control the relevant service or page. Restart after changing
-these switches. Disabling Clipboard also stops capture; hiding its page is not a
-substitute for clearing history already stored on disk.
+The feature flags control the relevant service or page. `features.shelf`,
+`features.timer`, and `features.plugins` apply immediately after saving; restart
+after changing `media`, `clipboard`, `calendar`, or `notifications`. Disabling
+Clipboard also stops capture; hiding its page is not a substitute for clearing
+history already stored on disk.
 
 Use Widgets to add or remove Timer, Media, and Clock from Home. A deliberately
 empty Home stays empty after a restart. These layout choices live in

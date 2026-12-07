@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 /// The only protocol revision this host speaks. Plugins declare `api = 1`.
 pub const API_VERSION: u32 = 1;
 pub const MANIFEST_FILE: &str = "plugin.toml";
-const MAX_MANIFEST_BYTES: u64 = 16 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: usize = 16 * 1024;
 const MAX_ARGS: usize = 16;
 
 /// Where a plugin's output appears. API 1 has one slot: live activities on
@@ -37,7 +37,7 @@ pub enum Restart {
     Always,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub name: String,
@@ -74,7 +74,7 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 /// `exec` must name a file below the package: relative, no `..`, no root.
-fn relative_inside(exec: &str) -> Option<PathBuf> {
+pub(crate) fn relative_inside(exec: &str) -> Option<PathBuf> {
     let path = Path::new(exec);
     if exec.is_empty() || path.is_absolute() {
         return None;
@@ -91,8 +91,10 @@ fn relative_inside(exec: &str) -> Option<PathBuf> {
 }
 
 pub fn parse(text: &str) -> Result<Manifest, String> {
+    // Return a static redacted error so malformed values/secrets in plugin.toml
+    // are never echoed into `naarchy doctor`, `plugin list`, or logs.
     let manifest: Manifest =
-        toml::from_str(text).map_err(|e| format!("invalid {MANIFEST_FILE}: {e}"))?;
+        toml::from_str(text).map_err(|_| format!("invalid {MANIFEST_FILE}"))?;
     if !valid_name(&manifest.name) {
         return Err("name must be 1-64 characters of a-z, 0-9, '-' or '_'".into());
     }
@@ -116,61 +118,78 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
 
 /// Group- or world-writable files could be swapped by another account
 /// between install and launch, so the host refuses to execute them.
-fn private_enough(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn private_enough(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     meta.uid() == crate::util::current_uid() && meta.mode() & 0o022 == 0
 }
 
-fn permission_error(label: &str, path: &Path) -> String {
+pub(crate) fn permission_error(label: &str, path: &Path) -> String {
     format!(
         "{label} must be owned by you and not group/world-writable (run: chmod go-w {})",
         path.display()
     )
 }
 
+/// Best-effort relative `exec` path from a package's `plugin.toml` (bounded,
+/// `O_NOFOLLOW | O_NONBLOCK`), used by the loader snapshot to detect permission
+/// or executable fixes on packages that previously failed `load()`.
+pub(crate) fn peek_exec_rel(dir: &Path) -> Option<PathBuf> {
+    let manifest_path = dir.join(MANIFEST_FILE);
+    let bytes = crate::util::read_file_limited(&manifest_path, MAX_MANIFEST_BYTES, false).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let manifest = parse(&text).ok()?;
+    relative_inside(&manifest.exec)
+}
+
 /// Validate a package directory: manifest, ownership, and the program file.
 pub fn load(dir: &Path) -> Result<Package, String> {
-    use std::io::Read;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
 
     let dir_meta = std::fs::symlink_metadata(dir).map_err(|e| format!("cannot read: {e}"))?;
-    if !dir_meta.is_dir() {
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
         return Err("not a directory".into());
     }
     if !private_enough(&dir_meta) {
         return Err(permission_error("directory", dir));
     }
     let manifest_path = dir.join(MANIFEST_FILE);
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(crate::util::O_NOFOLLOW)
-        .open(&manifest_path)
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => format!("missing {MANIFEST_FILE}"),
-            _ => format!("{MANIFEST_FILE} must be a regular file ({error})"),
-        })?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
-        return Err(format!(
-            "{MANIFEST_FILE} must be a regular file under 16 KiB"
-        ));
-    }
+    let (bytes, meta) =
+        crate::util::read_file_limited_with_meta(&manifest_path, MAX_MANIFEST_BYTES, false)
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => format!("missing {MANIFEST_FILE}"),
+                std::io::ErrorKind::InvalidData => {
+                    format!("{MANIFEST_FILE} must be a regular file under 16 KiB")
+                }
+                _ => format!("{MANIFEST_FILE} must be a regular file ({error})"),
+            })?;
     if !private_enough(&meta) {
         return Err(permission_error(MANIFEST_FILE, &manifest_path));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(format!(
-            "{MANIFEST_FILE} must be a regular file under 16 KiB"
-        ));
     }
     let text =
         String::from_utf8(bytes).map_err(|_| format!("{MANIFEST_FILE} must be valid UTF-8"))?;
     let manifest = parse(&text)?;
-    let program = dir.join(relative_inside(&manifest.exec).expect("validated by parse"));
+    let rel_exec = relative_inside(&manifest.exec).expect("validated by parse");
+
+    // Check every logical intermediate subdirectory before resolving symlinks,
+    // so a group-writable subdir holding an internal symlink cannot bypass checks.
+    if let Some(parent) = rel_exec.parent() {
+        let mut cursor = dir.to_path_buf();
+        for comp in parent.components() {
+            if let Component::Normal(part) = comp {
+                cursor.push(part);
+                let step_meta = std::fs::symlink_metadata(&cursor)
+                    .map_err(|_| format!("exec {} does not exist", manifest.exec))?;
+                if step_meta.file_type().is_symlink()
+                    || !step_meta.is_dir()
+                    || !private_enough(&step_meta)
+                {
+                    return Err(permission_error("subdirectory", &cursor));
+                }
+            }
+        }
+    }
+
+    let program = dir.join(&rel_exec);
     let canonical_dir = dir.canonicalize().map_err(|e| e.to_string())?;
     let canonical = program
         .canonicalize()
@@ -178,7 +197,7 @@ pub fn load(dir: &Path) -> Result<Package, String> {
     if canonical == canonical_dir || !canonical.starts_with(&canonical_dir) {
         return Err("exec resolves outside the plugin directory".into());
     }
-    // Every intermediate directory between package root and exec must also be private.
+    // Every canonical intermediate directory between package root and exec must also be private.
     let mut ancestor = canonical.parent();
     while let Some(step) = ancestor {
         if step == canonical_dir {
@@ -243,10 +262,16 @@ exec = "bin/t3-live"
     }
 
     #[test]
-    fn wrong_api_and_unknown_keys_are_rejected() {
+    fn wrong_api_and_unknown_keys_are_rejected_without_leaking_values() {
         assert!(parse(&GOOD.replace("api = 1", "api = 2")).is_err());
-        assert!(parse(&format!("{GOOD}\nshell = \"rm -rf\"")).is_err());
-        assert!(parse(&format!("{GOOD}\nslot = \"bar\"")).is_err());
+        for bad in [
+            format!("{GOOD}\nshell = \"sk-secret-value-1\""),
+            GOOD.replace("api = 1", "api = \"sk-secret-value-2\""),
+            format!("{GOOD}\nslot = \"sk-secret-value-3\""),
+        ] {
+            let err = parse(&bad).unwrap_err();
+            assert!(!err.contains("sk-secret-value"), "leaked secret in: {err}");
+        }
     }
 
     #[test]

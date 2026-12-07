@@ -4,47 +4,100 @@
 //! A package is a directory `~/.config/naarchy/plugins/<name>/` holding a
 //! `plugin.toml` manifest and an executable. Naarchy starts each enabled
 //! package as a child process, says hello on stdin, and reads JSON lines from
-//! stdout (see [`protocol`]). Plugins never run through a shell, never get
-//! Naarchy's IPC socket, and can only show bounded text on the island.
-//! Installing a package is the trust decision: it runs as your user.
+//! stdout (see [`protocol`]). Plugins never run through a shell and can only
+//! publish bounded text to the island live-activity slot; installing a package
+//! is the trust decision because unsandboxed API 1 plugins run as your user.
 
 pub mod cli;
 pub mod host;
+pub mod loader;
 pub mod manifest;
 pub mod protocol;
 
 use protocol::Activity;
 use std::path::{Path, PathBuf};
 
-/// A package directory containing this file is skipped at startup.
+/// A package directory containing this file is skipped at startup and hot reload.
 pub const DISABLED_MARKER: &str = ".disabled";
+/// Maximum non-hidden top-level package directories scanned under `plugins/`.
+pub const MAX_PLUGIN_ENTRIES: usize = 64;
+/// Maximum simultaneously supervised plugins.
+pub const MAX_ACTIVE_PLUGINS: usize = 32;
 
+/// Checked plugins directory (`$XDG_CONFIG_HOME/naarchy/plugins` or
+/// `~/.config/naarchy/plugins`). Returns `None` rather than falling back to `/tmp`.
+pub(crate) fn plugins_dir_checked() -> Option<PathBuf> {
+    crate::util::config_home().map(|dir| dir.join("naarchy/plugins"))
+}
+
+/// Display path for `naarchy plugin path` and `naarchy doctor`.
 pub fn plugins_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("naarchy/plugins")
+    plugins_dir_checked().unwrap_or_else(|| PathBuf::from("~/.config/naarchy/plugins"))
+}
+
+/// Validate the `plugins/` root directory itself.
+/// Returns `Ok(false)` if missing, `Ok(true)` if a real private user-owned dir,
+/// or `Err(reason)` if a symlink, non-directory, wrong owner, or group/world-writable.
+pub(crate) fn check_root(root: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "plugins directory {} must be a real directory",
+                    root.display()
+                ));
+            }
+            if !manifest::private_enough(&meta) {
+                return Err(manifest::permission_error("plugins directory", root));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot inspect {}: {error}", root.display())),
+    }
+}
+
+/// True only when `.disabled` is definitively absent (`NotFound`). A dangling
+/// symlink or permission error fails closed (treated as disabled).
+pub(crate) fn is_enabled_dir(dir: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(dir.join(DISABLED_MARKER)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
 }
 
 /// One directory entry under the plugins directory.
+#[derive(Debug)]
 pub struct Found {
     pub dir_name: String,
     pub enabled: bool,
     pub package: Result<manifest::Package, String>,
 }
 
-/// Every package directory, sorted by name. Hidden entries are ignored.
-pub fn discover(root: &Path) -> Vec<Found> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    let mut found: Vec<Found> = entries
+/// Validate `root` and discover up to [`MAX_PLUGIN_ENTRIES`] non-hidden
+/// package directories, sorted by name.
+pub(crate) fn discover_checked(root: &Path) -> Result<Vec<Found>, String> {
+    if !check_root(root)? {
+        return Ok(Vec::new());
+    }
+    let entries =
+        std::fs::read_dir(root).map_err(|e| format!("cannot read {}: {e}", root.display()))?;
+    let mut names: Vec<(String, PathBuf)> = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let dir_name = entry.file_name().to_str()?.to_string();
             if dir_name.starts_with('.') {
                 return None;
             }
-            let dir = entry.path();
+            Some((dir_name, entry.path()))
+        })
+        .collect();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
+    names.truncate(MAX_PLUGIN_ENTRIES);
+
+    let found = names
+        .into_iter()
+        .map(|(dir_name, dir)| {
             let package = manifest::load(&dir).and_then(|p| {
                 if p.manifest.name == dir_name {
                     Ok(p)
@@ -55,30 +108,58 @@ pub fn discover(root: &Path) -> Vec<Found> {
                     ))
                 }
             });
-            Some(Found {
-                enabled: !dir.join(DISABLED_MARKER).exists(),
+            Found {
+                enabled: is_enabled_dir(&dir),
                 dir_name,
                 package,
-            })
+            }
         })
         .collect();
-    found.sort_by(|a, b| a.dir_name.cmp(&b.dir_name));
-    found
+    Ok(found)
+}
+
+/// Every package directory, sorted by name. Hidden entries are ignored.
+#[cfg(test)]
+pub fn discover(root: &Path) -> Vec<Found> {
+    discover_checked(root).unwrap_or_default()
+}
+
+/// Discover runnable packages (capped at [`MAX_ACTIVE_PLUGINS`]) plus any
+/// `(name, error)` diagnostics so callers can log warnings without spamming.
+pub(crate) fn runnable_checked(root: &Path) -> (Vec<manifest::Package>, Vec<(String, String)>) {
+    let found = match discover_checked(root) {
+        Ok(found) => found,
+        Err(error) => return (Vec::new(), vec![("<root>".to_string(), error)]),
+    };
+    let mut packages = Vec::new();
+    let mut errors = Vec::new();
+    for f in found {
+        match f.package {
+            Ok(p) if f.enabled => {
+                if packages.len() < MAX_ACTIVE_PLUGINS {
+                    packages.push(p);
+                } else {
+                    errors.push((
+                        f.dir_name,
+                        format!("limit of {MAX_ACTIVE_PLUGINS} active plugins reached"),
+                    ));
+                }
+            }
+            Ok(_) => {}
+            Err(error) => errors.push((f.dir_name, error)),
+        }
+    }
+    (packages, errors)
 }
 
 /// Packages the daemon should start; problems are logged, never fatal.
+#[cfg(test)]
 pub fn runnable(root: &Path) -> Vec<manifest::Package> {
-    discover(root)
-        .into_iter()
-        .filter_map(|f| match f.package {
-            Ok(p) if f.enabled => Some(p),
-            Ok(_) => None,
-            Err(error) => {
-                log::warn!("plugin {} skipped: {error}", f.dir_name);
-                None
-            }
-        })
-        .collect()
+    let (packages, errors) = runnable_checked(root);
+    for (name, error) in errors {
+        log::warn!("plugin {name} skipped: {error}");
+    }
+    packages
 }
 
 /// Live activities from every plugin. Main-thread state behind `Shared`.
@@ -119,6 +200,10 @@ impl Board {
                 id: Some(id),
             } => self.items.retain(|(p, a)| !(*p == plugin && a.id == id)),
         }
+    }
+
+    pub fn clear_all(&mut self) {
+        self.items.clear();
     }
 
     #[cfg(test)]
@@ -227,10 +312,17 @@ mod tests {
     }
 
     #[test]
-    fn discovery_reports_bad_packages_and_respects_disable() {
+    fn discovery_reports_bad_packages_root_perms_and_dangling_disabled() {
         use std::os::unix::fs::PermissionsExt;
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let root =
             std::env::temp_dir().join(format!("naarchy-disc-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(root.clone());
         let good = root.join("good");
         std::fs::create_dir_all(&good).unwrap();
         std::fs::create_dir_all(root.join("broken")).unwrap();
@@ -256,8 +348,20 @@ mod tests {
         assert!(found[0].package.is_err());
         assert!(found[1].package.is_ok());
         assert_eq!(runnable(&root).len(), 1);
+
+        // Dangling .disabled symlink fails closed (disabled).
+        std::os::unix::fs::symlink(root.join("missing"), good.join(DISABLED_MARKER)).unwrap();
+        assert!(runnable(&root).is_empty());
+        std::fs::remove_file(good.join(DISABLED_MARKER)).unwrap();
+
+        // Regular .disabled disables cleanly.
         std::fs::write(good.join(DISABLED_MARKER), "").unwrap();
         assert!(runnable(&root).is_empty());
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_file(good.join(DISABLED_MARKER)).unwrap();
+
+        // Group-writable root fails closed and reports chmod go-w.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(discover_checked(&root).unwrap_err().contains("chmod go-w"));
+        assert!(runnable(&root).is_empty());
     }
 }

@@ -243,6 +243,7 @@ pub enum Verb {
         body: String,
     },
     Notices(NoticeCmd),
+    PluginReload,
     Quit,
 }
 

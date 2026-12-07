@@ -5,9 +5,11 @@ running timer or the current track already shows. A plugin is a small program
 in any language. Naarchy starts it, it prints JSON lines, the island shows the
 most important one.
 
-> Status: proof of concept (plugin API 1). One slot, `live-activity`. The
-> protocol may grow; `api` in the manifest lets Naarchy refuse plugins written
-> for a different revision instead of misreading them.
+> Status: **API 1 + dynamic hot reload**. One slot, `live-activity`. The
+> `api` field in `plugin.toml` lets Naarchy refuse plugins written for an
+> incompatible protocol revision instead of misreading them. For architecture,
+> supervision invariants, and the API 2 / sandbox roadmap, see
+> [Plugin system design](PLUGIN-SYSTEM-DESIGN.md).
 
 ## Package layout
 
@@ -35,22 +37,28 @@ Unknown manifest keys are errors, so a typo never silently changes behavior.
 ```
 naarchy plugin list                  installed packages, version, state, problems
 naarchy plugin install DIR [--force] copy a local package directory
-naarchy plugin remove NAME           delete the package and its private data
-naarchy plugin disable NAME          keep it installed, do not start it
-naarchy plugin enable NAME
+naarchy plugin remove NAME           stop, delete the package and its private data
+naarchy plugin disable NAME          keep it installed, stop it and do not start it
+naarchy plugin enable NAME           remove .disabled and start it live
+naarchy plugin reload                reconcile installed packages in the running daemon
 naarchy plugin run NAME              run in the foreground and print island output
 naarchy plugin path                  print the plugins directory
 ```
 
-Install, remove, enable, and disable take effect the next time Naarchy starts
-(`systemctl --user restart naarchy`). `install` copies only regular files and
-directories, refuses symlinks and anything over 64 MiB, and gives the copy
-owner-only permissions. Nothing is downloaded.
+Install, remove, enable, and disable take effect live on a running Naarchy
+daemon (and trigger a best-effort `reload` automatically; manual filesystem
+changes in `~/.config/naarchy/plugins/` are also picked up within 2 seconds).
+*(If you are still running an older `v0.5.3` daemon binary, restart it with
+`systemctl --user restart naarchy`.)* `install` copies only regular files and
+directories, refuses symlinks and anything over 64 MiB (or > 4,096 files / depth
+> 16), gives the copy owner-only permissions, and preserves `.disabled` on
+`--force` upgrades. Nothing is downloaded.
 
 Set `features.plugins = false` in [config.toml](CONFIG.md) (or toggle **Plugins**
-in Preferences) to start no plugins at all. Run `naarchy doctor` for a quick summary
-of enabled, disabled, and invalid packages; see [CLI reference](CLI.md) for all
-subcommands.
+in Preferences) to stop all running plugins immediately and pause watching (0 idle
+wakeups). Run `naarchy doctor` for a quick summary of enabled, disabled, and
+invalid packages (including root directory permission checks); see
+[CLI reference](CLI.md) for all subcommands.
 
 ## Protocol (api 1)
 
@@ -64,7 +72,8 @@ are ignored.
 ```
 
 When stdin reaches end of file, Naarchy has gone away: **exit**. Naarchy also
-sends SIGTERM to running plugins when it shuts down.
+sends `SIGTERM` to the plugin's process group (and escalates to `SIGKILL` after
+about 1 second if it does not exit) on reload, disable, removal, or shutdown.
 
 **Plugin → Naarchy (stdout).**
 
@@ -112,15 +121,21 @@ Installing a plugin is the trust decision: it runs as you, like any program
 you start. Naarchy's part is to keep that decision honest and the blast radius
 small:
 
-- The program must live inside its package (after resolving links), be a
-  regular executable file owned by you, and not be group- or world-writable.
-  The package directory, intermediate directories, and manifest get the same
-  ownership and permission checks. On distributions with `umask 0002`, tighten
-  permissions with `chmod go-w` if `naarchy doctor` or `naarchy plugin list`
-  reports a group-writable file or directory.
+- The `plugins/` root directory, package directory, intermediate directories,
+  manifest, and executable must all be owned by you and not group- or
+  world-writable, and `exec` must resolve to a regular executable file inside
+  the package. On distributions with `umask 0002`, tighten permissions with
+  `chmod go-w` if `naarchy doctor` or `naarchy plugin list` reports a
+  group-writable file or directory (fixing permissions recovers automatically on
+  the next rescan).
 - It is executed directly, never through a shell, with a bounded argument list.
-- It has no access to Naarchy's control socket, clipboard history, or shelf.
-  It can only send bounded text to one display slot.
+- Through the plugin protocol itself, it can only publish bounded plain text to
+  one display slot — Naarchy never exposes GTK/internal APIs or raw CSS. Because
+  unsandboxed API 1 plugins run as your user with your inherited session
+  environment, they are **not** OS-sandboxed from local files or
+  `$XDG_RUNTIME_DIR/naarchy.sock`; only install plugins you trust. See
+  [Plugin system design](PLUGIN-SYSTEM-DESIGN.md#3-security-model--planned-sandbox)
+  for the planned fail-closed `bubblewrap` / Landlock sandbox.
 - Crashes restart with backoff (2 s doubling to 5 minutes; a run longer than a
   minute resets it). `restart = "never"` turns that off.
 
@@ -146,12 +161,15 @@ Test it without the daemon: `naarchy plugin install ./my-plugin && naarchy plugi
 
 ## Bundled example: T3 Code live activities
 
-[`contrib/plugins/t3-live`](../contrib/plugins/t3-live/README.md) ships in the git repository and release source archive (`naarchy-*-src.tar.gz`, not inside the binary tarballs) and shows active
+[`contrib/plugins/t3-live`](https://github.com/michaelmonetized/naarchy/blob/main/contrib/plugins/t3-live/README.md) ships in the git repository and release source archive (`naarchy-*-src.tar.gz`, not inside the binary tarballs) and shows active
 T3 Code agent threads (project, status, elapsed) from T3 Code's MCP server.
 
 From a git checkout or unpacked source archive:
 
 ```bash
 naarchy plugin install contrib/plugins/t3-live
-systemctl --user restart naarchy
 ```
+
+If Naarchy is running, it reloads and starts `t3-live` automatically (otherwise
+it starts the next time Naarchy launches; on older `v0.5.3` daemons, run
+`systemctl --user restart naarchy`).

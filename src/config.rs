@@ -115,7 +115,7 @@ pub struct Features {
     pub calendar: bool,
     pub timer: bool,
     pub notifications: bool,
-    /// Start plugin packages from ~/.config/naarchy/plugins (restart to apply).
+    /// Start plugin packages from ~/.config/naarchy/plugins (applies live).
     pub plugins: bool,
 }
 

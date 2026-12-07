@@ -16,6 +16,11 @@ pub fn socket_path() -> PathBuf {
     crate::util::runtime_dir().join("naarchy.sock")
 }
 
+pub(crate) struct IpcCommand {
+    pub verb: Verb,
+    pub ack: Option<mpsc::SyncSender<()>>,
+}
+
 pub struct Server {
     listener: UnixListener,
     path: PathBuf,
@@ -118,7 +123,7 @@ impl Server {
         }))
     }
 
-    pub fn listen(&self, tx: mpsc::Sender<Verb>) {
+    pub fn listen(&self, tx: mpsc::Sender<IpcCommand>) {
         let listener = self.listener.try_clone().expect("clone IPC listener");
         std::thread::spawn(move || {
             let active = Arc::new(AtomicUsize::new(0));
@@ -145,7 +150,7 @@ impl Drop for Server {
     }
 }
 
-fn receive(mut stream: UnixStream, tx: &mpsc::Sender<Verb>) -> io::Result<()> {
+fn receive(mut stream: UnixStream, tx: &mpsc::Sender<IpcCommand>) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_millis(750)))?;
     stream.set_write_timeout(Some(Duration::from_millis(750)))?;
     let mut line = Vec::new();
@@ -156,7 +161,28 @@ fn receive(mut stream: UnixStream, tx: &mpsc::Sender<Verb>) -> io::Result<()> {
     }
     match serde_json::from_slice::<Verb>(&line) {
         Ok(verb) if valid_verb(&verb) => {
-            if tx.send(verb).is_ok() {
+            if matches!(verb, Verb::PluginReload) {
+                let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+                if tx
+                    .send(IpcCommand {
+                        verb,
+                        ack: Some(ack_tx),
+                    })
+                    .is_ok()
+                {
+                    crate::services::wake_ui();
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+                    match ack_rx.recv_timeout(Duration::from_millis(2500)) {
+                        Ok(()) => stream.write_all(b"ok\n")?,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            stream.write_all(b"error: plugin reload timed out\n")?
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            stream.write_all(b"error: daemon shutting down\n")?
+                        }
+                    }
+                }
+            } else if tx.send(IpcCommand { verb, ack: None }).is_ok() {
                 crate::services::wake_ui();
                 stream.write_all(b"ok\n")?;
             }
@@ -177,13 +203,22 @@ fn valid_verb(verb: &Verb) -> bool {
 }
 
 pub fn send(verb: &Verb) -> Result<(), String> {
-    let mut stream = UnixStream::connect(socket_path())
+    send_at(&socket_path(), verb)
+}
+
+pub(crate) fn send_at(path: &Path, verb: &Verb) -> Result<(), String> {
+    let mut stream = UnixStream::connect(path)
         .map_err(|_| "daemon not running (start with: naarchy run)".to_string())?;
     stream
         .set_write_timeout(Some(Duration::from_secs(2)))
         .map_err(|e| e.to_string())?;
+    let read_timeout = if matches!(verb, Verb::PluginReload) {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_secs(2)
+    };
     stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
+        .set_read_timeout(Some(read_timeout))
         .map_err(|e| e.to_string())?;
     let mut payload = serde_json::to_vec(verb).map_err(|e| e.to_string())?;
     payload.push(b'\n');
@@ -310,5 +345,40 @@ mod tests {
         let mut reply = String::new();
         client.read_to_string(&mut reply).unwrap();
         assert!(reply.contains("invalid command"));
+    }
+
+    #[test]
+    fn plugin_reload_round_trips_and_waits_for_sync_ack() {
+        use std::sync::atomic::AtomicBool;
+
+        let encoded = serde_json::to_string(&Verb::PluginReload).unwrap();
+        let decoded: Verb = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(decoded, Verb::PluginReload));
+        assert!(valid_verb(&decoded));
+
+        let sandbox = RuntimeSandbox::new("naarchy-ipc-reload");
+        let path = sandbox.0.join("naarchy.sock");
+        let server = Server::bind_at(&path).unwrap().unwrap();
+        let (tx, rx) = mpsc::channel();
+        server.listen(tx);
+
+        let reconciled = Arc::new(AtomicBool::new(false));
+        let reconciled_bg = reconciled.clone();
+        let worker = std::thread::spawn(move || {
+            let cmd = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(cmd.verb, Verb::PluginReload));
+            let ack = cmd.ack.expect("PluginReload must attach sync ack");
+            std::thread::sleep(Duration::from_millis(50));
+            reconciled_bg.store(true, Ordering::Release);
+            ack.try_send(()).unwrap();
+        });
+
+        send_at(&path, &Verb::PluginReload).unwrap();
+        assert!(
+            reconciled.load(Ordering::Acquire),
+            "send_at must not return ok before reconcile ack arrives"
+        );
+        worker.join().unwrap();
+        drop(server);
     }
 }

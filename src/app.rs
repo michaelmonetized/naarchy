@@ -17,6 +17,7 @@ pub struct App {
     calendar_loading: std::cell::Cell<bool>,
     hyprland: RefCell<Option<services::hyprland::HyprlandHandle>>,
     _config_watcher: RefCell<Option<crate::config::ConfigWatcher>>,
+    plugins: RefCell<Option<crate::plugins::loader::PluginLoader>>,
     dnd_writer: RefCell<notices::DndWriter>,
     pills: RefCell<Vec<PillUi>>,
     panels: RefCell<Vec<PanelUi>>,
@@ -29,7 +30,8 @@ pub struct App {
 
 thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
-    static PUMP: RefCell<Option<(Receiver<Event>, Receiver<Verb>)>> = const { RefCell::new(None) };
+    static PUMP: RefCell<Option<(Receiver<Event>, Receiver<crate::ipc::IpcCommand>)>> =
+        const { RefCell::new(None) };
 }
 
 pub fn with_app<R>(f: impl FnOnce(&Rc<App>) -> R) -> Option<R> {
@@ -50,6 +52,15 @@ pub fn stop_seasonal() {
             pill.set_costume(None);
         }
     });
+}
+
+/// Stop the background plugin loader and every supervised plugin process.
+/// Drops the `APP` borrow before waiting on child teardown.
+pub fn shutdown_plugins() {
+    let loader = with_app(|app| app.plugins.borrow_mut().take()).flatten();
+    if let Some(loader) = loader {
+        loader.shutdown();
+    }
 }
 
 fn tick_seasonal(app: &App) {
@@ -400,7 +411,7 @@ pub fn run(
     cfg: Config,
     cfg_path: std::path::PathBuf,
     events_rx: Receiver<Event>,
-    verb_rx: Receiver<Verb>,
+    verb_rx: Receiver<crate::ipc::IpcCommand>,
     event_tx: services::EventTx,
     first_run: Option<crate::first_run::FirstRun>,
 ) {
@@ -417,6 +428,7 @@ pub fn run(
         calendar_loading: std::cell::Cell::new(false),
         hyprland: RefCell::new(None),
         _config_watcher: RefCell::new(None),
+        plugins: RefCell::new(None),
         dnd_writer: RefCell::new(notices::DndWriter::default()),
         pills: RefCell::new(Vec::new()),
         panels: RefCell::new(Vec::new()),
@@ -445,6 +457,9 @@ pub fn run(
 
     build_surfaces(&a, app);
     restart_hyprland(&a);
+    let plugins_enabled = a.shared.cfg.borrow().features.plugins;
+    *a.plugins.borrow_mut() =
+        crate::plugins::loader::PluginLoader::start(plugins_enabled, event_tx.clone());
     pump_once();
     tick_seasonal(&a);
 
@@ -778,12 +793,25 @@ fn handle_event(app: &Rc<App>, ev: Event) {
             );
         }
         Event::ConfigChanged(cfg) => {
+            let prev_plugins = app.shared.cfg.borrow().features.plugins;
+            let next_plugins = cfg.features.plugins;
             if !cfg.behavior.hide_fullscreen {
                 app.shared.fullscreen_hide.set(false);
             }
             *app.shared.cfg.borrow_mut() = *cfg;
+            if prev_plugins != next_plugins {
+                if let Some(loader) = app.plugins.borrow().as_ref() {
+                    loader.set_enabled(next_plugins);
+                }
+            }
+            if !next_plugins {
+                app.shared.plugins.borrow_mut().clear_all();
+            }
             app.shared.restyle();
             sync_surfaces(app, true);
+            for p in app.pills.borrow().iter() {
+                p.tick();
+            }
             restart_hyprland(app);
         }
         Event::CalendarReload => {
@@ -817,6 +845,11 @@ fn handle_event(app: &Rc<App>, ev: Event) {
             }
         }
         Event::Plugin(update) => {
+            if matches!(update, crate::plugins::host::Update::Upsert { .. })
+                && !app.shared.cfg.borrow().features.plugins
+            {
+                return;
+            }
             app.shared.plugins.borrow_mut().apply(update);
             for p in app.pills.borrow().iter() {
                 p.tick();
@@ -844,8 +877,9 @@ fn handle_event(app: &Rc<App>, ev: Event) {
     }
 }
 
-fn handle_verb(app: &Rc<App>, v: Verb) {
-    match v {
+fn handle_verb(app: &Rc<App>, cmd: crate::ipc::IpcCommand) {
+    let crate::ipc::IpcCommand { verb, ack } = cmd;
+    match verb {
         Verb::Toggle => {
             if app.shared.expanded.get() {
                 for p in app.panels.borrow().iter() {
@@ -954,6 +988,19 @@ fn handle_verb(app: &Rc<App>, v: Verb) {
             );
         }
         Verb::Notices(cmd) => notice_command(app, cmd),
+        Verb::PluginReload => {
+            if !app.shared.cfg.borrow().features.plugins {
+                if let Some(ack) = ack {
+                    let _ = ack.try_send(());
+                }
+                return;
+            }
+            if let Some(loader) = app.plugins.borrow().as_ref() {
+                loader.reload(ack);
+            } else if let Some(ack) = ack {
+                let _ = ack.try_send(());
+            }
+        }
         Verb::Quit => {
             crate::chime::alarm_stop();
             app.gtk_app.quit();

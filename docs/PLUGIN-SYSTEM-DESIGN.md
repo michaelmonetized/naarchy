@@ -1,0 +1,333 @@
+# Naarchy Plugin Package System — Architecture & Design
+
+This document specifies the architecture, security boundaries, lifecycle invariants,
+and forward roadmap for Naarchy's plugin package system. For day-to-day plugin usage
+and the `api = 1` wire examples, see [Plugins](PLUGINS.md) and the
+[CLI reference](CLI.md).
+
+## Shipped vs Planned Status
+
+| Capability | Status | Details |
+|---|---|---|
+| Package layout & `plugin.toml` manifest (`api = 1`) | **Shipped** | `$XDG_CONFIG_HOME/naarchy/plugins/<name>/`, strict `deny_unknown_fields`, bounded 16 KiB `O_NOFOLLOW \| O_NONBLOCK` read, redacted parse errors |
+| Process supervisor (`Host`) | **Shipped** | Direct `execve` (no shell), process-group isolation, zero-wakeup Linux `waitid(WNOWAIT)`, parallel `SIGTERM` → `SIGKILL` teardown, backoff |
+| Live-activity island slot (`slot = "live-activity"`) | **Shipped** | Up to 8 activities per plugin, priority arbitration, monotonic generation fencing |
+| Dynamic hot-reload loader (`PluginLoader`) | **Shipped** | Live `features.plugins` toggle, 2 s non-recursive watcher (0 wakeups when disabled), `naarchy plugin reload` with synchronous IPC ack |
+| CLI & diagnostics (`naarchy plugin`, `naarchy doctor`) | **Shipped** | Staged atomic-swap install/reinstall, `.disabled` preservation, `remove` stop-before-data-delete, control-char sanitization, root permission checks |
+| Bundled `t3-live` example | **Shipped** | Stdlib Python plugin in the repository / source archive (`contrib/plugins/t3-live`) |
+| Click actions (`api = 2`) | **Planned** | Allowlisted URL open or host-to-plugin `invoke` event on stdin |
+| Home widget slot & full activity list view (`api = 2`) | **Planned** | Dedicated Home card and multi-activity drawer beyond the single island headline |
+| Per-plugin Preferences UI | **Planned** | Individual enable/disable switches, live process status, last sanitized log line |
+| Opt-in process sandboxing (`bubblewrap` / Landlock) | **Planned** | Fail-closed filesystem, network, and IPC socket isolation |
+| Pinned Git-URL installs (`naarchy plugin install <url>`) | **Planned** | Commit-pinned, SHA-256 verified fetches with pre-checksum Git RCE hardening |
+| Optional D-Bus plugin surface | **Planned** | Alternative transport for long-running desktop services |
+
+---
+
+## 1. Design Goals & Non-Goals
+
+### Goals
+
+1. **Language-agnostic out-of-process packages.** Any executable (shell, Python,
+   Rust, Go, Zig, compiled binary) can publish island activities using newline-delimited
+   JSON over stdin/stdout without linking against GTK4 or Rust ABI internals.
+2. **Crash and UI-thread isolation.** A misbehaving or slow plugin can never stall
+   or crash Naarchy's GTK4/Wayland main loop.
+3. **Zero-restart iteration.** Installing, upgrading (`--force`), enabling, disabling,
+   removing, or toggling `features.plugins` applies live without restarting Naarchy.
+4. **Idle battery and CPU hygiene.** Idle healthy plugins produce zero supervisor
+   polling wakeups; disabling `features.plugins` puts the loader thread to sleep
+   indefinitely (0 wakeups/sec).
+5. **Conservative, auditable local security.** Never execute through a shell; fail
+   closed on symlinks, wrong ownership, group/world-writable paths, missing XDG/HOME
+   variables, or oversized files.
+
+### Non-Goals
+
+- **No embedded scripting VM (WASM/Lua/JS) inside the GTK daemon.** Out-of-process
+  supervision gives clean fault isolation and lets users write plugins in any language.
+- **No arbitrary GTK widget or CSS injection.** Plugins send structured data; Naarchy
+  controls all rendering, theming, contrast, and accessibility semantics.
+- **No background auto-updater or hosted plugin marketplace.** Every install and
+  upgrade is an explicit user action.
+
+---
+
+## 2. Shipped Architecture (`api = 1` + Hot Reload)
+
+### 2.1 On-Disk Layout & Ownership Invariants
+
+- **Package root:** `$XDG_CONFIG_HOME/naarchy/plugins/` (default
+  `~/.config/naarchy/plugins/`). Resolved through a checked XDG/HOME helper that
+  fails closed (`None`) instead of falling back to `/tmp`.
+- **Private plugin data:** `$XDG_DATA_HOME/naarchy/plugins/<name>/` (default
+  `~/.local/share/naarchy/plugins/<name>/`), created `0700`, passed as
+  `NAARCHY_PLUGIN_DATA`. Also fails closed without a `/tmp` fallback.
+- **Package contents:**
+  ```text
+  ~/.config/naarchy/plugins/<name>/
+  ├── plugin.toml          # required manifest (<= 16 KiB, regular file, 0600)
+  ├── .disabled            # optional marker (0600); any entry here disables the package
+  └── <relative-exec>      # regular executable inside package dir (0700)
+  ```
+- **Validation (`src/plugins/manifest.rs` & `src/plugins/mod.rs`):**
+  - The `plugins/` root itself is validated via `symlink_metadata`: must be a real
+    directory owned by `geteuid()` with no group/world write bits (`mode & 0o022 == 0`).
+  - Top-level scanning ignores `.`-prefixed entries (staging and hidden backups),
+    sorts deterministically, and caps at **`MAX_PLUGIN_ENTRIES = 64`** directories
+    and **`MAX_ACTIVE_PLUGINS = 32`** simultaneously supervised plugins.
+  - `.disabled` is inspected with `symlink_metadata`: only definitive `NotFound`
+    counts as enabled. A dangling symlink or permission error fails closed (disabled).
+  - `plugin.toml` is opened with `O_NOFOLLOW | O_NONBLOCK`, `fstat`-verified as a
+    regular file, read with a strict 16 KiB ceiling, checked for ownership/mode,
+    and parsed with `#[serde(deny_unknown_fields)]`. Parse errors return a static
+    redacted message (`"invalid plugin.toml"`) so malformed values or accidental
+    tokens never leak into `naarchy doctor`, `naarchy plugin list`, or logs.
+  - Every logical intermediate subdirectory along `exec` AND every canonical
+    intermediate directory after resolving `exec` must stay inside the package
+    directory and satisfy ownership/no-`go-w` checks.
+
+### 2.2 Process Supervision & Lifecycle (`src/plugins/host.rs`)
+
+- **Generation fencing (`FencedSink`):** Each supervised instance receives a
+  host-wide monotonic `generation: u64`. A single mutex linearizes checking
+  `active_gens[plugin] == Some(gen)` with invoking the UI sink callback. Once a
+  plugin is stopped or replaced, retired generations can never emit late `Upsert`
+  or `Clear` events.
+- **Process groups:**
+  - Daemon mode (`Host::new`) spawns each child with `process_group(0)` so signals
+    target `-pgid`, reaping helper subprocesses spawned by wrapper scripts.
+  - Foreground debug mode (`naarchy plugin run`, via `Host::start_foreground`) keeps
+    the caller's process group so terminal `Ctrl-C` stops the plugin cleanly.
+- **Zero-wakeup exit detection & PID-reuse safety:**
+  - Supervisor threads block in Linux `waitid(P_PID, pid, &siginfo, WEXITED | WNOWAIT)`
+    (retrying on `EINTR`), incurring 0 idle wakeups/sec and sub-millisecond exit
+    detection (falling back to bounded `try_wait` only if a restricted container
+    seccomp filter rejects `waitid`).
+  - Because `WNOWAIT` leaves the exited child unreaped until `StopSignal` sweeps
+    remaining process-group members and clears `pgid = None` under mutex immediately
+    before `child.wait()`, signaling a recycled PID/PGID is structurally impossible.
+- **Parallel bounded teardown (`stop_instances`):**
+  - Both `Host::reconcile` and `Host::shutdown` share one parallel stop routine:
+    1. Close every target child's `stdin` and send `SIGTERM` to `-pgid` (or `pid`).
+    2. Wait concurrently up to a shared **1 s** grace deadline on each `StopSignal`
+       condvar.
+    3. Escalate any stragglers to `SIGKILL` under `StopSignal` lock, then wait up
+       to **500 ms** for final cleanup.
+- **Reconcile ordering (`Host::reconcile`):**
+  - Each runnable package is fingerprinted by `(Manifest, program path, dir inode,
+    plugin.toml FileStamp, program FileStamp)` where `FileStamp` includes `dev`,
+    `ino`, `size`, `mtime`, `ctime`, `mode`, and `uid`.
+  - Unchanged packages stay untouched (including cleanly exited `restart = "never"`
+    plugins unless an explicit `reload` passes `restart_exited = true`).
+  - Removed packages are fenced, cleared from `Board`, and stopped in parallel.
+  - Modified packages are stopped and reaped **before** spawning replacements so
+    old and new instances never contend on `$NAARCHY_PLUGIN_DATA`.
+- **Stdout & stderr bounds:**
+  - Stdout lines are bounded to 16 KiB per line without buffering oversized lines.
+  - Stderr is drained on a single reused buffer, control-char sanitized, formatted
+    only when `Debug` logging is enabled, and drained into `io::sink()` after
+    10,000 lines (avoiding `SIGPIPE`-killing chatty plugins while capping memory
+    and log volume).
+- **Restart backoff:** Failed exits retry starting at 2 s, doubling up to 300 s;
+  runs lasting >= 60 s reset backoff. Before every restart attempt, `manifest::load`
+  re-validates on-disk permissions and manifest integrity.
+- **Daemon shutdown signals:** `src/main.rs` binds GLib's `g_unix_signal_add_full`
+  for `SIGINT` and `SIGTERM` onto the GTK main context. Signal delivery calls
+  `gtk_app.quit()`, running `connect_shutdown` → `app::shutdown_plugins()` (which
+  takes ownership of `PluginLoader` outside the `APP` `RefCell` borrow and joins
+  teardown) followed by `Server::drop` removing `$XDG_RUNTIME_DIR/naarchy.sock`.
+
+### 2.3 Dynamic Hot-Reload Loader (`src/plugins/loader.rs`)
+
+`App` owns a single `PluginLoader` running a lightweight `naarchy-plugin-loader`
+thread:
+
+1. **Disabled state (`features.plugins = false`):**
+   - Blocks on `rx.recv()` (**0 idle wakeups/sec**).
+   - Toggling `features.plugins` from `true` → `false` in `config.toml` or native
+     Preferences calls `loader.set_enabled(false)`, clears `shared.plugins` (`Board`),
+     refreshes pills immediately, and ignores any late in-flight `Upsert` events on
+     the GTK thread.
+   - Toggling `false` → `true` wakes the loader thread and immediately reconciles.
+2. **Enabled state (`features.plugins = true`):**
+   - Polls a strictly **1-level non-recursive** `DirectorySnapshot` every **2 seconds**.
+   - **Empty/missing fast path:** when `plugins/` is missing or empty and its root
+     metadata is unchanged, each poll performs a single `lstat` syscall.
+   - **No spurious runtime reloads:** package `dir.mtime` is intentionally omitted
+     from `EntrySnapshot` (only directory identity `dev`/`ino`/`mode`/`uid`/`ctime`,
+     `.disabled`, `plugin.toml`, and `exec` + intermediate subdir stamps are tracked),
+     so runtime writes such as Python `__pycache__` do not restart running plugins.
+   - **Recovery after permission fixes:** even when a package previously failed
+     `manifest::load`, `peek_exec_rel` still records `FileStamp`s (which include
+     `mode` and `ctime`) for `plugin.toml` and `exec`, so running `chmod go-w` or
+     `chmod +x` triggers hot recovery on the next poll.
+   - **Ordering invariant:** `force_reconcile` captures `DirectorySnapshot` *before*
+     scanning `plugins/` so concurrent edits during a scan are never missed on the
+     next tick.
+3. **Explicit IPC reload (`Verb::PluginReload`):**
+   - `naarchy plugin reload` sends `Verb::PluginReload` over `$XDG_RUNTIME_DIR/naarchy.sock`.
+   - `src/ipc.rs` attaches a `SyncSender<()>` acknowledgment channel and waits up to
+     **2.5 s** (client read timeout **4 s**) before writing `"ok\n"`.
+   - Rapid bursts coalesce with a **250 ms trailing-edge cooldown** (`pending_reload`
+     + `pending_acks`), acknowledging every queued caller only after the coalesced
+     `force_reconcile(true)` finishes.
+   - `naarchy plugin install`, `remove`, `enable`, and `disable` perform their local
+     filesystem mutation first, then trigger a best-effort `Verb::PluginReload`
+     (succeeding cleanly if the daemon is offline or guiding restart if connected to
+     a pre-v0.5.4 daemon).
+   - `naarchy plugin install --force` preserves an existing `.disabled` marker (`0600`)
+     inside the staging directory *before* swapping `dest` → `.old` → `staging` → `dest`
+     (with rollback on rename failure), preventing a momentary enabled window.
+   - `naarchy plugin remove` renames `<name>` to `.name.removing.<pid>.<seq>`, triggers
+     synchronous `Verb::PluginReload` so the running plugin exits first, and only
+     then deletes the hidden directory and validates/deletes `$NAARCHY_PLUGIN_DATA`.
+
+---
+
+## 3. Security Model & Planned Sandbox
+
+### 3.1 Honest API 1 Trust Boundary
+
+Unsandboxed API 1 plugins run as your user account with your inherited desktop
+session environment. Installing a plugin is therefore a real trust decision:
+
+- **What API 1 enforces today:** no shell invocation, bounded manifest/message sizes,
+  symlink/special-file refusal during install and load, owner-only permissions
+  (`chmod go-w`), process-group cleanup, and no internal Rust/GTK API exposure.
+- **What API 1 does NOT isolate today:** because the plugin runs as your UID with
+  your session environment, a malicious plugin could still read user files or open
+  `$XDG_RUNTIME_DIR/naarchy.sock` directly if it chose to. Only install plugins whose
+  code you have inspected or trust.
+
+### 3.2 Planned Fail-Closed Opt-In Sandbox (`api = 2` / `sandbox = "strict"`)
+
+To shrink the trust boundary for community plugins, a future revision adds an
+explicit manifest field:
+
+```toml
+sandbox = "strict"               # "none" (default for api 1) | "strict"
+permissions = []                 # optional allowlist: "network", "dbus-read", ...
+```
+
+Design requirements for `sandbox = "strict"`:
+
+1. **Fail closed, never silently downgrade.** If a package declares `sandbox = "strict"`
+   (or a future user config sets `plugins.require_sandbox = true`) and neither
+   `bubblewrap` (`bwrap`) nor Linux Landlock ABI support is available, Naarchy
+   **refuses to start the plugin** and reports the missing sandbox runtime in
+   `naarchy doctor` and `naarchy plugin list`.
+2. **Minimal filesystem view (`bwrap`):**
+   - `--ro-bind` system runtime trees (`/usr`, `/lib*`, `/etc/resolv.conf` only with
+     `network`) and `NAARCHY_PLUGIN_DIR`.
+   - `--bind` only `NAARCHY_PLUGIN_DATA` as writable, plus `--tmpfs /tmp`.
+   - Never bind `~/.config/naarchy/`, `~/.local/share/naarchy/clipboard.json`,
+     `shelf.json`, or `$XDG_RUNTIME_DIR/naarchy.sock`.
+3. **Namespace & environment isolation:**
+   - `--unshare-net` by default unless `"network"` is explicitly declared in
+     `permissions`.
+   - `--unshare-pid`, `--die-with-parent`, `--new-session`.
+   - Scrubbed environment allowlist (`PATH`, `HOME` pointing to `NAARCHY_PLUGIN_DATA`,
+     `LANG`, `TZ`, `NAARCHY_*`), dropping session tokens and `XDG_RUNTIME_DIR` unless
+     explicitly permitted.
+4. **Landlock fallback/defense-in-depth:** Where `bwrap` is unavailable (e.g.,
+   unprivileged user namespaces disabled by sysctl), Linux Landlock ruleset
+   enforcement can still restrict filesystem paths before `execve`, failing closed
+   when declared permissions cannot be enforced.
+
+---
+
+## 4. Planned Protocol Evolution (`api = 2`)
+
+API 1 remains supported alongside API 2 (`api = 1` vs `api = 2` in `plugin.toml`).
+
+### 4.1 Click Actions
+
+Activities gain an optional structured `action` field:
+
+```json
+{"type":"activity","id":"pr-12","title":"CI failed","detail":"naarchy #12","action":{"kind":"url","url":"https://github.com/..."}}
+{"type":"activity","id":"t3-9","title":"t3-live","detail":"needs approval","action":{"kind":"invoke","token":"focus-9"}}
+```
+
+- `kind = "url"`: host validates `https://` or `http://` scheme, rejects control
+  characters and local `file://` URIs, and opens via `xdg-open` using direct argv
+  (no shell).
+- `kind = "invoke"`: host writes one line to the plugin's stdin:
+  `{"type":"invoke","id":"t3-9","token":"focus-9","seq":17}` (rate-limited per
+  plugin, bounded token length <= 128 bytes).
+
+### 4.2 Home Widget Slot & Activity Drawer
+
+- `slot = "home-widget"` allows a plugin to emit compact read-only key/value rows
+  rendered with Naarchy's native GTK widgets inside Home (never raw markup or CSS).
+- Clicking `+N` on the island or opening the Plugins view lists all active items
+  across all running plugins, sorted by the same deterministic priority rules.
+
+### 4.3 Per-Plugin Preferences UI
+
+Extend native Preferences with a **Plugins** section showing each discovered
+package:
+
+- Name, version, description, and live state (`Running`, `Disabled`, `Stopped`,
+  `Invalid`).
+- Per-plugin enable/disable switch writing `.disabled` and sending `Verb::PluginReload`.
+- **Reload plugins** button calling the live loader directly.
+- Last sanitized log/error line (strictly redacted, never leaking raw manifest lines).
+
+### 4.4 Pinned Git-URL Package Installation (Pre-Checksum RCE Hardening)
+
+Before supporting `naarchy plugin install https://... --rev <40-hex-sha> [--sha256 <hex>]`,
+the installer must guarantee that fetching untrusted repositories **cannot execute
+arbitrary code prior to hash verification**:
+
+1. Require an immutable 40-character commit SHA (`--rev`); refuse floating branch
+   names unless explicitly converted/confirmed.
+2. Invoke `git` with a locked-down environment and config overrides:
+   - `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_SYSTEM=/dev/null`,
+     `GIT_TERMINAL_PROMPT=0`
+   - `-c core.hooksPath=/dev/null`, `-c core.symlinks=false`,
+     `-c core.fsmonitor=false`, `-c core.sshCommand=/bin/false` (for HTTPS),
+     `-c protocol.file.allow=never`, `-c protocol.ext.allow=never`,
+     `-c filter.lfs.smudge=`, `-c filter.lfs.process=`,
+     `-c submodule.recurse=false`
+3. Fetch into a bare temporary repository (`git init --bare`, `git fetch --depth 1`),
+   extract files using `git archive <sha>` (never running a working-tree checkout
+   or smudge filter), compute the deterministic archive/tree SHA-256 and compare
+   against `--sha256` (if provided) before running the existing `check_tree` /
+   `copy_tree` / `manifest::load` pipeline.
+
+---
+
+## 5. Accessibility Invariants
+
+Every shipped and planned plugin surface must uphold these invariants:
+
+1. **Theme & contrast ownership.** Plugin text renders strictly through Naarchy's
+   active theme palette tokens (enforcing WCAG 2.1 AA >= 4.5:1 contrast across both
+   dark and light Omarchy themes). Plugins cannot supply arbitrary hex colors,
+   opacity overrides, or raw CSS.
+2. **Reduced motion.** When `appearance.reduce_motion = true` (or GTK animations
+   are disabled), plugin appearance/disappearance uses immediate updates without
+   spring transitions or pulsing indicators; elapsed timestamps tick at 1 Hz text-only.
+3. **Sanitized, bounded copy.** Control characters are replaced with spaces;
+   `title` (<= 48 chars), `detail` (<= 96 chars), and `icon` (<= 4 chars) are
+   truncated on character boundaries so screen readers and Pango layouts stay
+   predictable.
+4. **Screen-reader & keyboard semantics.**
+   - Native Preferences is resizable (`>= 420x360` minimum) for large fonts and
+     150%–200% scaling, uses `AccessibleRole::Status` plus `announce(...)` for save
+     feedback, and associates every feature switch via `LabelledBy` and `DescribedBy`
+     stating whether changes apply live or require restart.
+   - Planned API 2 interactive plugin rows and Home cards must provide keyboard
+     activation (`Enter`/`Space`), visible focus rings, and plain-text accessible
+     labels (never relying solely on Nerd Font glyphs or color to convey state).
+
+---
+
+## 6. Related Documents
+
+- [Plugins guide & API 1 protocol](PLUGINS.md)
+- [Configuration](CONFIG.md)
+- [CLI reference](CLI.md)
+- [Roadmap](../ROADMAP.md)

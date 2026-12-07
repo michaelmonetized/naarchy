@@ -16,8 +16,9 @@ bash scripts/smoke.sh
 
 Tests must use temporary state paths, never your actual clipboard, preferences,
 or desktop session. Preserve meaningful behavioral tests for persistence, input
-validation, and lifecycle failures. Prototype probes and speculative design plans
-do not belong in the shipped product tree.
+validation, and lifecycle failures. Prototype probes and ungrounded speculation
+do not belong in the shipped product tree; keep design documents under `docs/`
+clearly split between shipped behavior and planned work.
 
 Changes to GTK interactions also need a real Wayland session: check keyboard and
 pointer access, light and dark themes, scaling, empty states, a file drop, and a

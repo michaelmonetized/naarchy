@@ -92,7 +92,7 @@ Inside the open panel, use `Escape` to close, `Ctrl+1`–`Ctrl+5` to switch tabs
 - **Music.** Displays active MPRIS track art and transport controls; offers Spotify and cliamp launchers when idle.
 - **Calendar.** Browse the month grid immediately and add iCalendar (ICS) feeds for your agenda, meeting links, directions, and opt-in travel estimates.
 - **Island notifications.** Optionally own `org.freedesktop.Notifications` (`features.notifications = true`) to show a bell counter, one brief peek card under the notch, and shared Omarchy 3.x Do Not Disturb state (`quiet.json` with legacy fallback). See [Notifications](docs/CONFIG.md#notifications).
-- **Live-activity plugins.** Extend the island with any-language stdio plugin packages (`naarchy plugin install`), including the bundled `t3-live` plugin for active T3 Code runs. See [Plugins](docs/PLUGINS.md).
+- **Live-activity plugins.** Extend the island with any-language stdio plugin packages (`naarchy plugin install`, `naarchy plugin reload`, live hot reload), including the bundled `t3-live` plugin for active T3 Code runs. See [Plugins](docs/PLUGINS.md) and [Plugin system design](docs/PLUGIN-SYSTEM-DESIGN.md).
 - **HUDs and theming.** Trigger volume, brightness, microphone, battery, or custom HUDs from your desktop bindings (`naarchy hud`). Automatically follows your active Omarchy 3.x theme (`colors.toml`, dark and light) and supports physical-notch sizing.
 
 ## Screenshots
@@ -123,20 +123,21 @@ Choose which widgets appear on Home (Timer, Media, Clock); your layout is saved 
 
 ## Preferences and privacy
 
-Click the settings gear in the panel to open native Preferences (`Escape` closes it; **Open config** launches `~/.config/naarchy/config.toml` in your editor). Appearance changes reload live; changes to service feature flags or calendar feeds take effect after restarting Naarchy.
+Click the settings gear in the panel to open native Preferences (`Escape` closes it; **Open config** launches `~/.config/naarchy/config.toml` in your editor). Appearance changes, Inbox, Timer, and Plugins apply live; changes to connected services (Media, Clipboard, Calendar, Notifications) or calendar feeds take effect after restarting Naarchy.
 
 **Motion and accessibility.** Enabling **Reduce motion** in Preferences (or turning off GTK desktop animations) removes spring and CSS transitions, replaces the timer's flashing visual bell with a steady high-contrast screen, and skips seasonal animations. All interactive controls support keyboard navigation and visible focus rings.
 
 **Seasonal details.** Optional local October 10 first-run welcome and October 31 island silhouettes respect Reduce motion and can be turned off in Preferences; see [seasonal details](docs/CONFIG.md#seasonal-details).
 
-**Privacy and trust.** Clipboard and Inbox data stay on your machine under owner-only permissions (`0600`/`0700`). Clipboard history is **not encrypted** — anything you copy is recorded while capture is enabled; disable Clipboard in Preferences to stop capture. Naarchy has **no telemetry**. Network requests occur only for your configured ICS calendar feeds, MPRIS artwork URLs, and optional travel estimates (IPinfo/ipapi.co for approximate location, OpenStreetMap Nominatim for geocoding, and OSRM for routing). Installed plugins execute directly as your user without a shell and must be owned by you and not group- or world-writable; see [Plugin trust and safety](docs/PLUGINS.md#trust-and-safety).
+**Privacy and trust.** Clipboard and Inbox data stay on your machine under owner-only permissions (`0600`/`0700`). Clipboard history is **not encrypted** — anything you copy is recorded while capture is enabled; disable Clipboard in Preferences to stop capture. Naarchy has **no telemetry**. Network requests occur only for your configured ICS calendar feeds, MPRIS artwork URLs, and optional travel estimates (IPinfo/ipapi.co for approximate location, OpenStreetMap Nominatim for geocoding, and OSRM for routing). Installed plugins execute directly as your user without a shell (and without an OS sandbox in API 1) and must be owned by you and not group- or world-writable; see [Plugin trust and safety](docs/PLUGINS.md#trust-and-safety).
 
 ## Documentation
 
 - [Installation and troubleshooting](docs/INSTALL.md) — distro dependencies, autostart, notch sizing, updates, uninstall, and [Troubleshooting](docs/INSTALL.md#troubleshooting)
 - [Configuration](docs/CONFIG.md) — `config.toml` schema, notifications setup, file locations, and seasonal details
 - [CLI reference](docs/CLI.md) — every daemon and client verb, tab aliases, HUD syntax, and exit codes
-- [Plugins](docs/PLUGINS.md) — plugin package layout, JSON-lines API 1, trust model, and `t3-live`
+- [Plugins](docs/PLUGINS.md) — plugin package layout, JSON-lines API 1, hot reload, trust model, and `t3-live`
+- [Plugin system design](docs/PLUGIN-SYSTEM-DESIGN.md) — architecture, lifecycle invariants, accessibility, and API 2 / sandbox roadmap
 - [Theming](docs/THEMING.md) — Omarchy 3.x palette sync (dark & light), manual hex overrides, and Hyprland 0.57+ Lua / `.conf` blur rules
 - [Product scope](docs/COMPARISON.md) — implemented capabilities and explicit boundaries
 - [Roadmap](ROADMAP.md) — current and planned work

@@ -212,6 +212,14 @@ pub(crate) fn config_home() -> Option<PathBuf> {
     )
 }
 
+pub(crate) fn data_dir_checked() -> Option<PathBuf> {
+    data_home_from(
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .map(|dir| dir.join("naarchy"))
+}
+
 pub fn data_dir() -> PathBuf {
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))

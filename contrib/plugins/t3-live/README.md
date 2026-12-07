@@ -23,8 +23,10 @@ server (`t3 serve` or the `t3code` service).
 ```bash
 naarchy plugin install contrib/plugins/t3-live
 naarchy plugin run t3-live           # optional: see what the island will show
-systemctl --user restart naarchy
 ```
+
+If Naarchy is running, `install` reloads and starts `t3-live` automatically
+(on older `v0.5.3` daemons, run `systemctl --user restart naarchy`).
 
 ## How it talks to T3 Code
 

@@ -19,19 +19,18 @@ mod widget_store;
 
 use config::Config;
 use gtk4::prelude::*;
-use services::{Event, Verb};
+use services::Event;
 
 struct Startup {
     cfg: Config,
     cfg_path: std::path::PathBuf,
     first_run: Option<first_run::FirstRun>,
     event_rx: mpsc::Receiver<Event>,
-    verb_rx: mpsc::Receiver<Verb>,
+    verb_rx: mpsc::Receiver<ipc::IpcCommand>,
     event_tx: services::EventTx,
 }
 
 static STARTUP: std::sync::Mutex<Option<Startup>> = std::sync::Mutex::new(None);
-static PLUGIN_HOST: std::sync::Mutex<Option<plugins::host::Host>> = std::sync::Mutex::new(None);
 use std::sync::mpsc;
 
 /// Print `$XDG_DATA_HOME/naarchy/shelf.json` as a pretty JSON array.
@@ -116,7 +115,7 @@ fn start_daemon() {
     };
 
     let (event_tx, event_rx) = services::EventTx::pair();
-    let (verb_tx, verb_rx) = mpsc::channel::<Verb>();
+    let (verb_tx, verb_rx) = mpsc::channel::<ipc::IpcCommand>();
 
     server.listen(verb_tx);
 
@@ -175,20 +174,6 @@ fn start_daemon() {
         });
     }
 
-    if cfg.features.plugins {
-        let packages = plugins::runnable(&plugins::plugins_dir());
-        if !packages.is_empty() {
-            let tx = std::sync::Mutex::new(event_tx.clone());
-            let sink: plugins::host::Sink = std::sync::Arc::new(move |update| {
-                if let Ok(tx) = tx.lock() {
-                    tx.send(Event::Plugin(update));
-                }
-            });
-            let host = plugins::host::Host::start(packages, plugins::host::data_root(), sink);
-            *PLUGIN_HOST.lock().unwrap() = Some(host);
-        }
-    }
-
     // Disabled clipboard history must never capture clipboard data.
     if cfg.features.clipboard {
         let tx = event_tx.clone();
@@ -200,6 +185,7 @@ fn start_daemon() {
         .application_id("app.naarchy.Naarchy")
         .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
         .build();
+    install_signal_handlers(&gtk_app);
 
     {
         *STARTUP.lock().unwrap() = Some(Startup {
@@ -233,18 +219,70 @@ fn start_daemon() {
         crate::app::dismiss_welcome();
         crate::app::stop_seasonal();
         crate::chime::alarm_stop();
-        shutdown_plugins();
+        crate::app::shutdown_plugins();
     });
     let exit_code = gtk_app.run_with_args(&["naarchy"]);
-    shutdown_plugins();
+    crate::app::shutdown_plugins();
     drop(server);
     if exit_code != gtk4::glib::ExitCode::SUCCESS {
         std::process::exit(i32::from(exit_code));
     }
 }
 
-fn shutdown_plugins() {
-    if let Some(host) = PLUGIN_HOST.lock().ok().and_then(|mut h| h.take()) {
-        host.shutdown();
+/// Quit GTK cleanly on `SIGINT` and `SIGTERM` so `connect_shutdown` stops
+/// plugin subprocesses and `Server::drop` removes the IPC socket.
+fn install_signal_handlers(gtk_app: &gtk4::Application) {
+    const G_PRIORITY_DEFAULT: i32 = 0;
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+
+    extern "C" {
+        fn g_unix_signal_add_full(
+            priority: i32,
+            signum: i32,
+            function: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
+            user_data: *mut std::ffi::c_void,
+            notify: unsafe extern "C" fn(*mut std::ffi::c_void),
+        ) -> u32;
+    }
+
+    unsafe extern "C" fn on_unix_signal(data: *mut std::ffi::c_void) -> i32 {
+        // SAFETY: `data` was allocated with `Box::into_raw` below and lives
+        // until GLib invokes `drop_signal_weak` after we return `G_SOURCE_REMOVE`.
+        let weak = unsafe { &*(data as *const gtk4::glib::WeakRef<gtk4::Application>) };
+        if let Some(app) = weak.upgrade() {
+            crate::chime::alarm_stop();
+            app.quit();
+        }
+        0
+    }
+
+    unsafe extern "C" fn drop_signal_weak(data: *mut std::ffi::c_void) {
+        if !data.is_null() {
+            // SAFETY: matches `Box::into_raw` below.
+            unsafe {
+                drop(Box::from_raw(
+                    data as *mut gtk4::glib::WeakRef<gtk4::Application>,
+                ));
+            }
+        }
+    }
+
+    for signum in [SIGINT, SIGTERM] {
+        let user_data = Box::into_raw(Box::new(gtk_app.downgrade())) as *mut std::ffi::c_void;
+        // SAFETY: `SIGINT` and `SIGTERM` are valid POSIX signals handled by GLib's
+        // main context; `drop_signal_weak` frees `user_data` when the source ends.
+        let id = unsafe {
+            g_unix_signal_add_full(
+                G_PRIORITY_DEFAULT,
+                signum,
+                on_unix_signal,
+                user_data,
+                drop_signal_weak,
+            )
+        };
+        if id == 0 {
+            unsafe { drop_signal_weak(user_data) };
+        }
     }
 }

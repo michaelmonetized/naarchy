@@ -86,6 +86,7 @@ pub(crate) struct Snapshot {
     pub cli_on_path: bool,
     pub daemon_running: bool,
     pub config_state: ConfigState,
+    pub plugins_error: Option<String>,
     pub plugins: Vec<PluginCheck>,
     pub file_opening: bool,
     pub timer_sound: bool,
@@ -121,15 +122,15 @@ fn inspect_config(path: &Path) -> ConfigState {
     }
 }
 
-fn inspect_plugins(root: &Path) -> Vec<PluginCheck> {
-    crate::plugins::discover(root)
+fn inspect_plugins(root: &Path) -> Result<Vec<PluginCheck>, String> {
+    Ok(crate::plugins::discover_checked(root)?
         .into_iter()
         .map(|found| PluginCheck {
             dir_name: found.dir_name,
             enabled: found.enabled,
             error: found.package.err(),
         })
-        .collect()
+        .collect())
 }
 
 fn gather_snapshot(config_path: &Path, plugins_root: &Path) -> Snapshot {
@@ -157,7 +158,10 @@ fn gather_snapshot(config_path: &Path, plugins_root: &Path) -> Snapshot {
     let cli_on_path = path_has(&path_dirs, "naarchy");
     let daemon_running = std::os::unix::net::UnixStream::connect(crate::ipc::socket_path()).is_ok();
     let config_state = inspect_config(config_path);
-    let plugins = inspect_plugins(plugins_root);
+    let (plugins, plugins_error) = match inspect_plugins(plugins_root) {
+        Ok(plugins) => (plugins, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
     let file_opening = path_has(&path_dirs, "xdg-open");
     let timer_sound = crate::chime::PLAYERS
         .iter()
@@ -178,6 +182,7 @@ fn gather_snapshot(config_path: &Path, plugins_root: &Path) -> Snapshot {
         cli_on_path,
         daemon_running,
         config_state,
+        plugins_error,
         plugins,
         file_opening,
         timer_sound,
@@ -325,6 +330,12 @@ pub(crate) fn evaluate(s: &Snapshot) -> Vec<CheckLine> {
             Status::Info,
             "Plugins",
             "disabled by features.plugins = false",
+        ));
+    } else if let Some(error) = &s.plugins_error {
+        lines.push(CheckLine::with_detail(
+            Status::Warn,
+            "Plugins",
+            sanitize_text(error),
         ));
     } else if s.plugins.is_empty() {
         lines.push(CheckLine::with_detail(
@@ -487,6 +498,7 @@ mod tests {
                 plugins_enabled: true,
                 notifications_enabled: false,
             },
+            plugins_error: None,
             plugins: Vec::new(),
             file_opening: true,
             timer_sound: true,
@@ -570,7 +582,7 @@ mod tests {
         let missing_cfg = sandbox.0.join("missing/config.toml");
         let missing_plugins = sandbox.0.join("missing/plugins");
         assert!(matches!(inspect_config(&missing_cfg), ConfigState::Missing));
-        assert!(inspect_plugins(&missing_plugins).is_empty());
+        assert!(inspect_plugins(&missing_plugins).unwrap().is_empty());
         assert!(!sandbox.0.join("missing").exists());
 
         let secret_cfg = sandbox.0.join("secret.toml");
@@ -602,6 +614,7 @@ mod tests {
         let plug_root = sandbox.0.join("plugins");
         let bad_plug = plug_root.join("loose");
         std::fs::create_dir_all(&bad_plug).unwrap();
+        std::fs::set_permissions(&plug_root, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&bad_plug, std::fs::Permissions::from_mode(0o700)).unwrap();
         let manifest = bad_plug.join("plugin.toml");
         std::fs::write(
@@ -610,12 +623,53 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o664)).unwrap();
-        let found = inspect_plugins(&plug_root);
+        let found = inspect_plugins(&plug_root).unwrap();
         assert_eq!(found.len(), 1);
         assert!(found[0]
             .error
             .as_deref()
             .is_some_and(|e| e.contains("chmod go-w")));
+
+        // Malformed plugin.toml never leaks secret values into doctor output.
+        for (idx, body) in [
+            "name = \"s1\"\nversion = \"1\"\napi = \"secret-api-token-111\"\nexec = \"run\"\n",
+            "name = \"s2\"\nversion = \"1\"\napi = 1\nexec = \"run\"\nslot = \"secret-slot-222\"\n",
+            "name = \"s3\"\nversion = \"1\"\napi = 1\nexec = \"run\"\ntoken = \"https://secret.example/key-333\"\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = plug_root.join(format!("secret-{idx}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let p = dir.join("plugin.toml");
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut s_plug = base_snapshot();
+        s_plug.plugins = inspect_plugins(&plug_root).unwrap();
+        let rendered_plug: String = evaluate(&s_plug)
+            .into_iter()
+            .map(|c| c.format())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!rendered_plug.contains("secret-api-token-111"));
+        assert!(!rendered_plug.contains("secret-slot-222"));
+        assert!(!rendered_plug.contains("key-333"));
+
+        // Unsafe plugins/ root surfaces a WARN check instead of silently showing empty.
+        std::fs::set_permissions(&plug_root, std::fs::Permissions::from_mode(0o770)).unwrap();
+        let root_err = inspect_plugins(&plug_root).unwrap_err();
+        assert!(root_err.contains("chmod go-w"));
+        let mut s_root = base_snapshot();
+        s_root.plugins_error = Some(root_err);
+        let root_checks = evaluate(&s_root);
+        let plug_line = root_checks.iter().find(|c| c.label == "Plugins").unwrap();
+        assert_eq!(plug_line.status, Status::Warn);
+        assert!(plug_line
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("chmod go-w")));
     }
 
     #[test]

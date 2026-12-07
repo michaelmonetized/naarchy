@@ -57,8 +57,9 @@ pub fn show(app: &gtk4::Application) {
         .title("Naarchy Preferences")
         .default_width(width)
         .default_height(height)
-        .resizable(false)
+        .resizable(true)
         .build();
+    win.set_size_request(420, 360);
     win.set_css_classes(&["naarchy", "na-preferences"]);
     {
         let key = gtk4::EventControllerKey::new();
@@ -222,7 +223,7 @@ pub fn show(app: &gtk4::Application) {
     section(&form, "Features");
     let restart = label(
         &["na-dim"],
-        "Changes to connected services take effect after restarting Naarchy.",
+        "Media, clipboard, calendar, and notification services require restarting Naarchy. Inbox, timer, and plugins apply immediately after saving.",
     );
     restart.set_wrap(true);
     restart.set_xalign(0.0);
@@ -231,43 +232,43 @@ pub fn show(app: &gtk4::Application) {
         (
             "shelf",
             "File inbox",
-            "A temporary place for files, images and text.",
+            "A temporary place for files, images and text. Applies immediately after saving.",
             cfg.features.shelf,
         ),
         (
             "timer",
             "Focus timer",
-            "A countdown with presets and a finish chime.",
+            "A countdown with presets and a finish chime. Applies immediately after saving.",
             cfg.features.timer,
         ),
         (
             "media",
             "Media controls",
-            "Control music from compatible desktop apps.",
+            "Control music from compatible desktop apps. Requires restart.",
             cfg.features.media,
         ),
         (
             "clipboard",
             "Clipboard history",
-            "Keep recent copies locally on this computer.",
+            "Keep recent copies locally on this computer. Requires restart.",
             cfg.features.clipboard,
         ),
         (
             "calendar",
             "Calendar",
-            "Your month and the events in your connected feeds.",
+            "Your month and the events in your connected feeds. Requires restart.",
             cfg.features.calendar,
         ),
         (
             "notifications",
             "Notification banners",
-            "Receive desktop notifications when no other notification service is active.",
+            "Receive desktop notifications when no other notification service is active. Requires restart.",
             cfg.features.notifications,
         ),
         (
             "plugins",
             "Plugins",
-            "Run installed plugin packages from ~/.config/naarchy/plugins.",
+            "Run installed plugin packages from ~/.config/naarchy/plugins. Applies immediately after saving.",
             cfg.features.plugins,
         ),
     ] {
@@ -356,7 +357,11 @@ pub fn show(app: &gtk4::Application) {
     advanced.update_property(&[gtk4::accessible::Property::Description(
         "Open configuration file in an editor",
     )]);
-    let status = label(&["na-dim"], "");
+    let status = gtk4::Label::builder()
+        .accessible_role(gtk4::AccessibleRole::Status)
+        .label("")
+        .build();
+    status.set_css_classes(&["na-dim"]);
     status.set_wrap(true);
     status.set_hexpand(true);
     status.set_xalign(0.0);
@@ -394,17 +399,14 @@ pub fn show(app: &gtk4::Application) {
         }
         match crate::config::Config::save_patch(&edits) {
             Ok(()) => {
-                let restart = edits.iter().any(|(section, key, _)| {
-                    *section == "calendar"
-                        || (*section == "features" && !matches!(*key, "shelf" | "timer"))
-                });
+                let restart = needs_restart(&edits);
                 for p in preferences.iter() {
                     *p.original.borrow_mut() = (p.read)();
                 }
                 announce_status(if restart {
-                    "Saved · Restart for service changes"
+                    "Saved. Restart Naarchy for service changes."
                 } else {
-                    "Saved. Make yourself at home."
+                    "Saved."
                 });
             }
             Err(error) => announce_status(&format!("Could not save: {error}")),
@@ -511,4 +513,50 @@ fn number(
             as_value(control.value())
         }),
     });
+}
+
+fn needs_restart(edits: &[(&str, &str, Value)]) -> bool {
+    edits.iter().any(|(section, key, _)| {
+        *section == "calendar"
+            || (*section == "features" && !matches!(*key, "shelf" | "timer" | "plugins"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugins_toggle_applies_live_without_restart_notice() {
+        assert!(!needs_restart(&[(
+            "features",
+            "plugins",
+            Value::Boolean(false)
+        )]));
+        assert!(!needs_restart(&[(
+            "features",
+            "shelf",
+            Value::Boolean(true)
+        )]));
+        assert!(!needs_restart(&[(
+            "features",
+            "timer",
+            Value::Boolean(true)
+        )]));
+        assert!(needs_restart(&[(
+            "features",
+            "media",
+            Value::Boolean(false)
+        )]));
+        assert!(needs_restart(&[(
+            "features",
+            "notifications",
+            Value::Boolean(true)
+        )]));
+        assert!(needs_restart(&[(
+            "calendar",
+            "travel_times",
+            Value::Boolean(true)
+        )]));
+    }
 }
