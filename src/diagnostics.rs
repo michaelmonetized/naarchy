@@ -81,6 +81,7 @@ pub(crate) struct Snapshot {
     pub hyprland_sig: bool,
     pub hyprland_ipc_ok: bool,
     pub hyprland_desktop: bool,
+    pub hyprland_lua: bool,
     pub dbus_session: bool,
     pub cli_on_path: bool,
     pub daemon_running: bool,
@@ -141,9 +142,17 @@ fn gather_snapshot(config_path: &Path, plugins_root: &Path) -> Snapshot {
         .unwrap_or_default();
     let wayland_display = crate::util::non_empty_env("WAYLAND_DISPLAY").is_some();
     let hyprland_sig = crate::util::non_empty_env("HYPRLAND_INSTANCE_SIGNATURE").is_some();
-    let hyprland_ipc_ok = hyprland_sig && crate::services::hyprland::request("version").is_some();
+    let hyprland_version = if hyprland_sig {
+        crate::services::hyprland::request("version")
+    } else {
+        None
+    };
+    let hyprland_ipc_ok = hyprland_version.is_some();
     let hyprland_desktop =
         desktop_mentions_hyprland(std::env::var_os("XDG_CURRENT_DESKTOP").as_deref());
+    let hyprland_lua_file =
+        crate::util::config_home().is_some_and(|cfg| cfg.join("hypr/hyprland.lua").exists());
+    let hyprland_lua = hyprland_uses_lua(hyprland_version.as_deref(), hyprland_lua_file);
     let dbus_session = crate::util::non_empty_env("DBUS_SESSION_BUS_ADDRESS").is_some();
     let cli_on_path = path_has(&path_dirs, "naarchy");
     let daemon_running = std::os::unix::net::UnixStream::connect(crate::ipc::socket_path()).is_ok();
@@ -164,6 +173,7 @@ fn gather_snapshot(config_path: &Path, plugins_root: &Path) -> Snapshot {
         hyprland_sig,
         hyprland_ipc_ok,
         hyprland_desktop,
+        hyprland_lua,
         dbus_session,
         cli_on_path,
         daemon_running,
@@ -180,6 +190,36 @@ fn desktop_mentions_hyprland(value: Option<&OsStr>) -> bool {
     value
         .and_then(OsStr::to_str)
         .is_some_and(|s| s.to_ascii_lowercase().contains("hyprland"))
+}
+
+pub(crate) fn hyprland_uses_lua(version_output: Option<&str>, hyprland_lua_file: bool) -> bool {
+    if hyprland_lua_file {
+        return true;
+    }
+    let Some(text) = version_output else {
+        return false;
+    };
+    for token in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+        let mut parts = token.split('.');
+        if let (Some(maj), Some(min)) = (
+            parts.next().and_then(|s| s.parse::<u32>().ok()),
+            parts.next().and_then(|s| s.parse::<u32>().ok()),
+        ) {
+            if (maj, min) >= (0, 57) {
+                return true;
+            }
+            if maj == 0 && min >= 20 {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn summary_line(checks: &[CheckLine]) -> String {
+    let failed = checks.iter().filter(|c| c.status == Status::Fail).count();
+    let warnings = checks.iter().filter(|c| c.status == Status::Warn).count();
+    format!("Summary: {failed} failed, {warnings} warnings")
 }
 
 pub(crate) fn evaluate(s: &Snapshot) -> Vec<CheckLine> {
@@ -380,14 +420,22 @@ pub fn run() {
     let config_path = crate::util::config_file();
     let plugins_dir = crate::plugins::plugins_dir();
     let snapshot = gather_snapshot(&config_path, &plugins_dir);
+    let checks = evaluate(&snapshot);
     println!("Naarchy {} - desktop check\n", env!("CARGO_PKG_VERSION"));
-    for check in evaluate(&snapshot) {
+    for check in &checks {
         println!("{}", check.format());
     }
+    let binds_hint = if snapshot.hyprland_lua {
+        "naarchy install-binds --lua (or --conf for Hyprland < 0.57)"
+    } else {
+        "naarchy install-binds (or --lua for Hyprland 0.57+)"
+    };
     println!(
-        "\nConfig: {}\nPlugins: {}\nBindings: naarchy install-binds",
+        "\n{}\nConfig: {}\nPlugins: {}\nBindings: {}",
+        summary_line(&checks),
         config_path.display(),
-        plugins_dir.display()
+        plugins_dir.display(),
+        binds_hint,
     );
     if snapshot.hyprland_sig || snapshot.hyprland_desktop {
         println!(
@@ -431,6 +479,7 @@ mod tests {
             hyprland_sig: true,
             hyprland_ipc_ok: true,
             hyprland_desktop: true,
+            hyprland_lua: false,
             dbus_session: true,
             cli_on_path: true,
             daemon_running: true,
@@ -567,5 +616,22 @@ mod tests {
             .error
             .as_deref()
             .is_some_and(|e| e.contains("chmod go-w")));
+    }
+
+    #[test]
+    fn detects_hyprland_lua_and_formats_summary() {
+        assert!(hyprland_uses_lua(
+            Some("Hyprland 0.57.2 built from branch main"),
+            false
+        ));
+        assert!(hyprland_uses_lua(Some("Hyprland 1.0.0"), false));
+        assert!(!hyprland_uses_lua(Some("Hyprland 0.56.1"), false));
+        assert!(hyprland_uses_lua(Some("Hyprland 0.54.0"), true));
+        assert!(!hyprland_uses_lua(None, false));
+
+        let mut s = base_snapshot();
+        s.wayland_display = false;
+        s.cli_on_path = false;
+        assert_eq!(summary_line(&evaluate(&s)), "Summary: 1 failed, 1 warnings");
     }
 }

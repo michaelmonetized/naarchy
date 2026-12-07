@@ -65,7 +65,8 @@ There is no user CSS file. CSS is generated into a `CssProvider` scoped to
 ## Glass
 
 Hyprland does the blur. Naarchy paints a translucent capsule with a hairline
-and a bottom fade.
+and a bottom fade. Run `naarchy install-binds --lua` (Hyprland 0.57+ / Omarchy 3.x)
+or `naarchy install-binds --conf` (Hyprland `< 0.57`) to print the full template.
 
 Hyprland 0.57+ (Lua config / Omarchy 3.x):
 

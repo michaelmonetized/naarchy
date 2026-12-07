@@ -1,6 +1,6 @@
 # Naarchy
 
-A free, open-source Linux dynamic island and notch for Hyprland, Omarchy, and Wayland — bringing a file shelf (Inbox), clipboard history, focus timer, media controls, calendar, island notifications, HUDs, and live-activity plugins to the top of your screen.
+A free, open-source Linux dynamic island and notch for Hyprland (including Hyprland 0.57+ Lua configs), Omarchy 3.x, and Wayland — bringing a file shelf (Inbox), clipboard history, focus timer, media controls, calendar, island notifications, HUDs, and live-activity plugins to the top of your screen.
 
 Built with Rust and GTK4 (MIT). Requires Linux on a Wayland compositor supporting `wlr-layer-shell` (Hyprland and Omarchy add hover-open, fullscreen hiding, and compositor blur; clicking the island and CLI verbs work on other layer-shell compositors). A physical display notch is optional.
 
@@ -68,15 +68,19 @@ Prefer a quick foreground test first? Run `naarchy run` in one terminal, test `n
 
 ### Keyboard shortcuts
 
-Print the suggested Hyprland `.conf` shortcuts, blur rules (Hyprland 0.53–0.56 with `< 0.53` fallback), and session-environment `exec-once` line:
+Print the suggested Hyprland shortcuts, blur rules, and session-environment hook:
 
 ```bash
+# Hyprland 0.57+ (Lua config / Omarchy 3.x):
+naarchy install-binds --lua
+
+# Hyprland < 0.57 (.conf / hyprlang, default):
 naarchy install-binds
 ```
 
-On **Hyprland 0.57+ (Lua config / Omarchy 3.x)**, use [contrib/hyprland.lua](contrib/hyprland.lua) instead of `.conf` syntax (`hl.bind(...)` and `hl.layer_rule({ name = "naarchy-blur", match = { namespace = "^naarchy$" }, blur = true, ignore_alpha = 0.2 })`).
+*(On published `v0.5.3` binaries before `v0.5.4`, use [contrib/hyprland.lua](contrib/hyprland.lua) directly for Hyprland 0.57+ Lua configs.)*
 
-Copy the lines you want into your Hyprland config (`Super+N` toggle, `Super+Shift+N` Inbox, `Super+V` Clipboard, plus HUD and optional notification bindings — resolving any existing shortcuts on Omarchy) and run `hyprctl reload`.
+Copy the lines you want into your Hyprland config (`Super+N` toggle, `Super+Shift+N` Inbox, `Super+V` Clipboard, plus HUD and optional notification bindings — resolving any existing shortcuts on Omarchy 3.x with `o.rebind(...)`) and run `hyprctl reload && hyprctl configerrors`.
 
 Inside the open panel, use `Escape` to close, `Ctrl+1`–`Ctrl+5` to switch tabs, `Ctrl+F` to jump to Clipboard search, and `Tab` to move across controls.
 
@@ -87,9 +91,9 @@ Inside the open panel, use `Escape` to close, `Ctrl+1`–`Ctrl+5` to switch tabs
 - **Focus timer.** Start a countdown from Home or with `naarchy timer 25m`. Tracks progress on the collapsed island and finishes with a repeating chime and fullscreen visual bell.
 - **Music.** Displays active MPRIS track art and transport controls; offers Spotify and cliamp launchers when idle.
 - **Calendar.** Browse the month grid immediately and add iCalendar (ICS) feeds for your agenda, meeting links, directions, and opt-in travel estimates.
-- **Island notifications.** Optionally own `org.freedesktop.Notifications` (`features.notifications = true`) to show a bell counter, one brief peek card under the notch, and shared Omarchy Do Not Disturb state. See [Notifications](docs/CONFIG.md#notifications).
+- **Island notifications.** Optionally own `org.freedesktop.Notifications` (`features.notifications = true`) to show a bell counter, one brief peek card under the notch, and shared Omarchy 3.x Do Not Disturb state (`quiet.json` with legacy fallback). See [Notifications](docs/CONFIG.md#notifications).
 - **Live-activity plugins.** Extend the island with any-language stdio plugin packages (`naarchy plugin install`), including the bundled `t3-live` plugin for active T3 Code runs. See [Plugins](docs/PLUGINS.md).
-- **HUDs and theming.** Trigger volume, brightness, microphone, battery, or custom HUDs from your desktop bindings (`naarchy hud`). Automatically follows your active Omarchy theme and supports physical-notch sizing.
+- **HUDs and theming.** Trigger volume, brightness, microphone, battery, or custom HUDs from your desktop bindings (`naarchy hud`). Automatically follows your active Omarchy 3.x theme (`colors.toml`, dark and light) and supports physical-notch sizing.
 
 ## Screenshots
 
@@ -133,7 +137,7 @@ Click the settings gear in the panel to open native Preferences (`Escape` closes
 - [Configuration](docs/CONFIG.md) — `config.toml` schema, notifications setup, file locations, and seasonal details
 - [CLI reference](docs/CLI.md) — every daemon and client verb, tab aliases, HUD syntax, and exit codes
 - [Plugins](docs/PLUGINS.md) — plugin package layout, JSON-lines API 1, trust model, and `t3-live`
-- [Theming](docs/THEMING.md) — Omarchy palette sync, manual hex overrides, and Hyprland blur rules
+- [Theming](docs/THEMING.md) — Omarchy 3.x palette sync (dark & light), manual hex overrides, and Hyprland 0.57+ Lua / `.conf` blur rules
 - [Product scope](docs/COMPARISON.md) — implemented capabilities and explicit boundaries
 - [Roadmap](ROADMAP.md) — current and planned work
 - [Validation](docs/VALIDATION.md) — local testing and headless verification

@@ -69,7 +69,7 @@ fn main() {
             println!("naarchy {}", env!("CARGO_PKG_VERSION"))
         }
         Some("doctor") => diagnostics::run(),
-        Some("install-binds") => cli::print_binds(),
+        Some("install-binds") => cli::install_binds(&args[1..]),
         Some("--help") | Some("-h") | Some("help") => cli::print_help(),
         Some("shelf") if args.get(1).map(|s| s.as_str()) == Some("list") => print_shelf_list(),
         Some("plugin") | Some("plugins") => plugins::cli::run(&args[1..]),

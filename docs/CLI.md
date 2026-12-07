@@ -27,7 +27,7 @@ naarchy shelf clear | remove ID
 naarchy clipboard paste-last
 naarchy timer <30s|25m|1h> | stop
 naarchy quit
-naarchy install-binds
+naarchy install-binds [--conf|--lua|--help]
 naarchy plugin <list|install DIR [--force]|remove NAME|enable NAME|disable NAME|run NAME|path>
 ```
 

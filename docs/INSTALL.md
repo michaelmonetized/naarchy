@@ -68,7 +68,7 @@ Add this line to Hyprland `< 0.57` (`.conf`) so future logins import the same en
 exec-once = dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP HYPRLAND_INSTANCE_SIGNATURE
 ```
 
-On **Hyprland 0.57+ (Lua config)**, use the `hl.on("hyprland.start", ...)` block in [contrib/hyprland.lua](../contrib/hyprland.lua) instead (Omarchy 3.x `autostart.lua` already runs `dbus-update-activation-environment --systemd --all`).
+On **Hyprland 0.57+ (Lua config / Omarchy 3.x)**, run `naarchy install-binds --lua` (or use [contrib/hyprland.lua](../contrib/hyprland.lua) on `v0.5.3` binaries) for the `hl.on("hyprland.start", ...)` block instead (Omarchy 3.x `autostart.lua` already runs `dbus-update-activation-environment --systemd --all`).
 
 Alternatively, copy `contrib/naarchy.desktop` to `~/.config/autostart/` on a
 session that supports XDG autostart. Its `Exec=naarchy run` needs the executable
@@ -76,7 +76,7 @@ on the session `PATH`. Do not enable both methods or add a second `exec-once`.
 
 ## Keyboard shortcuts and blur
 
-For Hyprland `< 0.57` (`.conf` / hyprlang), `naarchy install-binds` prints a suggested Hyprland configuration. For **Hyprland 0.57+ (Lua config / Omarchy 3.x)**, use [contrib/hyprland.lua](../contrib/hyprland.lua) (`hl.bind(...)` and `hl.layer_rule({ name = "naarchy-blur", match = { namespace = "^naarchy$" }, blur = true, ignore_alpha = 0.2 })`), because Hyprland 0.57 removed the `.conf` parser. Review the snippet, resolve any conflicts with your current shortcuts (on Omarchy 3.x, `Super+Shift+N`, `Super+V`, `Super+comma` variants, and media keys have defaults), and copy the desired lines into a configuration file that Hyprland already sources. Reload Hyprland with `hyprctl reload`.
+For **Hyprland 0.57+ (Lua config / Omarchy 3.x)**, run `naarchy install-binds --lua` (or copy [contrib/hyprland.lua](../contrib/hyprland.lua) on `v0.5.3` binaries), because Hyprland 0.57 removed the `.conf` parser. For Hyprland `< 0.57` (`.conf` / hyprlang), `naarchy install-binds` (or `--conf`) prints the `.conf` snippet. Review the snippet, resolve any conflicts with your current shortcuts (on Omarchy 3.x, `Super+Shift+N`, `Super+V`, `Super+comma` variants, and media keys have defaults — use `o.rebind(...)`), and copy the desired lines into a configuration file that Hyprland already sources. Reload and verify with `hyprctl reload && hyprctl configerrors`.
 
 The supplied shortcuts include `Super+N`, `Super+Shift+N`, and `Super+V`.
 Blur rules in the generated snippet target the `naarchy` layer namespace.
@@ -138,7 +138,7 @@ For a prebuilt binary install, download the new release archive and `SHA256SUMS`
 If you are upgrading an existing installation (`scripts/install.sh` or `cargo install`):
 - Refresh `~/.config/systemd/user/naarchy.service` (re-run `bash scripts/install.sh`, or regenerate from `contrib/naarchy.service` for `cargo install`) to pick up `Restart=on-failure` and restart rate limits.
 - Add `HYPRLAND_INSTANCE_SIGNATURE` to your `dbus-update-activation-environment` command and Hyprland startup hook (`exec-once` in `.conf`, or `hl.on("hyprland.start", ...)` in `hyprland.lua` on Hyprland 0.57+; Omarchy 3.x already imports `--all`), then run `systemctl --user daemon-reload && systemctl --user restart naarchy.service`.
-- On Hyprland 0.57+ (Lua config / Omarchy 3.x), use [contrib/hyprland.lua](../contrib/hyprland.lua) (`hl.layer_rule({ name = "naarchy-blur", match = { namespace = "^naarchy$" }, blur = true, ignore_alpha = 0.2 })`). On Hyprland 0.53–0.56 (`.conf`), check `naarchy install-binds` for `layerrule = blur on, ignore_alpha 0.2, match:namespace naarchy`.
+- On Hyprland 0.57+ (Lua config / Omarchy 3.x), run `naarchy install-binds --lua` (or inspect [contrib/hyprland.lua](../contrib/hyprland.lua)) for the `hl.layer_rule(...)` blur block. On Hyprland 0.53–0.56 (`.conf`), check `naarchy install-binds` for `layerrule = blur on, ignore_alpha 0.2, match:namespace naarchy`.
 
 To stop and uninstall a `cargo install` installation:
 
@@ -176,7 +176,7 @@ content. For a systemd installation, inspect
 | No calendar entries | Verify the ICS URL, restart after changing feeds, and check logs |
 | Plugin skipped or invalid | Run `naarchy doctor` and `naarchy plugin list`; on distros with `umask 0002`, tighten permissions with `chmod go-w` |
 | Another notification daemon stops working | Leave `features.notifications = false` to retain mako or dunst |
-| Flat background | Check Hyprland blur rules ([contrib/hyprland.lua](../contrib/hyprland.lua) `hl.layer_rule(...)` on Hyprland 0.57+ Lua configs; `layerrule = blur on, ignore_alpha 0.2, match:namespace naarchy` on Hyprland 0.53–0.56 via `naarchy install-binds`) |
+| Flat background | Check Hyprland blur rules (`naarchy install-binds --lua` / [contrib/hyprland.lua](../contrib/hyprland.lua) on Hyprland 0.57+ Lua configs; `naarchy install-binds` on Hyprland 0.53–0.56 `.conf`) |
 
 When reporting an issue, include `naarchy --version`, your compositor version,
 display scale, and relevant logs with personal content and private feed URLs removed.

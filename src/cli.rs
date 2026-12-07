@@ -27,7 +27,8 @@ USAGE:
   naarchy clipboard paste-last    aliases: clip, copy-last
   naarchy timer <30s|25m|1h> | stop
   naarchy quit
-  naarchy install-binds           print recommended hyprland binds
+  naarchy install-binds [--conf|--lua]
+                                  print recommended Hyprland binds (.conf or 0.57+ Lua)
   naarchy plugin list | path      installed plugin packages (no daemon)
   naarchy plugin install DIR [--force] | remove NAME
   naarchy plugin enable NAME | disable NAME | run NAME",
@@ -350,9 +351,37 @@ fn send_to_daemon(v: &Verb) {
 }
 
 const HYPRLAND_BINDS: &str = include_str!("../contrib/hyprland.conf");
+const HYPRLAND_BINDS_LUA: &str = include_str!("../contrib/hyprland.lua");
 
-pub fn print_binds() {
-    print!("{HYPRLAND_BINDS}");
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BindsOutput {
+    Conf,
+    Lua,
+    Help,
+}
+
+pub(crate) fn binds_action(args: &[String]) -> Result<BindsOutput, String> {
+    let slices: Vec<&str> = args.iter().map(String::as_str).collect();
+    match slices.as_slice() {
+        [] | ["--conf"] => Ok(BindsOutput::Conf),
+        ["--lua"] => Ok(BindsOutput::Lua),
+        ["-h"] | ["--help"] => Ok(BindsOutput::Help),
+        _ => Err("usage: naarchy install-binds [--conf|--lua|--help]".into()),
+    }
+}
+
+pub fn install_binds(args: &[String]) {
+    match binds_action(args) {
+        Ok(BindsOutput::Conf) => print!("{HYPRLAND_BINDS}"),
+        Ok(BindsOutput::Lua) => print!("{HYPRLAND_BINDS_LUA}"),
+        Ok(BindsOutput::Help) => println!(
+            "usage: naarchy install-binds [--conf|--lua|--help]\n\n  --conf  Hyprland < 0.57 (.conf / hyprlang, default)\n  --lua   Hyprland 0.57+ / Omarchy 3.x (Lua config)"
+        ),
+        Err(error) => {
+            eprintln!("naarchy: {error}");
+            std::process::exit(2);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -475,7 +504,60 @@ mod tests {
         assert!(HYPRLAND_BINDS.contains("HYPRLAND_INSTANCE_SIGNATURE"));
         assert!(HYPRLAND_BINDS.contains("match:namespace naarchy"));
         assert!(HYPRLAND_BINDS.contains("naarchy tab inbox"));
+        assert!(HYPRLAND_BINDS.contains("naarchy install-binds --lua"));
         assert!(!HYPRLAND_BINDS.contains("$(pamixer --get-volume)"));
+    }
+
+    #[test]
+    fn install_binds_arg_parsing_and_conf_lua_parity() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(binds_action(&args(&[])), Ok(BindsOutput::Conf));
+        assert_eq!(binds_action(&args(&["--conf"])), Ok(BindsOutput::Conf));
+        assert_eq!(binds_action(&args(&["--lua"])), Ok(BindsOutput::Lua));
+        assert_eq!(binds_action(&args(&["--help"])), Ok(BindsOutput::Help));
+        assert_eq!(binds_action(&args(&["-h"])), Ok(BindsOutput::Help));
+        for bad in [
+            &["--bogus"][..],
+            &["lua"],
+            &["--lua", "--conf"],
+            &["--conf", "--lua"],
+            &["--lua", "--lua"],
+            &["--lua", "extra"],
+            &["--help", "--lua"],
+            &["--help", "extra"],
+        ] {
+            assert!(binds_action(&args(bad)).is_err(), "{bad:?}");
+        }
+
+        // Lua template has Hyprland 0.57+ layer_rule and matches every naarchy command in .conf.
+        assert!(HYPRLAND_BINDS_LUA.contains("hl.layer_rule"));
+        assert!(HYPRLAND_BINDS_LUA.contains("namespace = \"^naarchy$\""));
+        assert!(!HYPRLAND_BINDS_LUA.contains("tab shelf"));
+        assert!(!HYPRLAND_BINDS_LUA.contains("$(pamixer --get-volume)"));
+        for required in [
+            "WAYLAND_DISPLAY",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            "dbus-update-activation-environment",
+            "naarchy toggle",
+            "naarchy tab inbox",
+            "naarchy tab clipboard",
+            "naarchy timer 25m",
+            "naarchy notifications dismiss",
+            "naarchy notifications clear",
+            "naarchy notifications dnd toggle",
+            "naarchy notifications invoke",
+            "naarchy hud volume auto",
+            "naarchy hud brightness auto",
+        ] {
+            assert!(
+                HYPRLAND_BINDS.contains(required),
+                "hyprland.conf missing {required}"
+            );
+            assert!(
+                HYPRLAND_BINDS_LUA.contains(required),
+                "hyprland.lua missing {required}"
+            );
+        }
     }
 
     #[test]
