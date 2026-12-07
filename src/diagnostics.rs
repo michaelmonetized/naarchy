@@ -197,6 +197,18 @@ fn desktop_mentions_hyprland(value: Option<&OsStr>) -> bool {
         .is_some_and(|s| s.to_ascii_lowercase().contains("hyprland"))
 }
 
+fn parse_major_minor(token: &str) -> Option<(u32, u32)> {
+    let trimmed = token.trim().trim_start_matches(['v', 'V']);
+    let ver: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let mut parts = ver.split('.');
+    let maj = parts.next()?.parse::<u32>().ok()?;
+    let min = parts.next()?.parse::<u32>().ok()?;
+    Some((maj, min))
+}
+
 pub(crate) fn hyprland_uses_lua(version_output: Option<&str>, hyprland_lua_file: bool) -> bool {
     if hyprland_lua_file {
         return true;
@@ -204,18 +216,17 @@ pub(crate) fn hyprland_uses_lua(version_output: Option<&str>, hyprland_lua_file:
     let Some(text) = version_output else {
         return false;
     };
-    for token in text.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
-        let mut parts = token.split('.');
-        if let (Some(maj), Some(min)) = (
-            parts.next().and_then(|s| s.parse::<u32>().ok()),
-            parts.next().and_then(|s| s.parse::<u32>().ok()),
-        ) {
-            if (maj, min) >= (0, 57) {
-                return true;
-            }
-            if maj == 0 && min >= 20 {
-                return false;
-            }
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let candidate = if let Some(rest) = trimmed.strip_prefix("Hyprland ") {
+            rest.split_whitespace().next()
+        } else if let Some(rest) = trimmed.strip_prefix("Tag:") {
+            rest.split_whitespace().next()
+        } else {
+            None
+        };
+        if let Some((maj, min)) = candidate.and_then(parse_major_minor) {
+            return (maj, min) >= (0, 57);
         }
     }
     false
@@ -680,7 +691,20 @@ mod tests {
         ));
         assert!(hyprland_uses_lua(Some("Hyprland 1.0.0"), false));
         assert!(!hyprland_uses_lua(Some("Hyprland 0.56.1"), false));
+        assert!(!hyprland_uses_lua(
+            Some("Hyprland 0.56.1\nLibraries:\nAquamarine: 1.0.0"),
+            false
+        ));
+        assert!(!hyprland_uses_lua(
+            Some("Hyprland, built from branch main at commit abc (fix 1.5x scale)\nTag: v0.44.1"),
+            false
+        ));
+        assert!(hyprland_uses_lua(
+            Some("Hyprland, built from branch main\nTag: v0.57.0"),
+            false
+        ));
         assert!(hyprland_uses_lua(Some("Hyprland 0.54.0"), true));
+        assert!(hyprland_uses_lua(None, true));
         assert!(!hyprland_uses_lua(None, false));
 
         let mut s = base_snapshot();

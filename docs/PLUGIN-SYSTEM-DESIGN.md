@@ -71,8 +71,10 @@ and the `api = 1` wire examples, see [Plugins](PLUGINS.md) and the
   └── <relative-exec>      # regular executable inside package dir (0700)
   ```
 - **Validation (`src/plugins/manifest.rs` & `src/plugins/mod.rs`):**
-  - The `plugins/` root itself is validated via `symlink_metadata`: must be a real
-    directory owned by `geteuid()` with no group/world write bits (`mode & 0o022 == 0`).
+  - The `plugins/` root itself (and its immediate parent directory) is validated
+    via `symlink_metadata`: the parent must be a real user-owned directory, and
+    `plugins/` must be a real directory owned by `getuid()` with no group/world
+    write bits (`mode & 0o022 == 0`).
   - Top-level scanning ignores `.`-prefixed entries (staging and hidden backups),
     sorts deterministically, and caps at **`MAX_PLUGIN_ENTRIES = 64`** directories
     and **`MAX_ACTIVE_PLUGINS = 32`** simultaneously supervised plugins.
@@ -154,10 +156,13 @@ thread:
    - Polls a strictly **1-level non-recursive** `DirectorySnapshot` every **2 seconds**.
    - **Empty/missing fast path:** when `plugins/` is missing or empty and its root
      metadata is unchanged, each poll performs a single `lstat` syscall.
-   - **No spurious runtime reloads:** package `dir.mtime` is intentionally omitted
-     from `EntrySnapshot` (only directory identity `dev`/`ino`/`mode`/`uid`/`ctime`,
-     `.disabled`, `plugin.toml`, and `exec` + intermediate subdir stamps are tracked),
-     so runtime writes such as Python `__pycache__` do not restart running plugins.
+   - **No spurious runtime reloads & stat-only steady-state polling:** package
+     `dir.mtime` and `dir.ctime` are intentionally omitted from `EntrySnapshot`
+     (only directory identity `dev`/`ino`/`mode`/`uid`, `.disabled`, `plugin.toml`,
+     and `exec` `FileStamp`s + intermediate subdir identities are tracked), so
+     runtime writes such as Python `__pycache__` do not restart running plugins.
+     The parsed relative `exec` path is cached per `plugin.toml` stamp so
+     steady-state 2 s polls perform zero file opens and zero TOML parses.
    - **Recovery after permission fixes:** even when a package previously failed
      `manifest::load`, `peek_exec_rel` still records `FileStamp`s (which include
      `mode` and `ctime`) for `plugin.toml` and `exec`, so running `chmod go-w` or
@@ -212,10 +217,11 @@ permissions = []                 # optional allowlist: "network", "dbus-read", .
 
 Design requirements for `sandbox = "strict"`:
 
-1. **Fail closed, never silently downgrade.** If a package declares `sandbox = "strict"`
-   (or a future user config sets `plugins.require_sandbox = true`) and neither
-   `bubblewrap` (`bwrap`) nor Linux Landlock ABI support is available, Naarchy
-   **refuses to start the plugin** and reports the missing sandbox runtime in
+1. **Fail closed, never silently downgrade.** `sandbox = "strict"` requires
+   `bubblewrap` (`bwrap`). If a package declares `sandbox = "strict"` (or a
+   future user config sets `plugins.require_sandbox = true`) and `bwrap` is
+   unavailable or unprivileged user namespaces are disabled, Naarchy **refuses
+   to start the plugin** and reports the missing sandbox runtime in
    `naarchy doctor` and `naarchy plugin list`.
 2. **Minimal filesystem view (`bwrap`):**
    - `--ro-bind` system runtime trees (`/usr`, `/lib*`, `/etc/resolv.conf` only with
@@ -224,16 +230,17 @@ Design requirements for `sandbox = "strict"`:
    - Never bind `~/.config/naarchy/`, `~/.local/share/naarchy/clipboard.json`,
      `shelf.json`, or `$XDG_RUNTIME_DIR/naarchy.sock`.
 3. **Namespace & environment isolation:**
-   - `--unshare-net` by default unless `"network"` is explicitly declared in
-     `permissions`.
-   - `--unshare-pid`, `--die-with-parent`, `--new-session`.
-   - Scrubbed environment allowlist (`PATH`, `HOME` pointing to `NAARCHY_PLUGIN_DATA`,
-     `LANG`, `TZ`, `NAARCHY_*`), dropping session tokens and `XDG_RUNTIME_DIR` unless
-     explicitly permitted.
-4. **Landlock fallback/defense-in-depth:** Where `bwrap` is unavailable (e.g.,
-   unprivileged user namespaces disabled by sysctl), Linux Landlock ruleset
-   enforcement can still restrict filesystem paths before `execve`, failing closed
-   when declared permissions cannot be enforced.
+   - `--unshare-all` (isolating mount, PID, IPC, UTS, cgroup, and network
+     namespaces), adding `--share-net` only when `"network"` is explicitly
+     declared in `permissions`, plus `--die-with-parent` and `--new-session`.
+   - `--clearenv` followed by an explicit environment allowlist (`PATH`, `HOME`
+     pointing to `NAARCHY_PLUGIN_DATA`, `LANG`, `TZ`, `NAARCHY_*`), dropping
+     session tokens and `XDG_RUNTIME_DIR` unless explicitly permitted.
+4. **Landlock defense-in-depth / filesystem-only tier:** Linux Landlock rulesets
+   may be layered inside `bwrap` (or offered as a separate opt-in filesystem-only
+   tier when user namespaces are disabled), but Landlock alone cannot isolate
+   PIDs, IPC, signals, or UDP/abstract sockets and must **never** silently
+   substitute for `sandbox = "strict"`.
 
 ---
 
@@ -252,7 +259,7 @@ Activities gain an optional structured `action` field:
 
 - `kind = "url"`: host validates `https://` or `http://` scheme, rejects control
   characters and local `file://` URIs, and opens via `xdg-open` using direct argv
-  (no shell).
+  (no shell). Click actions never accept or execute arbitrary shell commands (`sh -c`).
 - `kind = "invoke"`: host writes one line to the plugin's stdin:
   `{"type":"invoke","id":"t3-9","token":"focus-9","seq":17}` (rate-limited per
   plugin, bounded token length <= 128 bytes).
@@ -281,21 +288,27 @@ Before supporting `naarchy plugin install https://... --rev <40-hex-sha> [--sha2
 the installer must guarantee that fetching untrusted repositories **cannot execute
 arbitrary code prior to hash verification**:
 
-1. Require an immutable 40-character commit SHA (`--rev`); refuse floating branch
-   names unless explicitly converted/confirmed.
-2. Invoke `git` with a locked-down environment and config overrides:
+1. Validate that the URL uses `https://` (rejecting `file://`, `ext::`, `ssh://`,
+   `git://`, `http://`, and leading `-` option injection), require an immutable
+   40-character commit SHA (`--rev`), and pass `--` before `<url>` on every `git`
+   invocation.
+2. Invoke `git` inside a private `0o700` temporary staging directory outside
+   `plugins/` with a locked-down environment and config allowlist:
    - `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_SYSTEM=/dev/null`,
-     `GIT_TERMINAL_PROMPT=0`
-   - `-c core.hooksPath=/dev/null`, `-c core.symlinks=false`,
-     `-c core.fsmonitor=false`, `-c core.sshCommand=/bin/false` (for HTTPS),
-     `-c protocol.file.allow=never`, `-c protocol.ext.allow=never`,
+     `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`,
+     `GIT_ALLOW_PROTOCOL=https`, `GIT_SSH=/bin/false`, `GIT_SSH_COMMAND=/bin/false`
+   - `-c protocol.allow=never`, `-c protocol.https.allow=always`,
+     `-c http.followRedirects=initial`, `-c core.hooksPath=/dev/null`,
+     `-c core.symlinks=false`, `-c core.fsmonitor=false`,
      `-c filter.lfs.smudge=`, `-c filter.lfs.process=`,
      `-c submodule.recurse=false`
-3. Fetch into a bare temporary repository (`git init --bare`, `git fetch --depth 1`),
-   extract files using `git archive <sha>` (never running a working-tree checkout
-   or smudge filter), compute the deterministic archive/tree SHA-256 and compare
-   against `--sha256` (if provided) before running the existing `check_tree` /
-   `copy_tree` / `manifest::load` pipeline.
+3. Fetch into a bare temporary repository (`git init --bare`,
+   `git fetch --depth 1 -- <url> <sha>`), produce a deterministic tar stream via
+   `git archive --format=tar <sha>` (never running a working-tree checkout or
+   smudge filter), verify the stream's SHA-256 against `--sha256` (when
+   provided), and unpack via a safe streaming tar extractor that rejects
+   symlinks, hardlinks, special files, path traversal, > 4,096 files, depth > 16,
+   and > 64 MiB tar bombs before running `manifest::load` and atomic swap.
 
 ---
 

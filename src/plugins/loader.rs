@@ -53,6 +53,7 @@ struct EntrySnapshot {
     dir: DirIdentity,
     disabled: Option<FileStamp>,
     manifest: Option<FileStamp>,
+    exec_rel: Option<PathBuf>,
     exec_parents: Vec<Option<DirIdentity>>,
     exec_file: Option<FileStamp>,
 }
@@ -74,6 +75,11 @@ enum DirectorySnapshot {
 
 impl DirectorySnapshot {
     fn capture(root: &Path, prev: Option<&Self>) -> Self {
+        match super::check_parent_dir(root) {
+            Ok(true) => {}
+            Ok(false) => return Self::Missing,
+            Err(_) => return Self::Unreadable(None),
+        }
         let meta = match std::fs::symlink_metadata(root) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::Missing,
@@ -125,6 +131,11 @@ impl DirectorySnapshot {
         dirs.sort_by(|a, b| a.0.cmp(&b.0));
         dirs.truncate(super::MAX_PLUGIN_ENTRIES);
 
+        let prev_entries = match prev {
+            Some(Self::Populated { entries, .. }) => entries.as_slice(),
+            _ => &[],
+        };
+
         let mut entries = Vec::with_capacity(dirs.len());
         for (name, dir_path) in dirs {
             let Ok(dir_meta) = std::fs::symlink_metadata(&dir_path) else {
@@ -135,9 +146,21 @@ impl DirectorySnapshot {
             }
             let disabled = FileStamp::of(&dir_path.join(super::DISABLED_MARKER));
             let manifest_stamp = FileStamp::of(&dir_path.join(manifest::MANIFEST_FILE));
+            let prev_entry = prev_entries
+                .binary_search_by(|e| e.name.as_str().cmp(name.as_str()))
+                .ok()
+                .map(|idx| &prev_entries[idx]);
+            // Stat-only steady-state polling: only open/parse plugin.toml when its stamp changed.
+            let exec_rel = if manifest_stamp.is_none() {
+                None
+            } else if prev_entry.is_some_and(|e| e.manifest == manifest_stamp) {
+                prev_entry.and_then(|e| e.exec_rel.clone())
+            } else {
+                manifest::peek_exec_rel(&dir_path)
+            };
             let mut exec_parents = Vec::new();
             let mut exec_file = None;
-            if let Some(rel_exec) = manifest::peek_exec_rel(&dir_path) {
+            if let Some(rel_exec) = exec_rel.as_deref() {
                 let parts: Vec<_> = rel_exec
                     .components()
                     .filter_map(|c| match c {
@@ -160,6 +183,7 @@ impl DirectorySnapshot {
                 dir: DirIdentity::from_meta(&dir_meta),
                 disabled,
                 manifest: manifest_stamp,
+                exec_rel,
                 exec_parents,
                 exec_file,
             });
@@ -237,7 +261,11 @@ impl LoaderCore {
         let mut next_errors = HashMap::with_capacity(errors.len());
         for (name, err) in errors {
             if self.last_errors.get(&name) != Some(&err) {
-                log::warn!("plugin {name} skipped: {err}");
+                log::warn!(
+                    "plugin {} skipped: {}",
+                    sanitize_log_text(&name),
+                    sanitize_log_text(&err)
+                );
             }
             next_errors.insert(name, err);
         }
@@ -248,6 +276,16 @@ impl LoaderCore {
     pub(crate) fn shutdown(&mut self) {
         self.host.shutdown();
     }
+}
+
+fn sanitize_log_text(input: &str) -> String {
+    input
+        .chars()
+        .take(512)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 enum LoaderCmd {
@@ -320,11 +358,7 @@ impl PluginLoader {
     }
 
     pub fn reload(&self, ack: Option<mpsc::SyncSender<()>>) {
-        if let Err(mpsc::SendError(LoaderCmd::Reload(Some(ack)))) =
-            self.tx.send(LoaderCmd::Reload(ack))
-        {
-            let _ = ack.try_send(());
-        }
+        let _ = self.tx.send(LoaderCmd::Reload(ack));
     }
 
     pub fn shutdown(mut self) {
@@ -390,7 +424,7 @@ fn run_loop(
         match cmd {
             Some(LoaderCmd::Shutdown) => {
                 core.shutdown();
-                flush_acks(&mut pending_acks);
+                pending_acks.clear();
                 return;
             }
             Some(LoaderCmd::SetEnabled(enabled)) => {
@@ -443,7 +477,7 @@ fn run_loop(
     }
 
     core.shutdown();
-    flush_acks(&mut pending_acks);
+    pending_acks.clear();
 }
 
 #[cfg(test)]
@@ -456,6 +490,10 @@ mod tests {
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
+            let _ = std::fs::set_permissions(
+                self.0.join("plugins"),
+                std::fs::Permissions::from_mode(0o700),
+            );
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -579,6 +617,23 @@ mod tests {
             Update::Upsert { ref plugin, .. } if plugin == "demo"
         ));
 
+        // Making plugins/ root group-writable stops running plugins; restoring 0o700 recovers live.
+        std::fs::set_permissions(&plugins, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(core.poll_once());
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Update::Clear {
+                plugin: "demo".into(),
+                id: None
+            }
+        );
+        std::fs::set_permissions(&plugins, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(core.poll_once());
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Update::Upsert { ref plugin, .. } if plugin == "demo"
+        ));
+
         // Live removal stops and clears.
         std::fs::remove_dir_all(plugins.join("demo")).unwrap();
         assert!(core.poll_once());
@@ -608,14 +663,14 @@ mod tests {
             let _ = tx.lock().unwrap().send(u);
         });
 
-        // Start disabled: plugin must stay stopped and Reload acks immediately.
+        // Start disabled with long poll interval so reloads are solely driven by IPC/set_enabled.
         let loader = PluginLoader::start_in(
             plugins.clone(),
             data,
             false,
             sink,
-            Duration::from_millis(50),
-            Duration::from_millis(80),
+            Duration::from_secs(60),
+            Duration::from_millis(120),
         )
         .unwrap();
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
@@ -630,11 +685,40 @@ mod tests {
             Update::Upsert { ref plugin, .. } if plugin == "demo"
         ));
 
-        // Back-to-back reload within cooldown coalesces trailing-edge and signals ack after apply.
+        // Reload #1 settles last_reload; then burst of TWO reloads inside cooldown coalesces trailing-edge.
+        let (ack1_tx, ack1_rx) = mpsc::sync_channel(1);
+        loader.reload(Some(ack1_tx));
+        ack1_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
         std::fs::write(plugins.join("demo/.disabled"), b"").unwrap();
-        let (ack_tx2, ack_rx2) = mpsc::sync_channel(1);
-        loader.reload(Some(ack_tx2));
-        ack_rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (ack2_tx, ack2_rx) = mpsc::sync_channel(1);
+        let (ack3_tx, ack3_rx) = mpsc::sync_channel(1);
+        loader.reload(Some(ack2_tx));
+        loader.reload(Some(ack3_tx));
+        assert!(
+            ack2_rx.try_recv().is_err(),
+            "burst reload within cooldown must defer to trailing edge"
+        );
+        ack2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        ack3_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Update::Clear {
+                plugin: "demo".into(),
+                id: None
+            }
+        );
+
+        // Re-enable, then disable via live features.plugins=false toggle -> stops plugin & emits Clear.
+        std::fs::remove_file(plugins.join("demo/.disabled")).unwrap();
+        let (ack4_tx, ack4_rx) = mpsc::sync_channel(1);
+        loader.reload(Some(ack4_tx));
+        ack4_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Update::Upsert { ref plugin, .. } if plugin == "demo"
+        ));
+        loader.set_enabled(false);
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             Update::Clear {

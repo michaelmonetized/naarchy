@@ -76,7 +76,7 @@ pub fn valid_name(name: &str) -> bool {
 /// `exec` must name a file below the package: relative, no `..`, no root.
 pub(crate) fn relative_inside(exec: &str) -> Option<PathBuf> {
     let path = Path::new(exec);
-    if exec.is_empty() || path.is_absolute() {
+    if exec.is_empty() || path.is_absolute() || exec.chars().any(char::is_control) {
         return None;
     }
     let mut clean = PathBuf::new();

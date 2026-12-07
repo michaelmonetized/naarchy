@@ -1,7 +1,7 @@
 # Issue & PR Triage (`michaelmonetized/naarchy`)
 
-- **Date:** 2026-12-06
-- **Base commit:** `3e0f0b0` (`v0.5.2`)
+- **Date:** 2026-12-07
+- **Base commit:** `ca74b64` (`v0.5.3`; `main` prepared for `v0.5.4`)
 - **Open Pull Requests:** 0 (PRs #2, #3, #5, #6, and #7 are all merged)
 - **Open Issues:** 1 ([#4](https://github.com/michaelmonetized/naarchy/issues/4))
 

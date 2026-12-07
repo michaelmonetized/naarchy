@@ -138,12 +138,15 @@ pub(crate) fn theme_dirs_in(
     dirs
 }
 
-#[cfg(test)]
-pub(crate) fn palette_from(state_root: &Path, theme_dirs: &[PathBuf]) -> Option<OmarchyPalette> {
+pub(crate) fn palette_from(
+    state_root: &Path,
+    resolve_dirs: impl FnOnce(&str) -> Vec<PathBuf>,
+) -> Option<OmarchyPalette> {
     if let Some(pal) = parse_colors_file(&state_root.join("current/theme/colors.toml")) {
         return Some(pal);
     }
-    theme_dirs
+    let slug = current_theme_slug_in(state_root)?;
+    resolve_dirs(&slug)
         .iter()
         .find_map(|dir| parse_colors_file(&dir.join("colors.toml")))
 }
@@ -152,20 +155,16 @@ pub(crate) fn palette_from(state_root: &Path, theme_dirs: &[PathBuf]) -> Option<
 /// be reached so callers fall back to their own appearance settings.
 pub fn palette() -> Option<OmarchyPalette> {
     let state_root = state_root()?;
-    if let Some(pal) = parse_colors_file(&state_root.join("current/theme/colors.toml")) {
-        return Some(pal);
-    }
-    let slug = current_theme_slug_in(&state_root)?;
-    let dirs = theme_dirs_in(
-        &slug,
-        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        std::env::var_os("OMARCHY_PATH").as_deref(),
-        std::env::var_os("XDG_DATA_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-        Some(Path::new("/usr/share/omarchy/themes")),
-    );
-    dirs.iter()
-        .find_map(|dir| parse_colors_file(&dir.join("colors.toml")))
+    palette_from(&state_root, |slug| {
+        theme_dirs_in(
+            slug,
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            std::env::var_os("OMARCHY_PATH").as_deref(),
+            std::env::var_os("XDG_DATA_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+            Some(Path::new("/usr/share/omarchy/themes")),
+        )
+    })
 }
 
 /// Best-effort icon font family: the desktop font, discovered from the
@@ -196,10 +195,10 @@ pub(crate) fn icon_font_in(config_home: &Path) -> Option<String> {
 }
 
 fn bg_is_light(hex: &str) -> bool {
-    let Some((r, g, b)) = crate::theme::hex_triple(hex) else {
+    let Some((r, g, b)) = crate::util::hex_triple(hex) else {
         return false;
     };
-    crate::theme::relative_luminance((r, g, b)) > 0.45
+    crate::util::relative_luminance((r, g, b)) > 0.45
 }
 
 pub(crate) fn parse_colors_file(path: &Path) -> Option<OmarchyPalette> {
@@ -353,7 +352,10 @@ foreground = \"#100F0F\"
             "state/omarchy/current/theme/colors.toml",
             &SAMPLE_DARK.replace("#89b4fa", "#111111"),
         );
-        let pal = palette_from(&state, &[]).unwrap();
+        let pal = palette_from(&state, |_| {
+            panic!("Tier 1 must not resolve theme dirs");
+        })
+        .unwrap();
         assert_eq!(pal.accent, "#111111");
 
         // Corrupt materialized file falls back to theme.name + candidate dirs.
@@ -365,14 +367,16 @@ foreground = \"#100F0F\"
         let slug = current_theme_slug_in(&state).unwrap();
         assert_eq!(slug, "Catppuccin");
 
-        let dirs = theme_dirs_in(
-            &slug,
-            Some(cfg.as_os_str()),
-            Some(om_path.as_os_str()),
-            Some(data.as_os_str()),
-            Some(s.0.as_os_str()),
-            Some(&sys),
-        );
+        let resolve = |slug: &str| {
+            theme_dirs_in(
+                slug,
+                Some(cfg.as_os_str()),
+                Some(om_path.as_os_str()),
+                Some(data.as_os_str()),
+                Some(s.0.as_os_str()),
+                Some(&sys),
+            )
+        };
 
         // Tier 5: system /usr/share/omarchy/themes/<slug> (lowercase fallback + wallpapers-only user dir fallthrough).
         std::fs::create_dir_all(cfg.join("omarchy/themes/catppuccin/backgrounds")).unwrap();
@@ -380,33 +384,44 @@ foreground = \"#100F0F\"
             "sys/themes/catppuccin/colors.toml",
             &SAMPLE_DARK.replace("#89b4fa", "#555555"),
         );
-        assert_eq!(palette_from(&state, &dirs).unwrap().accent, "#555555");
+        assert_eq!(palette_from(&state, resolve).unwrap().accent, "#555555");
 
         // Tier 4: $XDG_DATA_HOME/omarchy/themes/<slug> beats system.
         s.write(
             "data/omarchy/themes/catppuccin/colors.toml",
             &SAMPLE_DARK.replace("#89b4fa", "#444444"),
         );
-        assert_eq!(palette_from(&state, &dirs).unwrap().accent, "#444444");
+        assert_eq!(palette_from(&state, resolve).unwrap().accent, "#444444");
 
         // Tier 3: $OMARCHY_PATH/themes/<slug> beats data.
         s.write(
             "ompath/themes/catppuccin/colors.toml",
             &SAMPLE_DARK.replace("#89b4fa", "#333333"),
         );
-        assert_eq!(palette_from(&state, &dirs).unwrap().accent, "#333333");
+        assert_eq!(palette_from(&state, resolve).unwrap().accent, "#333333");
 
         // Tier 2: user config overlay beats $OMARCHY_PATH (raw case beats lowercase).
         s.write(
             "cfg/omarchy/themes/catppuccin/colors.toml",
             &SAMPLE_DARK.replace("#89b4fa", "#222222"),
         );
-        assert_eq!(palette_from(&state, &dirs).unwrap().accent, "#222222");
+        assert_eq!(palette_from(&state, resolve).unwrap().accent, "#222222");
         s.write(
             "cfg/omarchy/themes/Catppuccin/colors.toml",
             &SAMPLE_DARK.replace("#89b4fa", "#2a2a2a"),
         );
-        assert_eq!(palette_from(&state, &dirs).unwrap().accent, "#2a2a2a");
+        assert_eq!(palette_from(&state, resolve).unwrap().accent, "#2a2a2a");
+
+        // Invalid slug never yields candidate directories.
+        assert!(theme_dirs_in(
+            "../etc",
+            Some(cfg.as_os_str()),
+            Some(om_path.as_os_str()),
+            Some(data.as_os_str()),
+            Some(s.0.as_os_str()),
+            Some(&sys),
+        )
+        .is_empty());
 
         // Relative XDG_CONFIG_HOME and OMARCHY_PATH are ignored.
         let rel_dirs = theme_dirs_in(
@@ -456,6 +471,14 @@ foreground = \"#100F0F\"
         s.write("lm/light.mode", "");
         assert_eq!(parse_colors_file(&lm).unwrap().mode, "light");
 
+        // Explicit mode = "dark" wins over sibling light.mode.
+        let explicit_dark = s.write(
+            "explicit-dark/colors.toml",
+            "mode = \"dark\"\naccent = \"#205EA6\"\nbackground = \"#fafafa\"\nforeground = \"#212121\"\n",
+        );
+        s.write("explicit-dark/light.mode", "");
+        assert_eq!(parse_colors_file(&explicit_dark).unwrap().mode, "dark");
+
         // Reject malformed hex values.
         for bad in ["#fff", "##112233", "#+1+2+3", "#11223344", "rgba(0,0,0,1)"] {
             let p = s.write(
@@ -493,5 +516,31 @@ foreground = \"#100F0F\"
         let dir = s.0.join("as-dir");
         std::fs::create_dir(&dir).unwrap();
         assert!(parse_colors_file(&dir).is_none());
+    }
+
+    #[test]
+    fn icon_font_in_precedence_sanitization_and_size_cap() {
+        let s = Sandbox::new("naarchy-omarchy-font");
+        assert_eq!(icon_font_in(&s.0), None);
+
+        s.write("alacritty/alacritty.toml", "font = \"Alacritty Nerd\"\n");
+        assert_eq!(icon_font_in(&s.0).as_deref(), Some("Alacritty Nerd"));
+
+        s.write("kitty/kitty.conf", "font_family = 'Kitty Mono'\n");
+        assert_eq!(icon_font_in(&s.0).as_deref(), Some("Kitty Mono"));
+
+        s.write("ghostty/config", "font-family = \"Ghostty Mono\"\n");
+        assert_eq!(icon_font_in(&s.0).as_deref(), Some("Ghostty Mono"));
+
+        s.write("foot/foot.ini", "font=JetBrainsMono Nerd Font:size=11\n");
+        assert_eq!(
+            icon_font_in(&s.0).as_deref(),
+            Some("JetBrainsMono Nerd Font")
+        );
+
+        // Oversized (>64 KiB) foot.ini is skipped and falls through to ghostty.
+        let huge = format!("font=HugeFont\n# {}\n", "x".repeat(MAX_TERM_CFG_BYTES));
+        s.write("foot/foot.ini", &huge);
+        assert_eq!(icon_font_in(&s.0).as_deref(), Some("Ghostty Mono"));
     }
 }

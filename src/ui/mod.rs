@@ -297,6 +297,9 @@ pub(crate) fn glyph_btn(classes: &[&str], glyph: &str) -> gtk4::Button {
 
 /// Give icon controls a spoken name as well as a pointer hint.
 pub(crate) fn describe(widget: &impl IsA<gtk4::Widget>, text: &str) {
+    if widget.tooltip_text().as_deref() == Some(text) {
+        return;
+    }
     widget.set_tooltip_text(Some(text));
     widget
         .as_ref()

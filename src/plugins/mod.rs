@@ -35,10 +35,42 @@ pub fn plugins_dir() -> PathBuf {
     plugins_dir_checked().unwrap_or_else(|| PathBuf::from("~/.config/naarchy/plugins"))
 }
 
-/// Validate the `plugins/` root directory itself.
+/// Validate the immediate parent of a plugin directory (`~/.config/naarchy` or
+/// `~/.local/share/naarchy`): refuses symlinks, non-directories, and foreign
+/// owners, while tolerating `0o775` on `umask 0002` distros.
+pub(crate) fn check_parent_dir(dir: &Path) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(parent) = dir.parent() else {
+        return Ok(true);
+    };
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "parent directory {} must be a real directory",
+                    parent.display()
+                ));
+            }
+            if meta.uid() != crate::util::current_uid() {
+                return Err(format!(
+                    "parent directory {} must be owned by you",
+                    parent.display()
+                ));
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot inspect {}: {error}", parent.display())),
+    }
+}
+
+/// Validate the `plugins/` root directory itself (and its immediate parent).
 /// Returns `Ok(false)` if missing, `Ok(true)` if a real private user-owned dir,
 /// or `Err(reason)` if a symlink, non-directory, wrong owner, or group/world-writable.
 pub(crate) fn check_root(root: &Path) -> Result<bool, String> {
+    if !check_parent_dir(root)? {
+        return Ok(false);
+    }
     match std::fs::symlink_metadata(root) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -320,14 +352,15 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let root =
+        let base =
             std::env::temp_dir().join(format!("naarchy-disc-{}", crate::shelf_store::new_id()));
-        let _cleanup = Cleanup(root.clone());
+        let _cleanup = Cleanup(base.clone());
+        let root = base.join("plugins");
         let good = root.join("good");
         std::fs::create_dir_all(&good).unwrap();
         std::fs::create_dir_all(root.join("broken")).unwrap();
         std::fs::create_dir_all(root.join(".hidden")).unwrap();
-        for d in [&root, &good, &root.join("broken")] {
+        for d in [&base, &root, &good, &root.join("broken")] {
             std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         std::fs::write(

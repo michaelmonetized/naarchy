@@ -19,6 +19,7 @@ hl.bind("SUPER + N", hl.dsp.exec_cmd("naarchy toggle"))
 -- Note for Omarchy 3.x users: SUPER + SHIFT + N, SUPER + V, SUPER + comma
 -- variants, and media keys have built-in Omarchy defaults; pick free keys or
 -- override them with o.rebind(...) in ~/.config/hypr/bindings.lua.
+-- Example: o.rebind("SUPER + V", "Naarchy clipboard", "naarchy tab clipboard")
 
 -- Inbox-focused open (Omarchy 3.x default conflict: pick a free key or o.rebind)
 hl.bind("SUPER + SHIFT + N", hl.dsp.exec_cmd("naarchy tab inbox"))

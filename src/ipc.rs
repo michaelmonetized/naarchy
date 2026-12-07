@@ -371,6 +371,11 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             reconciled_bg.store(true, Ordering::Release);
             ack.try_send(()).unwrap();
+
+            // Dropping ack without sending reports daemon shutting down cleanly.
+            let cmd2 = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(cmd2.verb, Verb::PluginReload));
+            drop(cmd2.ack);
         });
 
         send_at(&path, &Verb::PluginReload).unwrap();
@@ -378,6 +383,8 @@ mod tests {
             reconciled.load(Ordering::Acquire),
             "send_at must not return ok before reconcile ack arrives"
         );
+        let err = send_at(&path, &Verb::PluginReload).unwrap_err();
+        assert!(err.contains("shutting down"), "got {err}");
         worker.join().unwrap();
         drop(server);
     }

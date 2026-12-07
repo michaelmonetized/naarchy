@@ -138,17 +138,17 @@ impl FencedSink {
         }))
     }
 
-    fn emit_if_current(gate: &Mutex<Self>, plugin: &str, gen: u64, update: Update) {
+    fn emit_if_current(gate: &Mutex<Self>, plugin: &str, generation: u64, update: Update) {
         if let Ok(guard) = gate.lock() {
-            if guard.active_gens.get(plugin) == Some(&gen) {
+            if guard.active_gens.get(plugin) == Some(&generation) {
                 (guard.sink)(update);
             }
         }
     }
 
-    fn register(gate: &Mutex<Self>, plugin: &str, gen: u64, clear_existing: bool) {
+    fn register(gate: &Mutex<Self>, plugin: &str, generation: u64, clear_existing: bool) {
         if let Ok(mut guard) = gate.lock() {
-            guard.active_gens.insert(plugin.to_string(), gen);
+            guard.active_gens.insert(plugin.to_string(), generation);
             if clear_existing {
                 (guard.sink)(Update::Clear {
                     plugin: plugin.to_string(),
@@ -168,9 +168,9 @@ impl FencedSink {
         }
     }
 
-    fn rollback(gate: &Mutex<Self>, plugin: &str, gen: u64) {
+    fn rollback(gate: &Mutex<Self>, plugin: &str, generation: u64) {
         if let Ok(mut guard) = gate.lock() {
-            if guard.active_gens.get(plugin) == Some(&gen) {
+            if guard.active_gens.get(plugin) == Some(&generation) {
                 guard.active_gens.remove(plugin);
             }
         }
@@ -179,6 +179,7 @@ impl FencedSink {
 
 struct StopState {
     stopped: bool,
+    killed: bool,
     finished: bool,
     pgid: Option<u32>,
     stdin: Option<ChildStdin>,
@@ -195,6 +196,7 @@ impl StopSignal {
         Arc::new(Self {
             state: Mutex::new(StopState {
                 stopped: false,
+                killed: false,
                 finished: false,
                 pgid: None,
                 stdin: None,
@@ -228,6 +230,7 @@ impl StopSignal {
 
     fn force_kill_if_running(&self) {
         if let Ok(mut state) = self.state.lock() {
+            state.killed = true;
             drop(state.stdin.take());
             if let Some(pgid) = state.pgid {
                 signal_target(pgid, SIGKILL, self.isolate_pgrp);
@@ -486,10 +489,10 @@ impl Host {
         }
         stop_instances(&stop_signals, self.stop_grace);
 
-        // Start replacements (old instances are now reaped) and brand-new packages.
+        // Start replacements (old instances are now reaped & already cleared) and brand-new packages.
         for (pkg, fp) in to_replace {
             let name = pkg.manifest.name.clone();
-            if self.spawn_entry(pkg, fp, true) {
+            if self.spawn_entry(pkg, fp, false) {
                 report.reloaded.push(name);
             }
         }
@@ -547,12 +550,20 @@ impl Host {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn wait_entry_finished(&self, name: &str, timeout: Duration) -> bool {
+        let Some(entry) = self.entries.get(name) else {
+            return true;
+        };
+        entry.stop.wait_finished_until(Instant::now() + timeout)
+    }
+
     /// Stop supervising and terminate all running plugins in parallel.
     pub fn shutdown(&self) {
         let stops = self
             .active_stops
             .lock()
-            .map(|s| s.clone())
+            .map(|mut s| std::mem::take(&mut *s))
             .unwrap_or_default();
         if let Ok(mut guard) = self.gate.lock() {
             let names: Vec<String> = guard.active_gens.keys().cloned().collect();
@@ -626,9 +637,26 @@ impl Runner {
         let mut attempt = 0u64;
         while !self.stop.is_stopped() {
             if attempt > 0 {
-                if let Err(error) = manifest::load(&self.package.dir) {
-                    log::warn!("plugin {name} failed re-validation before restart: {error}");
+                let root_ok = self
+                    .package
+                    .dir
+                    .parent()
+                    .is_some_and(|r| super::check_root(r).is_ok_and(|ok| ok));
+                if !root_ok || !super::is_enabled_dir(&self.package.dir) {
                     break;
+                }
+                match manifest::load(&self.package.dir) {
+                    Ok(loaded)
+                        if loaded.program == self.package.program
+                            && loaded.manifest == self.package.manifest => {}
+                    Ok(_) => break,
+                    Err(error) => {
+                        log::warn!(
+                            "plugin {name} failed re-validation before restart: {}",
+                            sanitize_log_line(&error)
+                        );
+                        break;
+                    }
                 }
             }
             attempt += 1;
@@ -664,14 +692,44 @@ impl Runner {
 
     fn run_once(&self) -> bool {
         let name = &self.package.manifest.name;
+        if let Some(parent) = self.data_root.parent() {
+            match super::check_parent_dir(&self.data_root) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Err(error) = ensure_private_dir(parent, 0o700) {
+                        log::warn!(
+                            "plugin {name} data parent unsafe: {}",
+                            sanitize_log_line(&error.to_string())
+                        );
+                        return false;
+                    }
+                }
+                Err(error) => {
+                    log::warn!(
+                        "plugin {name} data parent unsafe: {}",
+                        sanitize_log_line(&error)
+                    );
+                    return false;
+                }
+            }
+        }
         if let Err(error) = ensure_private_dir(&self.data_root, 0o700) {
-            log::warn!("plugin {name} data root unsafe: {error}");
+            log::warn!(
+                "plugin {name} data root unsafe: {}",
+                sanitize_log_line(&error.to_string())
+            );
             return false;
         }
         let data = self.data_root.join(name);
         if let Err(error) = ensure_private_dir(&data, 0o700) {
-            log::warn!("plugin {name} data dir unsafe: {error}");
+            log::warn!(
+                "plugin {name} data dir unsafe: {}",
+                sanitize_log_line(&error.to_string())
+            );
             return false;
+        }
+        if self.stop.is_stopped() {
+            return true;
         }
 
         let mut cmd = Command::new(&self.package.program);
@@ -709,7 +767,10 @@ impl Runner {
         // Register (pgid, stdin) under StopSignal; if stopped mid-spawn, terminate immediately.
         if let Ok(mut state) = self.stop.state.lock() {
             state.pgid = Some(pid);
-            if state.stopped {
+            if state.killed {
+                drop(stdin);
+                signal_target(pid, SIGKILL, self.stop.isolate_pgrp);
+            } else if state.stopped {
                 drop(stdin);
                 signal_target(pid, SIGTERM, self.stop.isolate_pgrp);
             } else {
@@ -759,34 +820,48 @@ impl Runner {
         });
 
         // Wait for child exit with 0 idle wakeups/sec without reaping (`WNOWAIT`).
-        // Fallback to bounded try_wait only if waitid returns a non-EINTR error
-        // (e.g., restricted container seccomp filter).
+        // Fallback to locked try_wait only if waitid returns a non-EINTR error
+        // (e.g., restricted container seccomp filter), clearing `pgid` under lock
+        // atomically with reaping so PID/PGID reuse signaling remains impossible.
         let mut fallback_status = None;
         if waitid_nondestructive(pid).is_err() {
             loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        fallback_status = Some(Ok(status));
-                        break;
+                let done = if let Ok(mut state) = self.stop.state.lock() {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            state.pgid = None;
+                            drop(state.stdin.take());
+                            Some(Ok(status))
+                        }
+                        Ok(None) => None,
+                        Err(e) => {
+                            state.pgid = None;
+                            drop(state.stdin.take());
+                            Some(Err(e))
+                        }
                     }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                    Err(e) => {
-                        fallback_status = Some(Err(e));
-                        break;
-                    }
+                } else {
+                    Some(child.wait())
+                };
+                if let Some(res) = done {
+                    fallback_status = Some(res);
+                    break;
                 }
+                std::thread::sleep(Duration::from_millis(25));
             }
         }
 
         // Child has exited (still unreaped if waitid succeeded). Sweep any lingering
         // process-group grandchildren while PGID is reserved, then clear `pgid = None`
         // BEFORE calling `child.wait()` so PID/PGID reuse signaling is impossible.
-        if let Ok(mut state) = self.stop.state.lock() {
-            if fallback_status.is_none() && self.stop.isolate_pgrp {
-                signal_target(pid, SIGKILL, true);
+        if fallback_status.is_none() {
+            if let Ok(mut state) = self.stop.state.lock() {
+                if self.stop.isolate_pgrp {
+                    signal_target(pid, SIGKILL, true);
+                }
+                state.pgid = None;
+                drop(state.stdin.take());
             }
-            state.pgid = None;
-            drop(state.stdin.take());
         }
 
         let status = fallback_status.unwrap_or_else(|| child.wait());
@@ -1082,21 +1157,27 @@ mod tests {
         assert!(eof_sentinel.exists(), "stop() must close stdin for EOF");
 
         // 2) Stubborn plugin ignoring SIGTERM and holding stdout open is killed cleanly via SIGKILL.
-        let stubborn_script = "#!/bin/sh\ntrap '' TERM\nread hello\nprintf '{\"type\":\"activity\",\"id\":\"s\",\"title\":\"stubborn\"}\\n'\nexec sleep 60\n";
+        let stubborn_script = "#!/bin/sh\ntrap '' TERM\nread hello\nprintf '{\"type\":\"activity\",\"id\":\"s\",\"title\":\"stubborn\",\"detail\":\"'\"$$\"'\"}\\n'\nexec sleep 60\n";
         let pkg_stub = write_pkg(&base, "stubborn", "never", stubborn_script);
         host.reconcile(vec![pkg_stub], false);
-        loop {
+        let stub_pid: i32 = loop {
             match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-                Update::Upsert { plugin, .. } if plugin == "stubborn" => break,
+                Update::Upsert { plugin, activity } if plugin == "stubborn" => {
+                    break activity.detail.parse().unwrap();
+                }
                 _ => {}
             }
-        }
+        };
         let started = Instant::now();
         host.reconcile(vec![], false);
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "SIGKILL escalation must finish promptly, took {:?}",
             started.elapsed()
+        );
+        assert!(
+            !Path::new(&format!("/proc/{stub_pid}")).exists(),
+            "stubborn pid {stub_pid} must be terminated and reaped by SIGKILL"
         );
     }
 
@@ -1125,6 +1206,7 @@ mod tests {
             "backoff cancellation took {:?}",
             t0.elapsed()
         );
+        while rx.try_recv().is_ok() {}
 
         // Cleanly exited restart="never" plugin is retained and NOT respawned on unchanged reconcile.
         let once_pkg = write_pkg(
@@ -1135,18 +1217,10 @@ mod tests {
         );
         let r1 = host.reconcile(vec![once_pkg.clone()], false);
         assert_eq!(r1.started, vec!["once"]);
-        // Drain Upsert + exit Clear.
-        let mut saw_clear = false;
-        for _ in 0..3 {
-            if matches!(
-                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-                Update::Clear { ref plugin, id: None } if plugin == "once"
-            ) {
-                saw_clear = true;
-                break;
-            }
-        }
-        assert!(saw_clear);
+        assert!(
+            host.wait_entry_finished("once", Duration::from_secs(5)),
+            "once supervisor must finish cleanly"
+        );
         let r2 = host.reconcile(vec![once_pkg.clone()], false);
         assert!(r2.started.is_empty() && r2.reloaded.is_empty() && r2.unchanged == 1);
         // Explicit restart_exited = true (Verb::PluginReload) restarts it.

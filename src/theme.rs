@@ -161,34 +161,11 @@ pub fn accent_hex(cfg: &Config) -> String {
     DEFAULT_ACCENT.into()
 }
 
-pub fn hex_triple(s: &str) -> Option<(u8, u8, u8)> {
-    if !crate::util::is_strict_hex_rgb(s) {
-        return None;
-    }
-    let h = &s[1..];
-    Some((
-        u8::from_str_radix(&h[0..2], 16).ok()?,
-        u8::from_str_radix(&h[2..4], 16).ok()?,
-        u8::from_str_radix(&h[4..6], 16).ok()?,
-    ))
-}
-
-fn srgb_linear(c: u8) -> f64 {
-    let v = (c as f64) / 255.0;
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-pub(crate) fn relative_luminance((r, g, b): (u8, u8, u8)) -> f64 {
-    0.2126 * srgb_linear(r) + 0.7152 * srgb_linear(g) + 0.0722 * srgb_linear(b)
-}
+pub use crate::util::hex_triple;
 
 pub(crate) fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
-    let la = relative_luminance(a);
-    let lb = relative_luminance(b);
+    let la = crate::util::relative_luminance(a);
+    let lb = crate::util::relative_luminance(b);
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
 }
@@ -203,19 +180,14 @@ fn blend_rgb(fg: (u8, u8, u8), bg: (u8, u8, u8), alpha: f64) -> (u8, u8, u8) {
 }
 
 /// Minimum alpha in `[floor, 1.0]` so `rgba(fg, alpha)` meets `target` contrast
-/// against both primary (`bg`) and secondary (`bg2`) surfaces.
-fn alpha_for_contrast(
-    fg: (u8, u8, u8),
-    bg: (u8, u8, u8),
-    bg2: (u8, u8, u8),
-    floor: f64,
-    target: f64,
-) -> f64 {
+/// against every surface in `surfaces`.
+fn alpha_for_contrast(fg: (u8, u8, u8), surfaces: &[(u8, u8, u8)], floor: f64, target: f64) -> f64 {
     let mut step = (floor * 100.0).ceil() as u32;
     while step < 100 {
         let a = (step as f64) / 100.0;
-        if contrast_ratio(blend_rgb(fg, bg, a), bg) >= target
-            && contrast_ratio(blend_rgb(fg, bg2, a), bg2) >= target
+        if surfaces
+            .iter()
+            .all(|&s| contrast_ratio(blend_rgb(fg, s, a), s) >= target)
         {
             return a;
         }
@@ -250,11 +222,15 @@ pub fn build_css_for(cfg: &Config, pal: &Palette) -> String {
 
     let bg_rgb = hex_rgb(&pal.bg);
     let bg = format!("rgba({bg_rgb}, {alpha})");
+    let bg_solid = pal.bg.as_str();
     let bg2 = &pal.bg2;
     let fg = &pal.fg;
     let fg_rgb = hex_rgb(&pal.fg);
-    let dim_alpha = alpha_for_contrast(fg_triple, bg_triple, bg2_triple, 0.72, 4.5);
-    let mute_alpha = alpha_for_contrast(fg_triple, bg_triple, bg2_triple, 0.56, 4.5);
+    let glass_triple = blend_rgb(fg_triple, bg_triple, 0.06);
+    let surfaces = [bg_triple, bg2_triple, glass_triple];
+    let dim_alpha = alpha_for_contrast(fg_triple, &surfaces, 0.72, 4.5);
+    let mute_alpha = alpha_for_contrast(fg_triple, &surfaces, 0.56, 4.5);
+    let scroll_alpha = alpha_for_contrast(fg_triple, &surfaces, 0.36, 3.0);
     let fg_dim = format!("rgba({fg_rgb}, {dim_alpha:.2})");
     let fg_mute = format!("rgba({fg_rgb}, {mute_alpha:.2})");
     let glass = format!("rgba({fg_rgb}, 0.06)");
@@ -266,8 +242,9 @@ pub fn build_css_for(cfg: &Config, pal: &Palette) -> String {
     let accent = &pal.accent;
     let accent_rgb = hex_rgb(&pal.accent);
     let on_accent = on_accent_hex(pal.accent_rgb);
-    let focus_color = if contrast_ratio(pal.accent_rgb, bg_triple) >= 3.0
-        && contrast_ratio(pal.accent_rgb, bg2_triple) >= 3.0
+    let focus_color = if surfaces
+        .iter()
+        .all(|&s| contrast_ratio(pal.accent_rgb, s) >= 3.0)
     {
         pal.accent.as_str()
     } else {
@@ -276,6 +253,12 @@ pub fn build_css_for(cfg: &Config, pal: &Palette) -> String {
     let accent_text = if contrast_ratio(pal.accent_rgb, bg_triple) >= 4.5
         && contrast_ratio(pal.accent_rgb, bg2_triple) >= 4.5
     {
+        pal.accent.as_str()
+    } else {
+        pal.fg.as_str()
+    };
+    let accent_tint_bg = blend_rgb(pal.accent_rgb, bg_triple, 0.16);
+    let accent_tint_text = if contrast_ratio(pal.accent_rgb, accent_tint_bg) >= 4.5 {
         pal.accent.as_str()
     } else {
         pal.fg.as_str()
@@ -412,7 +395,7 @@ window.naarchy box.na-drop-veil {{
   font-size: 15px;
   font-weight: 700;
   letter-spacing: 0.4px;
-  color: {accent};
+  color: {accent_tint_text};
 }}
 .na-pile-shot {{
   border-radius: 8px;
@@ -598,7 +581,7 @@ button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus
   color: {fg};
 }}
 .na-btn.active, .na-btn.rep-track, .na-btn.rep-all {{
-  color: {accent};
+  color: {accent_tint_text};
   background-color: rgba({accent_rgb},0.16);
 }}
 .na-shelf-tile {{
@@ -637,7 +620,7 @@ button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus
   font-weight: 500;
   color: {fg};
 }}
-.na-pin {{ color: {accent}; font-weight: 800; }}
+.na-pin {{ color: {focus_color}; font-weight: 800; }}
 .na-kind {{
   font-family: "{icon_font}";
   font-size: 14px;
@@ -680,7 +663,7 @@ button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus
   font-weight: 800;
   font-size: 18px;
   letter-spacing: 1.4px;
-  color: {accent};
+  color: {accent_text};
 }}
 .na-cal-row {{
   border-radius: 12px;
@@ -697,7 +680,7 @@ button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus
   font-weight: 700;
   font-size: 15px;
 }}
-.na-tier1 {{ color: {accent}; }}
+.na-tier1 {{ color: {accent_text}; }}
 
 .na-entry {{
   border-radius: 12px;
@@ -740,14 +723,14 @@ button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus
 }}
 .na-timer-start:hover {{
   background-color: {fg};
-  color: {bg};
+  color: {bg_solid};
 }}
 .na-timer-hms {{
   font-size: 26px;
   font-weight: 700;
   letter-spacing: -1.2px;
   font-feature-settings: "tnum";
-  color: {accent};
+  color: {focus_color};
 }}
 .na-timer-hms.na-timer-done {{
   animation: na-bell-pulse 900ms {ease} infinite alternate;
@@ -827,7 +810,7 @@ button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus
 }}
 .na-scroll > scrollbar > range > trough > slider {{
   border-radius: 4px;
-  background-color: rgba({fg_rgb}, 0.36);
+  background-color: rgba({fg_rgb}, {scroll_alpha:.2});
   min-width: 5px;
   min-height: 24px;
 }}
@@ -864,15 +847,18 @@ popover.na-pop button:hover {{ background-color: {hover}; }}
         fg_dim = fg_dim,
         fg_mute = fg_mute,
         fg_rgb = fg_rgb,
+        scroll_alpha = scroll_alpha,
         accent = accent,
         accent_rgb = accent_rgb,
         on_accent = on_accent,
         focus_color = focus_color,
         accent_text = accent_text,
+        accent_tint_text = accent_tint_text,
         tabbar_bg = tabbar_bg,
         play_bg = play_bg,
         play_fg = play_fg,
         bg = bg,
+        bg_solid = bg_solid,
         bg2 = bg2,
         border = border,
         hover = hover,
@@ -945,6 +931,51 @@ mod tests {
         ]
     }
 
+    fn stock_dark_palettes() -> Vec<(&'static str, OmarchyPalette)> {
+        vec![
+            (
+                "catppuccin",
+                OmarchyPalette {
+                    mode: "dark".into(),
+                    accent: "#89b4fa".into(),
+                    background: "#1e1e2e".into(),
+                    dark_background: "#181825".into(),
+                    foreground: "#cdd6f4".into(),
+                },
+            ),
+            (
+                "everforest",
+                OmarchyPalette {
+                    mode: "dark".into(),
+                    accent: "#a7c080".into(),
+                    background: "#2d353b".into(),
+                    dark_background: "#232a2e".into(),
+                    foreground: "#d3c6aa".into(),
+                },
+            ),
+            (
+                "miasma",
+                OmarchyPalette {
+                    mode: "dark".into(),
+                    accent: "#78824b".into(),
+                    background: "#222222".into(),
+                    dark_background: "#1c1c1c".into(),
+                    foreground: "#c2c2b0".into(),
+                },
+            ),
+            (
+                "tokyo-night",
+                OmarchyPalette {
+                    mode: "dark".into(),
+                    accent: "#7aa2f7".into(),
+                    background: "#1a1b26".into(),
+                    dark_background: "#16161e".into(),
+                    foreground: "#a9b1d6".into(),
+                },
+            ),
+        ]
+    }
+
     #[test]
     fn hex_triple_rejects_non_strict_strings() {
         assert_eq!(hex_triple("#89b4fa"), Some((0x89, 0xb4, 0xfa)));
@@ -956,41 +987,77 @@ mod tests {
     }
 
     #[test]
-    fn stock_light_themes_meet_wcag_aa_contrast_and_sanitize_css_inputs() {
+    fn stock_light_and_dark_themes_meet_wcag_aa_contrast_and_sanitize_css_inputs() {
         let mut cfg = Config::default();
         cfg.appearance.omarchy = true;
         cfg.appearance.theme = "auto".into();
+        cfg.appearance.opacity = 0.5;
 
-        for (name, om) in stock_light_palettes() {
-            let pal = resolve_with(&cfg, true, Some(&om), None);
-            assert!(!pal.dark, "{name}");
-            let on = hex_triple(on_accent_hex(pal.accent_rgb)).unwrap();
-            let ratio = contrast_ratio(on, pal.accent_rgb);
-            assert!(ratio >= 4.5, "{name}: on_accent contrast {ratio:.2} < 4.5");
+        for (expect_dark, palettes) in [
+            (false, stock_light_palettes()),
+            (true, stock_dark_palettes()),
+        ] {
+            for (name, om) in palettes {
+                let pal = resolve_with(&cfg, true, Some(&om), None);
+                assert_eq!(pal.dark, expect_dark, "{name}");
+                let on = hex_triple(on_accent_hex(pal.accent_rgb)).unwrap();
+                let ratio = contrast_ratio(on, pal.accent_rgb);
+                assert!(ratio >= 4.5, "{name}: on_accent contrast {ratio:.2} < 4.5");
 
-            let fg = hex_triple(&pal.fg).unwrap();
-            let bg = hex_triple(&pal.bg).unwrap();
-            let bg2 = hex_triple(&pal.bg2).unwrap();
-            let dim_a = alpha_for_contrast(fg, bg, bg2, 0.72, 4.5);
-            let mute_a = alpha_for_contrast(fg, bg, bg2, 0.56, 4.5);
-            assert!(
-                contrast_ratio(blend_rgb(fg, bg, dim_a), bg) >= 4.5
-                    && contrast_ratio(blend_rgb(fg, bg2, dim_a), bg2) >= 4.5,
-                "{name}: fg_dim contrast < 4.5"
-            );
-            assert!(
-                contrast_ratio(blend_rgb(fg, bg, mute_a), bg) >= 4.5
-                    && contrast_ratio(blend_rgb(fg, bg2, mute_a), bg2) >= 4.5,
-                "{name}: fg_mute contrast < 4.5"
-            );
+                let fg = hex_triple(&pal.fg).unwrap();
+                let bg = hex_triple(&pal.bg).unwrap();
+                let bg2 = hex_triple(&pal.bg2).unwrap();
+                let glass = blend_rgb(fg, bg, 0.06);
+                let surfaces = [bg, bg2, glass];
+                let dim_a = alpha_for_contrast(fg, &surfaces, 0.72, 4.5);
+                let mute_a = alpha_for_contrast(fg, &surfaces, 0.56, 4.5);
+                let scroll_a = alpha_for_contrast(fg, &surfaces, 0.36, 3.0);
+                for surf in surfaces {
+                    assert!(
+                        contrast_ratio(blend_rgb(fg, surf, dim_a), surf) >= 4.5,
+                        "{name}: fg_dim contrast < 4.5"
+                    );
+                    assert!(
+                        contrast_ratio(blend_rgb(fg, surf, mute_a), surf) >= 4.5,
+                        "{name}: fg_mute contrast < 4.5"
+                    );
+                    assert!(
+                        contrast_ratio(blend_rgb(fg, surf, scroll_a), surf) >= 3.0,
+                        "{name}: scrollbar slider contrast < 3.0"
+                    );
+                }
 
-            let css = build_css_for(&cfg, &pal);
-            assert!(css.contains(".na-preferences switch:checked slider"));
-            assert!(css.contains(".na-scroll:focus-within > scrollbar"));
-            assert!(!css.contains("background-color: #ffffff;\n}}"));
+                let css = build_css_for(&cfg, &pal);
+                assert!(css.contains(".na-preferences switch:checked slider"));
+                assert!(css.contains(".na-scroll:focus-within > scrollbar"));
+                assert!(!css.contains("background-color: #ffffff;\n}"));
+                // Hover on timer-start uses opaque pal.bg even at 50% opacity.
+                assert!(
+                    css.contains(&format!(
+                        ".na-timer-start:hover {{\n  background-color: {};\n  color: {};\n}}",
+                        pal.fg, pal.bg
+                    )),
+                    "{name}: timer-start hover must use opaque bg"
+                );
+                if name == "rose-pine" {
+                    assert!(css.contains(&format!(
+                        ".na-feedback {{ font-size: 11px; color: {}; }}",
+                        pal.fg
+                    )));
+                    assert!(css.contains(&format!(".na-tier1 {{ color: {}; }}", pal.fg)));
+                    assert!(css.contains(&format!(
+                        ".na-btn.active, .na-btn.rep-track, .na-btn.rep-all {{\n  color: {};",
+                        pal.fg
+                    )));
+                    assert!(css.contains(&format!(
+                        ".na-pin {{ color: {}; font-weight: 800; }}",
+                        pal.fg
+                    )));
+                }
+            }
         }
 
-        // CSS injection in config accent or icon_font is rejected cleanly.
+        // CSS injection in config or malformed OmarchyPalette hex is rejected cleanly.
         let mut bad_cfg = Config::default();
         bad_cfg.appearance.omarchy = false;
         bad_cfg.appearance.accent = Some("#112233; } @import url(x);".into());
@@ -998,6 +1065,20 @@ mod tests {
         let pal = resolve_with(&bad_cfg, true, None, Some("Also;Bad".into()));
         assert_eq!(pal.accent, DEFAULT_ACCENT);
         assert_eq!(pal.icon_font, DEFAULT_ICON_FONT);
+
+        let bad_om = OmarchyPalette {
+            mode: "dark".into(),
+            accent: "not-hex".into(),
+            background: "##000000".into(),
+            dark_background: "bad".into(),
+            foreground: "red".into(),
+        };
+        let mut om_cfg = Config::default();
+        om_cfg.appearance.omarchy = true;
+        let fallback_pal = resolve_with(&om_cfg, true, Some(&bad_om), None);
+        assert_eq!(fallback_pal.accent, DEFAULT_ACCENT);
+        assert_eq!(fallback_pal.bg, "#0a0a0f");
+        assert_eq!(fallback_pal.fg, "#eef0f6");
 
         // Dark accent with explicit light override falls back to fg for focus ring >= 3:1.
         let dark_om = OmarchyPalette {

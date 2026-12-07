@@ -29,6 +29,31 @@ pub(crate) fn is_strict_hex_rgb(s: &str) -> bool {
     bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
 }
 
+pub fn hex_triple(s: &str) -> Option<(u8, u8, u8)> {
+    if !is_strict_hex_rgb(s) {
+        return None;
+    }
+    let h = &s[1..];
+    Some((
+        u8::from_str_radix(&h[0..2], 16).ok()?,
+        u8::from_str_radix(&h[2..4], 16).ok()?,
+        u8::from_str_radix(&h[4..6], 16).ok()?,
+    ))
+}
+
+fn srgb_linear(c: u8) -> f64 {
+    let v = (c as f64) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub(crate) fn relative_luminance((r, g, b): (u8, u8, u8)) -> f64 {
+    0.2126 * srgb_linear(r) + 0.7152 * srgb_linear(g) + 0.0722 * srgb_linear(b)
+}
+
 /// Limit untrusted reads without ever returning truncated content.
 pub(crate) fn read_limited(reader: impl std::io::Read, limit: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
@@ -74,7 +99,7 @@ pub(crate) fn read_file_limited_with_meta(
             "content exceeds size limit",
         ));
     }
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(limit));
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(limit).saturating_add(1));
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > limit {
         return Err(std::io::Error::new(
@@ -567,6 +592,19 @@ mod tests {
             runtime_dir_from(Some(OsStr::new("/tmp/custom-rt")), 1000),
             PathBuf::from("/tmp/custom-rt")
         );
+        assert_eq!(
+            config_home_from(Some(OsStr::new("rel/cfg")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.config"))
+        );
+        assert_eq!(config_home_from(Some(OsStr::new("")), None), None);
+        assert_eq!(
+            data_home_from(Some(OsStr::new("rel/data")), Some(OsStr::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.local/share"))
+        );
+        assert_eq!(
+            data_home_from(Some(OsStr::new("")), Some(OsStr::new("rel/home"))),
+            None
+        );
     }
 
     #[test]
@@ -722,6 +760,18 @@ mod tests {
         assert_eq!(read_file_limited(&link, 16, true).unwrap(), b"abcd");
         assert_eq!(
             read_file_limited(&s.0, 16, true).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // FIFO fails immediately (O_NONBLOCK + is_file check) without blocking.
+        extern "C" {
+            fn mkfifo(pathname: *const std::ffi::c_char, mode: u32) -> i32;
+        }
+        let fifo = s.0.join("pipe.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            read_file_limited(&fifo, 16, false).unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
     }

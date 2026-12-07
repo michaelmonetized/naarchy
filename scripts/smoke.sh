@@ -231,7 +231,7 @@ for p in (repo / 'docs').rglob('*'):
     if p.is_file():
         tarball_files.add(p.relative_to(repo).as_posix())
 
-def strip_code(text):
+def strip_fences(text):
     out = []
     in_fence = False
     fence_char = None
@@ -247,8 +247,11 @@ def strip_code(text):
                 fence_char = None
             continue
         if not in_fence:
-            out.append(re.sub(r'`[^`]*`', '', line))
+            out.append(line)
     return ''.join(out)
+
+def strip_code(text):
+    return re.sub(r'`[^`]*`', '', strip_fences(text))
 
 def slugify(heading):
     s = heading.strip().lower()
@@ -260,7 +263,7 @@ def slugify(heading):
 def headings_of(path):
     counts = {}
     anchors = set()
-    for line in strip_code(path.read_text(encoding='utf-8')).splitlines():
+    for line in strip_fences(path.read_text(encoding='utf-8')).splitlines():
         m = re.match(r'^#{1,6}\s+(.*?)\s*#*\s*$', line)
         if m:
             base = slugify(m.group(1))
