@@ -20,19 +20,7 @@ pub fn next_banner_generation() -> u64 {
         .max(1)
 }
 
-/// Limit untrusted downloads without ever persisting truncated content.
-pub(crate) fn read_limited(reader: impl std::io::Read, limit: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "content exceeds size limit",
-        ));
-    }
-    Ok(bytes)
-}
+pub(crate) use crate::util::read_limited;
 
 pub(crate) fn encode_uri_component(text: &str) -> String {
     use std::fmt::Write;

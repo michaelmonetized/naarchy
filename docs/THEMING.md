@@ -3,20 +3,38 @@
 Naarchy follows the desktop. Use native Preferences for the color scheme,
 opacity, and reduced motion, or edit the appearance section for finer control.
 
-## Omarchy follow (default)
+## Omarchy 3.x follow (default)
 
-`appearance.omarchy = true` reads:
+`appearance.omarchy = true` resolves `colors.toml` (`accent`, `background`,
+`dark_background`, `foreground`, `mode`) in this order:
 
-- slug: `$XDG_STATE_HOME/omarchy/current/theme.name`
-- palette: `~/.config/omarchy/themes/<slug>/colors.toml`
-  (`accent`, `background`, `dark_background`, `foreground`, `mode`)
+1. Materialized active theme (Omarchy 3.x):
+   `$XDG_STATE_HOME/omarchy/current/theme/colors.toml` (defaults to
+   `~/.local/state/omarchy/current/theme/colors.toml`) — works out of the box
+   for stock, custom, and overlaid Omarchy 3.x themes even when
+   `~/.config/omarchy/themes/` is empty.
+2. Fallback by slug from `$XDG_STATE_HOME/omarchy/current/theme.name` (when the
+   materialized file is absent or unreadable):
+   - `$XDG_CONFIG_HOME/omarchy/themes/<slug>/colors.toml` (defaults to
+     `~/.config/omarchy/themes/<slug>/colors.toml`, user themes and overlays)
+   - `$OMARCHY_PATH/themes/<slug>/colors.toml` (when `OMARCHY_PATH` is set)
+   - `$XDG_DATA_HOME/omarchy/themes/<slug>/colors.toml` (defaults to
+     `~/.local/share/omarchy/themes/<slug>/colors.toml`)
+   - `/usr/share/omarchy/themes/<slug>/colors.toml` (stock Omarchy 3.x themes)
 
-Icon font: `appearance.icon_font`, else foot / ghostty / kitty / alacritty,
-else `JetBrainsMono Nerd Font`.
+Icon font: `appearance.icon_font`, else terminal config under `$XDG_CONFIG_HOME`
+(`foot` / `ghostty` / `kitty` / `alacritty`), else `JetBrainsMono Nerd Font`.
 
-`theme = "auto"` uses the omarchy `mode` when a palette is found. The
-xdg-desktop-portal `color-scheme` flag is the **fallback** when omarchy colors
+`theme = "auto"` uses the Omarchy `mode` when a palette is found (falling back
+to sibling `light.mode` or background luminance if omitted). Accent button text,
+checked switches, focus outlines, scrollbars, and muted labels automatically
+adjust for WCAG 2.1 AA contrast across both dark and light Omarchy themes. The
+xdg-desktop-portal `color-scheme` flag is the **fallback** when Omarchy colors
 cannot be read or `omarchy = false`.
+
+Omarchy colors apply on startup, configuration reload, and dark/light portal
+scheme switches (switching between two dark Omarchy themes applies on next
+config reload or restart).
 
 Portal map: 1 = prefer dark, 2 = prefer light, 0 = no preference → dark.
 

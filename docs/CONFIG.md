@@ -136,8 +136,11 @@ and notifications live on the island instead of piling up as cards:
   action and no window, the app's desktop entry is launched with `gtk-launch`.
 - **Right click** (or middle click) dismisses. Escape dismisses the peek card.
   There is no close button; "Clear all" on the list dismisses everything.
-- **Do not disturb**: while Omarchy's shell DND is on
-  (`~/.local/state/omarchy/notifications.json` `"dnd": true`, toggled by
+- **Do not disturb**: while Omarchy 3.x's shell DND is on
+  (`$XDG_STATE_HOME/omarchy/notifications/quiet.json`, defaulting to
+  `~/.local/state/omarchy/notifications/quiet.json`, `"dnd": true`, with
+  automatic fallback to legacy `$XDG_STATE_HOME/omarchy/notifications.json` when
+  the `notifications/` directory is absent; toggled by
   `omarchy-toggle-notification-silencing`) or any client holds a freedesktop
   notification inhibition (`Inhibit`/`UnInhibit`, `Inhibited` property; released
   automatically when the holder leaves the bus), nothing pops: notifications are
@@ -154,8 +157,12 @@ peek = true   # false: bell + count only, no peek card
 
 Keyboard: `naarchy notifications dismiss` (the peeking card, else the newest),
 `clear` (all), `invoke` (left-click the newest), and `dnd [toggle|on|off]`.
-`dnd` writes Omarchy's state file above, so the setting is shared and survives
-restarts. `naarchy install-binds` prints Omarchy's comma bindings for them.
+`dnd` writes `$XDG_STATE_HOME/omarchy/notifications/quiet.json` (preserving
+sibling Omarchy 3.x fields such as `snoozes`, `silencedSince`, and
+`codesBypassQuiet`), or legacy `notifications.json` when `notifications/` does
+not exist and `notifications.json` is already present, so the setting is shared
+and survives restarts. `naarchy install-binds` (or `--lua` on Hyprland 0.57+)
+prints Omarchy's comma bindings for them.
 
 Only one program can own `org.freedesktop.Notifications`. If another daemon
 holds it when Naarchy starts, Naarchy waits in the bus queue and takes over

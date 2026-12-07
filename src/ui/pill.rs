@@ -135,10 +135,11 @@ impl PillUi {
         left_box.append(&media_icon);
         left_box.append(&files_icon);
         left_box.append(&files_pile);
-        let plugin_icon = label(&["na-bubble-text", "na-glyph"], "");
+        let plugin_icon = super::decorative_label(&["na-bubble-text", "na-glyph"], "");
         plugin_icon.set_visible(false);
         left_box.append(&plugin_icon);
-        let notice_icon = label(&["na-bubble-text", "na-glyph"], super::notices::BELL);
+        let notice_icon =
+            super::decorative_label(&["na-bubble-text", "na-glyph"], super::notices::BELL);
         notice_icon.set_visible(false);
         left_box.append(&notice_icon);
 
@@ -191,7 +192,7 @@ impl PillUi {
         let notice_badge = hbox(4);
         notice_badge.add_css_class("na-notice-badge");
         notice_badge.set_valign(gtk4::Align::Center);
-        let notice_badge_icon = label(&["na-glyph"], super::notices::BELL);
+        let notice_badge_icon = super::decorative_label(&["na-glyph"], super::notices::BELL);
         let notice_badge_count = label(&["na-pill-count"], "0");
         notice_badge.append(&notice_badge_icon);
         notice_badge.append(&notice_badge_count);
@@ -439,6 +440,14 @@ impl PillUi {
         super::set_label_text(&self.notice_count, &notice_label);
         super::set_label_text(&self.notice_badge_icon, bell);
         super::set_label_text(&self.notice_badge_count, &notice_label);
+        let notice_desc = match (notice_n, dnd) {
+            (1, true) => "1 notification, do not disturb".to_string(),
+            (1, false) => "1 notification".to_string(),
+            (n, true) => format!("{n} notifications, do not disturb"),
+            (n, false) => format!("{n} notifications"),
+        };
+        super::describe(&self.notice_count, &notice_desc);
+        super::describe(&self.notice_badge, &notice_desc);
         self.notice_icon.set_visible(mood == Mood::Notices);
         self.notice_count.set_visible(mood == Mood::Notices);
         self.notice_badge
@@ -452,6 +461,12 @@ impl PillUi {
                     h.text.clone()
                 };
                 self.plugin_text.set_text(&text);
+                let plugin_desc = match h.more {
+                    0 => h.text.clone(),
+                    1 => format!("{}, and 1 more activity", h.text),
+                    n => format!("{}, and {n} more activities", h.text),
+                };
+                super::describe(&self.plugin_text, &plugin_desc);
             }
         }
 

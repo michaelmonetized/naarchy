@@ -476,10 +476,12 @@ pub fn run(
         });
     }
 
-    // Do-not-disturb follows Omarchy's shell (notifications.json `dnd`).
-    {
+    // Do-not-disturb follows Omarchy's shell (`notifications/quiet.json`, with
+    // legacy `notifications.json` fallback). Only install the 2s poll timer
+    // when notifications are enabled (notifd itself requires restart to enable).
+    if a.shared.cfg.borrow().features.notifications {
         let a4 = a.clone();
-        let dnd_cache = RefCell::new(notices::DndPollCache::default());
+        let dnd_cache = RefCell::new(notices::DndPollCache::new());
         let poll = move || {
             if !a4.shared.cfg.borrow().features.notifications || a4.dnd_writer.borrow().is_pending()
             {
@@ -757,6 +759,23 @@ fn handle_event(app: &Rc<App>, ev: Event) {
                 app.peek.borrow_mut().hide();
             }
             refresh_notices(app);
+            // User-triggered DND toggles (`naarchy notifications dnd`) give
+            // transient feedback even when the inbox has zero waiting notices.
+            app.huds.borrow_mut().show(
+                "custom",
+                None,
+                None,
+                Some(if on {
+                    notices::BELL_OFF.into()
+                } else {
+                    notices::BELL.into()
+                }),
+                Some(if on {
+                    "Do not disturb on".into()
+                } else {
+                    "Do not disturb off".into()
+                }),
+            );
         }
         Event::ConfigChanged(cfg) => {
             if !cfg.behavior.hide_fullscreen {

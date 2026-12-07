@@ -5,6 +5,7 @@ use crate::config::Config;
 /// shelf gradient) so colors and font live in one place.
 #[derive(Clone, Debug)]
 pub struct Palette {
+    pub dark: bool,
     // hex strings, e.g. "#89b4fa"
     pub accent: String,
     pub bg: String,
@@ -18,6 +19,18 @@ pub struct Palette {
 const DEFAULT_ACCENT: &str = "#7aa2f7";
 const DEFAULT_ICON_FONT: &str = "JetBrainsMono Nerd Font";
 
+fn sanitize_font_family(font: &str) -> Option<String> {
+    let f = font.trim();
+    if f.is_empty()
+        || f.len() > 128
+        || f.chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\\' | ';' | '{' | '}'))
+    {
+        return None;
+    }
+    Some(f.to_string())
+}
+
 fn hex_or_base(
     cfg_opt: &Option<String>,
     omarchy: Option<String>,
@@ -27,12 +40,14 @@ fn hex_or_base(
 ) -> String {
     if let Some(v) = cfg_opt {
         let v = v.trim();
-        if v.starts_with('#') && hex_triple(v).is_some() {
+        if crate::util::is_strict_hex_rgb(v) {
             return v.to_string();
         }
     }
     if let Some(v) = omarchy {
-        return v;
+        if crate::util::is_strict_hex_rgb(&v) {
+            return v;
+        }
     }
     if dark {
         base_dark.to_string()
@@ -41,28 +56,35 @@ fn hex_or_base(
     }
 }
 
-/// Resolve colors for the current config. `dark` respected, but the omarchy
-/// theme's own `mode` wins when the config theme is "auto".
-pub fn resolve(cfg: &Config, dark: bool) -> Palette {
+/// Pure palette resolver using an already-loaded optional Omarchy palette and
+/// optional icon font (avoids disk/env I/O in tests and deduplicated restyles).
+pub(crate) fn resolve_with(
+    cfg: &Config,
+    dark: bool,
+    om: Option<&crate::omarchy::OmarchyPalette>,
+    omarchy_font: Option<String>,
+) -> Palette {
     let a = &cfg.appearance;
-    let om = if a.omarchy {
-        crate::omarchy::palette()
-    } else {
-        None
-    };
     let theme_dark = match a.theme.as_str() {
         "dark" => true,
         "light" => false,
-        _ => om.as_ref().map(|p| p.mode != "light").unwrap_or(dark),
+        _ => om.map(|p| p.mode != "light").unwrap_or(dark),
     };
     // An explicit light/dark choice must work even when the desktop currently
     // uses the opposite mode. Keep its accent, but use matching surface colors.
-    let surface_palette = om.as_ref().filter(|p| (p.mode != "light") == theme_dark);
+    let surface_palette = om.filter(|p| (p.mode != "light") == theme_dark);
 
     let accent = a
         .accent
-        .clone()
-        .or_else(|| om.as_ref().map(|p| p.accent.clone()))
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| crate::util::is_strict_hex_rgb(s))
+        .map(str::to_string)
+        .or_else(|| {
+            om.map(|p| p.accent.as_str())
+                .filter(|s| crate::util::is_strict_hex_rgb(s))
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| DEFAULT_ACCENT.into());
     let bg = hex_or_base(
         &a.bg,
@@ -72,7 +94,9 @@ pub fn resolve(cfg: &Config, dark: bool) -> Palette {
         theme_dark,
     );
     let bg2 = surface_palette
-        .map(|p| p.dark_background.clone())
+        .map(|p| p.dark_background.as_str())
+        .filter(|s| crate::util::is_strict_hex_rgb(s))
+        .map(str::to_string)
         .unwrap_or_else(|| if theme_dark { "#131318" } else { "#ffffff" }.into());
     let fg = hex_or_base(
         &a.fg,
@@ -83,13 +107,15 @@ pub fn resolve(cfg: &Config, dark: bool) -> Palette {
     );
     let icon_font = a
         .icon_font
-        .clone()
-        .or_else(crate::omarchy::icon_font)
+        .as_deref()
+        .and_then(sanitize_font_family)
+        .or_else(|| omarchy_font.as_deref().and_then(sanitize_font_family))
         .unwrap_or_else(|| DEFAULT_ICON_FONT.into());
 
     let accent_rgb = hex_triple(&accent).unwrap_or((0x7a, 0xa2, 0xf7));
 
     Palette {
+        dark: theme_dark,
         accent,
         bg,
         bg2,
@@ -99,12 +125,33 @@ pub fn resolve(cfg: &Config, dark: bool) -> Palette {
     }
 }
 
+/// Resolve colors for the current config. `dark` respected, but the omarchy
+/// theme's own `mode` wins when the config theme is "auto".
+pub fn resolve(cfg: &Config, dark: bool) -> Palette {
+    let om = if cfg.appearance.omarchy {
+        crate::omarchy::palette()
+    } else {
+        None
+    };
+    let font = if cfg.appearance.icon_font.is_none() {
+        crate::omarchy::icon_font()
+    } else {
+        None
+    };
+    resolve_with(cfg, dark, om.as_ref(), font)
+}
+
 /// Convenience for cairo callers that only need the accent.
 #[allow(dead_code)]
 pub fn accent_hex(cfg: &Config) -> String {
     let a = &cfg.appearance;
-    if let Some(v) = &a.accent {
-        return v.clone();
+    if let Some(v) = a
+        .accent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| crate::util::is_strict_hex_rgb(s))
+    {
+        return v.to_string();
     }
     if a.omarchy {
         if let Some(p) = crate::omarchy::palette() {
@@ -115,10 +162,10 @@ pub fn accent_hex(cfg: &Config) -> String {
 }
 
 pub fn hex_triple(s: &str) -> Option<(u8, u8, u8)> {
-    let h = s.trim().trim_start_matches('#');
-    if h.len() != 6 || !h.is_ascii() {
+    if !crate::util::is_strict_hex_rgb(s) {
         return None;
     }
+    let h = &s[1..];
     Some((
         u8::from_str_radix(&h[0..2], 16).ok()?,
         u8::from_str_radix(&h[2..4], 16).ok()?,
@@ -126,33 +173,124 @@ pub fn hex_triple(s: &str) -> Option<(u8, u8, u8)> {
     ))
 }
 
+fn srgb_linear(c: u8) -> f64 {
+    let v = (c as f64) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub(crate) fn relative_luminance((r, g, b): (u8, u8, u8)) -> f64 {
+    0.2126 * srgb_linear(r) + 0.7152 * srgb_linear(g) + 0.0722 * srgb_linear(b)
+}
+
+pub(crate) fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn blend_rgb(fg: (u8, u8, u8), bg: (u8, u8, u8), alpha: f64) -> (u8, u8, u8) {
+    let mix = |f: u8, b: u8| -> u8 {
+        ((f as f64) * alpha + (b as f64) * (1.0 - alpha))
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    (mix(fg.0, bg.0), mix(fg.1, bg.1), mix(fg.2, bg.2))
+}
+
+/// Minimum alpha in `[floor, 1.0]` so `rgba(fg, alpha)` meets `target` contrast
+/// against both primary (`bg`) and secondary (`bg2`) surfaces.
+fn alpha_for_contrast(
+    fg: (u8, u8, u8),
+    bg: (u8, u8, u8),
+    bg2: (u8, u8, u8),
+    floor: f64,
+    target: f64,
+) -> f64 {
+    let mut step = (floor * 100.0).ceil() as u32;
+    while step < 100 {
+        let a = (step as f64) / 100.0;
+        if contrast_ratio(blend_rgb(fg, bg, a), bg) >= target
+            && contrast_ratio(blend_rgb(fg, bg2, a), bg2) >= target
+        {
+            return a;
+        }
+        step += 2;
+    }
+    1.0
+}
+
+pub(crate) fn on_accent_hex(accent: (u8, u8, u8)) -> &'static str {
+    let white = contrast_ratio((0xff, 0xff, 0xff), accent);
+    let dark = contrast_ratio((0x0d, 0x0e, 0x12), accent);
+    if white >= dark {
+        "#ffffff"
+    } else {
+        "#0d0e12"
+    }
+}
+
 fn hex_rgb(s: &str) -> String {
     let (r, g, b) = hex_triple(s).unwrap_or((0x7a, 0xa2, 0xf7));
     format!("{r}, {g}, {b}")
 }
 
-/// Build the full application CSS from config. Recomputed on config reload
-/// and dark/light scheme flips.
-pub fn build_css(cfg: &Config, dark: bool) -> String {
+/// Build the full application CSS from an already-resolved [`Palette`].
+pub fn build_css_for(cfg: &Config, pal: &Palette) -> String {
     let a = &cfg.appearance;
-    let pal = resolve(cfg, dark);
 
     let alpha = a.opacity.clamp(0.3, 1.0);
+    let bg_triple = hex_triple(&pal.bg).unwrap_or((0x0a, 0x0a, 0x0f));
+    let bg2_triple = hex_triple(&pal.bg2).unwrap_or(bg_triple);
+    let fg_triple = hex_triple(&pal.fg).unwrap_or((0xee, 0xf0, 0xf6));
+
     let bg_rgb = hex_rgb(&pal.bg);
     let bg = format!("rgba({bg_rgb}, {alpha})");
     let bg2 = &pal.bg2;
     let fg = &pal.fg;
     let fg_rgb = hex_rgb(&pal.fg);
-    let fg_dim = format!("rgba({fg_rgb}, 0.72)");
-    let fg_mute = format!("rgba({fg_rgb}, 0.52)");
+    let dim_alpha = alpha_for_contrast(fg_triple, bg_triple, bg2_triple, 0.72, 4.5);
+    let mute_alpha = alpha_for_contrast(fg_triple, bg_triple, bg2_triple, 0.56, 4.5);
+    let fg_dim = format!("rgba({fg_rgb}, {dim_alpha:.2})");
+    let fg_mute = format!("rgba({fg_rgb}, {mute_alpha:.2})");
     let glass = format!("rgba({fg_rgb}, 0.06)");
     let glass_2 = format!("rgba({fg_rgb}, 0.09)");
     let glass_3 = format!("rgba({fg_rgb}, 0.14)");
-    let border = format!("rgba({fg_rgb}, 0.10)");
+    let border = format!("rgba({fg_rgb}, 0.14)");
     let hover = format!("rgba({fg_rgb}, 0.08)");
     let shadow = "0 12px 40px rgba(0,0,0,0.45), 0 2px 8px rgba(0,0,0,0.25)".to_string();
     let accent = &pal.accent;
     let accent_rgb = hex_rgb(&pal.accent);
+    let on_accent = on_accent_hex(pal.accent_rgb);
+    let focus_color = if contrast_ratio(pal.accent_rgb, bg_triple) >= 3.0
+        && contrast_ratio(pal.accent_rgb, bg2_triple) >= 3.0
+    {
+        pal.accent.as_str()
+    } else {
+        pal.fg.as_str()
+    };
+    let accent_text = if contrast_ratio(pal.accent_rgb, bg_triple) >= 4.5
+        && contrast_ratio(pal.accent_rgb, bg2_triple) >= 4.5
+    {
+        pal.accent.as_str()
+    } else {
+        pal.fg.as_str()
+    };
+    let tabbar_bg = if pal.dark {
+        "rgba(0,0,0,0.5)".to_string()
+    } else {
+        format!("rgba({fg_rgb}, 0.08)")
+    };
+    let play_bg = if pal.dark {
+        "rgba(255,255,255,0.92)"
+    } else {
+        pal.fg.as_str()
+    };
+    let play_fg = if pal.dark { "#111118" } else { pal.bg.as_str() };
     let icon_font = &pal.icon_font;
     let ease = "cubic-bezier(0.22, 1, 0.36, 1)";
 
@@ -228,13 +366,13 @@ picture {{
   font-weight: 600;
   letter-spacing: 0.3px;
 }}
-.na-chip.accent {{ background-color: {accent}; color: #0b0c10; font-weight: 700; }}
+.na-chip.accent {{ background-color: {accent}; color: {on_accent}; font-weight: 700; }}
 
 .na-dock {{
   padding: 6px 8px;
   border-radius: 999px;
   background-color: {bg2};
-  border: 1px solid rgba(255,255,255,0.10);
+  border: 1px solid {border};
   box-shadow: 0 10px 28px rgba(0,0,0,0.38), inset 0 1px 0 rgba(255,255,255,0.08);
 }}
 .na-dock-btn {{
@@ -251,7 +389,7 @@ picture {{
 .na-dock-btn:checked {{
   background-color: rgba({accent_rgb},0.20);
 }}
-.na-dock-btn:checked .na-dock-glyph {{ color: {accent}; }}
+.na-dock-btn:checked .na-dock-glyph {{ color: {focus_color}; }}
 .na-dock-glyph {{
   font-family: "{icon_font}";
   font-size: 16px;
@@ -320,7 +458,7 @@ window.naarchy box.na-drop-veil {{
 .na-tabbar {{
   padding: 4px;
   border-radius: 999px;
-  background-color: rgba(0,0,0,0.5);
+  background-color: {tabbar_bg};
 }}
 .na-tab {{
   padding: 5px 14px;
@@ -331,7 +469,7 @@ window.naarchy box.na-drop-veil {{
   transition: background-color 160ms {ease}, color 160ms {ease};
 }}
 .na-tab:hover {{ background-color: {hover}; color: {fg}; }}
-.na-tab.active {{ background-color: {accent}; color: #0d0e12; }}
+.na-tab.active {{ background-color: {accent}; color: {on_accent}; }}
 
 .na-panel-pad {{ padding: 8px 6px 4px 6px; }}
 .na-page-head {{ margin-bottom: 8px; }}
@@ -340,21 +478,22 @@ window.naarchy.na-preferences {{ background-color: {bg2}; }}
 .na-preferences switch {{ background-color: {glass_3}; border-radius: 999px; }}
 .na-preferences switch:checked {{ background-color: {accent}; }}
 .na-preferences switch slider {{ background-color: {fg}; border-radius: 999px; }}
+.na-preferences switch:checked slider {{ background-color: {on_accent}; }}
 .na-preferences dropdown button, .na-preferences spinbutton {{ background-color: {glass}; color: {fg}; border-radius: 10px; border: 1px solid {border}; padding: 4px 8px; }}
 textview.na-entry text {{ color: {fg}; background-color: transparent; }}
 .na-page-title {{ font-size: 22px; font-weight: 800; letter-spacing: -0.6px; color: {fg}; }}
 .na-page-subtitle {{ font-size: 12px; color: {fg_dim}; }}
 .na-widget-heading {{ font-size: 11px; font-weight: 700; letter-spacing: 0.5px; color: {fg_dim}; }}
 .na-empty-state {{ padding: 24px 16px; border-radius: 22px; background-color: {glass}; border: 1px dashed {border}; }}
-.na-empty-icon {{ font-family: "{icon_font}"; font-size: 30px; color: {accent}; margin-bottom: 6px; }}
+.na-empty-icon {{ font-family: "{icon_font}"; font-size: 30px; color: {focus_color}; margin-bottom: 6px; }}
 .na-empty-title {{ font-size: 17px; font-weight: 700; color: {fg}; }}
 .na-empty-detail {{ font-size: 12px; color: {fg_dim}; }}
-.na-feedback {{ font-size: 11px; color: {accent}; }}
+.na-feedback {{ font-size: 11px; color: {accent_text}; }}
 .na-dock-label {{ font-size: 11px; font-weight: 600; color: {fg_dim}; }}
 .na-widget-description {{ font-size: 11px; color: {fg_dim}; }}
 button:disabled {{ opacity: 0.42; }}
-button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus-within, textview:focus-visible, row:focus-visible, flowboxchild:focus-visible, drawingarea:focus-visible {{
-  outline: 2px solid {accent};
+button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus-within, textview:focus-visible, row:focus-visible, flowboxchild:focus-visible, drawingarea:focus-visible, .na-notice:focus-visible {{
+  outline: 2px solid {focus_color};
   outline-offset: 3px;
 }}
 .na-clip-row:focus-visible {{ background-color: {glass_2}; }}
@@ -375,12 +514,12 @@ button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus
 }}
 .na-media-art--small {{
   border-radius: 8px;
-  background-color: #2a2a2c;
+  background-color: {glass_2};
   box-shadow: none;
 }}
 .na-media-art--chip {{
   border-radius: 8px;
-  background-color: #2a2a2c;
+  background-color: {glass_2};
   box-shadow: none;
   min-width: 32px;
   min-height: 32px;
@@ -408,20 +547,20 @@ button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.5px;
-  color: rgba(255,255,255,0.45);
+  color: {fg_mute};
 }}
 .na-media-btn {{
   min-width: 32px;
   min-height: 32px;
   padding: 0;
   border-radius: 999px;
-  background-color: rgba(255,255,255,0.10);
-  color: #ffffff;
+  background-color: {glass_2};
+  color: {fg};
 }}
-.na-media-btn:hover {{ background-color: rgba(255,255,255,0.16); }}
+.na-media-btn:hover {{ background-color: {glass_3}; }}
 .na-media-play {{
-  background-color: #ffffff;
-  color: #1a1a1c;
+  background-color: {play_bg};
+  color: {play_fg};
 }}
 .na-btn {{
   color: {fg};
@@ -444,16 +583,16 @@ button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus
   background-color: transparent;
 }}
 .na-btn.na-media-launch:hover {{
-  background-color: rgba(255,255,255,0.10);
+  background-color: {glass_2};
 }}
 .na-btn.play {{
-  background-color: rgba(255,255,255,0.92);
-  color: #111118;
+  background-color: {play_bg};
+  color: {play_fg};
   min-width: 44px;
   min-height: 44px;
   font-weight: 700;
 }}
-.na-btn.play:hover {{ background-color: #ffffff; }}
+.na-btn.play:hover {{ background-color: {accent}; color: {on_accent}; }}
 .na-btn.ghost {{
   background-color: {glass};
   color: {fg};
@@ -528,7 +667,7 @@ button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus
 .na-cal-day.other {{ color: {fg_mute}; }}
 .na-cal-day.today {{
   background-color: {accent};
-  color: #0d0e12;
+  color: {on_accent};
   font-weight: 800;
 }}
 .na-cal-wd {{
@@ -597,10 +736,11 @@ button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus
   font-weight: 700;
   letter-spacing: 0.2px;
   background-color: {accent};
-  color: #0d0e12;
+  color: {on_accent};
 }}
 .na-timer-start:hover {{
-  background-color: #ffffff;
+  background-color: {fg};
+  color: {bg};
 }}
 .na-timer-hms {{
   font-size: 26px;
@@ -651,7 +791,7 @@ button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus
   color: {fg};
   transition: background-color 140ms {ease};
 }}
-.na-banner-action:hover {{ background-color: {accent}; color: #0d0e12; }}
+.na-banner-action:hover {{ background-color: {accent}; color: {on_accent}; }}
 
 .na-notice {{
   background-color: rgba(8,8,12,0.88);
@@ -679,14 +819,15 @@ button:focus-visible, entry:focus-within, switch:focus-visible, spinbutton:focus
   opacity: 0;
   transition: opacity 180ms {ease};
 }}
-.na-scroll:hover > scrollbar {{ opacity: 1; }}
+.na-scroll:hover > scrollbar,
+.na-scroll:focus-within > scrollbar {{ opacity: 1; }}
 .na-scroll > scrollbar > range > trough {{
   background-color: transparent;
   min-width: 5px;
 }}
 .na-scroll > scrollbar > range > trough > slider {{
   border-radius: 4px;
-  background-color: rgba(255,255,255,0.18);
+  background-color: rgba({fg_rgb}, 0.36);
   min-width: 5px;
   min-height: 24px;
 }}
@@ -722,8 +863,15 @@ popover.na-pop button:hover {{ background-color: {hover}; }}
         fg = fg,
         fg_dim = fg_dim,
         fg_mute = fg_mute,
+        fg_rgb = fg_rgb,
         accent = accent,
         accent_rgb = accent_rgb,
+        on_accent = on_accent,
+        focus_color = focus_color,
+        accent_text = accent_text,
+        tabbar_bg = tabbar_bg,
+        play_bg = play_bg,
+        play_fg = play_fg,
         bg = bg,
         bg2 = bg2,
         border = border,
@@ -735,4 +883,135 @@ popover.na-pop button:hover {{ background-color: {hover}; }}
         icon_font = icon_font,
         ease = ease,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::omarchy::OmarchyPalette;
+
+    fn stock_light_palettes() -> Vec<(&'static str, OmarchyPalette)> {
+        vec![
+            (
+                "catppuccin-latte",
+                OmarchyPalette {
+                    mode: "light".into(),
+                    accent: "#1e66f5".into(),
+                    background: "#eff1f5".into(),
+                    dark_background: "#e3e4e8".into(),
+                    foreground: "#4c4f69".into(),
+                },
+            ),
+            (
+                "flexoki-light",
+                OmarchyPalette {
+                    mode: "light".into(),
+                    accent: "#205EA6".into(),
+                    background: "#FFFCF0".into(),
+                    dark_background: "#f2efe4".into(),
+                    foreground: "#100F0F".into(),
+                },
+            ),
+            (
+                "lupine",
+                OmarchyPalette {
+                    mode: "light".into(),
+                    accent: "#3264eb".into(),
+                    background: "#fafafa".into(),
+                    dark_background: "#ececec".into(),
+                    foreground: "#212121".into(),
+                },
+            ),
+            (
+                "rose-pine",
+                OmarchyPalette {
+                    mode: "light".into(),
+                    accent: "#56949f".into(),
+                    background: "#faf4ed".into(),
+                    dark_background: "#ede7e1".into(),
+                    foreground: "#575279".into(),
+                },
+            ),
+            (
+                "white",
+                OmarchyPalette {
+                    mode: "light".into(),
+                    accent: "#6e6e6e".into(),
+                    background: "#ffffff".into(),
+                    dark_background: "#f2f2f2".into(),
+                    foreground: "#171717".into(),
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn hex_triple_rejects_non_strict_strings() {
+        assert_eq!(hex_triple("#89b4fa"), Some((0x89, 0xb4, 0xfa)));
+        assert_eq!(hex_triple("#205EA6"), Some((0x20, 0x5e, 0xa6)));
+        assert_eq!(hex_triple("##89b4fa"), None);
+        assert_eq!(hex_triple("#+1+2+3"), None);
+        assert_eq!(hex_triple("89b4fa"), None);
+        assert_eq!(hex_triple("#89b4fa "), None);
+    }
+
+    #[test]
+    fn stock_light_themes_meet_wcag_aa_contrast_and_sanitize_css_inputs() {
+        let mut cfg = Config::default();
+        cfg.appearance.omarchy = true;
+        cfg.appearance.theme = "auto".into();
+
+        for (name, om) in stock_light_palettes() {
+            let pal = resolve_with(&cfg, true, Some(&om), None);
+            assert!(!pal.dark, "{name}");
+            let on = hex_triple(on_accent_hex(pal.accent_rgb)).unwrap();
+            let ratio = contrast_ratio(on, pal.accent_rgb);
+            assert!(ratio >= 4.5, "{name}: on_accent contrast {ratio:.2} < 4.5");
+
+            let fg = hex_triple(&pal.fg).unwrap();
+            let bg = hex_triple(&pal.bg).unwrap();
+            let bg2 = hex_triple(&pal.bg2).unwrap();
+            let dim_a = alpha_for_contrast(fg, bg, bg2, 0.72, 4.5);
+            let mute_a = alpha_for_contrast(fg, bg, bg2, 0.56, 4.5);
+            assert!(
+                contrast_ratio(blend_rgb(fg, bg, dim_a), bg) >= 4.5
+                    && contrast_ratio(blend_rgb(fg, bg2, dim_a), bg2) >= 4.5,
+                "{name}: fg_dim contrast < 4.5"
+            );
+            assert!(
+                contrast_ratio(blend_rgb(fg, bg, mute_a), bg) >= 4.5
+                    && contrast_ratio(blend_rgb(fg, bg2, mute_a), bg2) >= 4.5,
+                "{name}: fg_mute contrast < 4.5"
+            );
+
+            let css = build_css_for(&cfg, &pal);
+            assert!(css.contains(".na-preferences switch:checked slider"));
+            assert!(css.contains(".na-scroll:focus-within > scrollbar"));
+            assert!(!css.contains("background-color: #ffffff;\n}}"));
+        }
+
+        // CSS injection in config accent or icon_font is rejected cleanly.
+        let mut bad_cfg = Config::default();
+        bad_cfg.appearance.omarchy = false;
+        bad_cfg.appearance.accent = Some("#112233; } @import url(x);".into());
+        bad_cfg.appearance.icon_font = Some("Bad\"; } body { color: red".into());
+        let pal = resolve_with(&bad_cfg, true, None, Some("Also;Bad".into()));
+        assert_eq!(pal.accent, DEFAULT_ACCENT);
+        assert_eq!(pal.icon_font, DEFAULT_ICON_FONT);
+
+        // Dark accent with explicit light override falls back to fg for focus ring >= 3:1.
+        let dark_om = OmarchyPalette {
+            mode: "dark".into(),
+            accent: "#82FB9C".into(),
+            background: "#0B0C16".into(),
+            dark_background: "#080910".into(),
+            foreground: "#ddf7ff".into(),
+        };
+        let mut light_override = Config::default();
+        light_override.appearance.theme = "light".into();
+        let pal = resolve_with(&light_override, true, Some(&dark_om), None);
+        assert!(!pal.dark);
+        let css = build_css_for(&light_override, &pal);
+        assert!(css.contains(&format!("outline: 2px solid {};", pal.fg)));
+    }
 }

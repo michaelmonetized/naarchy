@@ -179,7 +179,8 @@ pub struct Shared {
 impl Shared {
     pub fn new(cfg: Config) -> Rc<Self> {
         let dark = true;
-        let palette = crate::theme::resolve(&cfg, dark);
+        // Skip Omarchy disk reads here; app::run() calls restyle() immediately.
+        let palette = crate::theme::resolve_with(&cfg, dark, None, None);
         Rc::new(Self {
             cfg: RefCell::new(cfg),
             dark: Cell::new(dark),
@@ -210,8 +211,8 @@ impl Shared {
         let css = {
             let cfg = self.cfg.borrow();
             let pal = crate::theme::resolve(&cfg, self.dark.get());
+            let mut css = crate::theme::build_css_for(&cfg, &pal);
             *self.cached_palette.borrow_mut() = pal;
-            let mut css = crate::theme::build_css(&cfg, self.dark.get());
             let reduced = cfg.appearance.reduce_motion
                 || gtk4::Settings::default().is_some_and(|s| !s.is_gtk_enable_animations());
             if reduced {
@@ -264,6 +265,17 @@ pub(crate) fn vbox(spacing: i32) -> gtk4::Box {
 }
 pub(crate) fn hbox(spacing: i32) -> gtk4::Box {
     gtk4::Box::new(Orientation::Horizontal, spacing)
+}
+
+pub(crate) fn decorative_label(classes: &[&str], text: &str) -> gtk4::Label {
+    let l = gtk4::Label::builder()
+        .label(text)
+        .accessible_role(gtk4::AccessibleRole::Presentation)
+        .build();
+    if !classes.is_empty() {
+        l.set_css_classes(classes);
+    }
+    l
 }
 
 pub(crate) fn label(classes: &[&str], text: &str) -> gtk4::Label {

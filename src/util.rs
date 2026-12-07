@@ -20,6 +20,87 @@ pub(crate) const O_NOFOLLOW: i32 = 0x8000;
 )))]
 pub(crate) const O_NOFOLLOW: i32 = 0x20000;
 
+/// Linux `O_NONBLOCK` open flag (`0o4000` on x86_64, aarch64, and asm-generic Linux targets).
+pub(crate) const O_NONBLOCK: i32 = 0o4000;
+
+/// Strict six-digit `#RRGGBB` color check (exact 7 ASCII bytes, no whitespace or signs).
+pub(crate) fn is_strict_hex_rgb(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Limit untrusted reads without ever returning truncated content.
+pub(crate) fn read_limited(reader: impl std::io::Read, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "content exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Open a regular file non-blockingly and read up to `limit` bytes, returning
+/// both the bytes and the opened file descriptor's `fstat` metadata.
+pub(crate) fn read_file_limited_with_meta(
+    path: &Path,
+    limit: usize,
+    follow_symlinks: bool,
+) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut flags = O_NONBLOCK;
+    if !follow_symlinks {
+        flags |= O_NOFOLLOW;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > limit as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "content exceeds size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(limit));
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "content exceeds size limit",
+        ));
+    }
+    Ok((bytes, meta))
+}
+
+/// Open a regular file non-blockingly and read up to `limit` bytes.
+pub(crate) fn read_file_limited(
+    path: &Path,
+    limit: usize,
+    follow_symlinks: bool,
+) -> std::io::Result<Vec<u8>> {
+    read_file_limited_with_meta(path, limit, follow_symlinks).map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn now_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
 /// Replace a private state file without exposing partial contents to readers.
 pub fn atomic_write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -41,19 +122,40 @@ pub fn atomic_write_private(path: &std::path::Path, data: &[u8]) -> std::io::Res
             "state path has no filename",
         )
     })?;
-    let mut tmp_name = name.to_os_string();
-    tmp_name.push(format!(
-        ".{}.{}.tmp",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let tmp = parent.join(tmp_name);
+    let (tmp, mut file) = {
+        let mut created = None;
+        for _ in 0..32 {
+            let mut tmp_name = name.to_os_string();
+            tmp_name.push(format!(
+                ".{}.{}.{}.tmp",
+                now_nanos(),
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let candidate = parent.join(tmp_name);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(O_NOFOLLOW)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        created.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate temporary state file",
+            )
+        })?
+    };
     let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
         file.write_all(data)?;
         file.sync_all()?;
         std::fs::rename(&tmp, path)?;
@@ -83,6 +185,33 @@ pub fn valid_blob_ref(value: &str) -> bool {
     matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none()
 }
 
+pub(crate) fn config_home_from(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = abs_path_from(xdg_config_home) {
+        return Some(dir);
+    }
+    abs_path_from(home).map(|h| h.join(".config"))
+}
+
+pub(crate) fn data_home_from(
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = abs_path_from(xdg_data_home) {
+        return Some(dir);
+    }
+    abs_path_from(home).map(|h| h.join(".local/share"))
+}
+
+pub(crate) fn config_home() -> Option<PathBuf> {
+    config_home_from(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
 pub fn data_dir() -> PathBuf {
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
@@ -109,10 +238,6 @@ pub(crate) fn abs_path_from(value: Option<&OsStr>) -> Option<PathBuf> {
     let value = value.filter(|v| !v.is_empty())?;
     let path = PathBuf::from(value);
     path.is_absolute().then_some(path)
-}
-
-pub(crate) fn abs_env_path(name: &str) -> Option<PathBuf> {
-    abs_path_from(std::env::var_os(name).as_deref())
 }
 
 pub(crate) fn runtime_dir_from(xdg_runtime_dir: Option<&OsStr>, uid: u32) -> PathBuf {
@@ -549,6 +674,47 @@ mod tests {
         assert!(
             resolve_editor_command(&cfg, None, None, None, None, None, Some(OsStr::new("")))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn strict_hex_rgb_rejects_malformed_and_extra_hashes() {
+        assert!(is_strict_hex_rgb("#89b4fa"));
+        assert!(is_strict_hex_rgb("#205EA6"));
+        assert!(is_strict_hex_rgb("#000000"));
+        for bad in [
+            "",
+            "89b4fa",
+            "#fff",
+            "##89b4fa",
+            "#+1+2+3",
+            "#89b4fa ",
+            " #89b4fa",
+            "#89b4faff",
+            "#gggggg",
+            "#89b4fa; color: red",
+        ] {
+            assert!(!is_strict_hex_rgb(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn read_file_limited_enforces_size_cap_and_nofollow() {
+        let s = Sandbox::new("naarchy-read-lim");
+        let file = s.0.join("data.txt");
+        std::fs::write(&file, b"abcd").unwrap();
+        assert_eq!(read_file_limited(&file, 4, false).unwrap(), b"abcd");
+        assert_eq!(
+            read_file_limited(&file, 3, false).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let link = s.0.join("link.txt");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(read_file_limited(&link, 16, false).is_err());
+        assert_eq!(read_file_limited(&link, 16, true).unwrap(), b"abcd");
+        assert_eq!(
+            read_file_limited(&s.0, 16, true).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
         );
     }
 }

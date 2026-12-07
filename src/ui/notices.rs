@@ -15,7 +15,8 @@
 //! There is no close button.
 //!
 //! Do-not-disturb is on when Omarchy's shell says so
-//! (`~/.local/state/omarchy/notifications.json`, `"dnd": true`, toggled by
+//! (`$XDG_STATE_HOME/omarchy/notifications/quiet.json`, `"dnd": true`, with
+//! legacy `$XDG_STATE_HOME/omarchy/notifications.json` fallback, toggled by
 //! `omarchy-toggle-notification-silencing`) or while any client holds a
 //! freedesktop notification inhibition (`Inhibit`/`UnInhibit`). Like Omarchy,
 //! `omarchy-action` notifications and critical `notify-send` ones still pop.
@@ -161,79 +162,246 @@ pub fn peek_ms(b: &Banner) -> Option<u64> {
     }
 }
 
-/// Parse Omarchy's notifications.json; None when absent or unreadable.
+const MAX_DND_FILE_BYTES: usize = 256 * 1024;
+
+#[derive(serde::Deserialize)]
+struct DndOnly {
+    #[serde(default)]
+    dnd: Option<bool>,
+}
+
+/// Parse Omarchy's `quiet.json` / `notifications.json`; None when absent or unreadable.
 pub fn parse_omarchy_dnd(raw: &str) -> Option<bool> {
-    serde_json::from_str::<serde_json::Value>(raw)
-        .ok()?
-        .get("dnd")?
-        .as_bool()
+    serde_json::from_str::<DndOnly>(raw).ok()?.dnd
 }
 
-fn omarchy_state_path() -> Option<std::path::PathBuf> {
-    crate::omarchy::state_root().map(|dir| dir.join("notifications.json"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DndFormat {
+    Quiet,
+    Legacy,
 }
 
-/// Stat-cached reader for Omarchy's `notifications.json` `dnd` flag.
-/// Strictly read-only: never modifies or backs up files on read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DndStamp {
+    path: std::path::PathBuf,
+    dev: u64,
+    ino: u64,
+    mtime: std::time::SystemTime,
+    len: u64,
+    mode: u32,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl DndStamp {
+    fn from_meta(path: &std::path::Path, meta: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.modified().ok()?,
+            len: meta.len(),
+            mode: meta.mode(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+}
+
+/// Validate `<state_root>` (`~/.local/state/omarchy`): Ok(true) if valid existing dir,
+/// Ok(false) if missing, Err on symlink / non-dir / wrong owner / group-or-world writable.
+fn check_state_root(state_root: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(state_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "omarchy state root is not a real directory",
+                ));
+            }
+            if meta.uid() != crate::util::current_uid() || meta.mode() & 0o022 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "omarchy state root has unsafe ownership or permissions",
+                ));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Validate `<state_root>/notifications` BEFORE inspecting `quiet.json`.
+/// Never silently `chmod`s a group/world-writable directory; on write strips
+/// only group/other bits (`mode & 0o700`) so read-only `0o500` dirs stay read-only.
+fn check_notifications_dir(
+    notif_dir: &std::path::Path,
+    tighten_for_write: bool,
+) -> std::io::Result<bool> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    match std::fs::symlink_metadata(notif_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "omarchy notifications path is not a real directory",
+                ));
+            }
+            if meta.uid() != crate::util::current_uid() || meta.mode() & 0o022 != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "omarchy notifications directory has unsafe ownership or permissions",
+                ));
+            }
+            if tighten_for_write && meta.mode() & 0o077 != 0 {
+                let strict = meta.mode() & 0o700;
+                std::fs::set_permissions(notif_dir, std::fs::Permissions::from_mode(strict))?;
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Stat-cached reader for Omarchy's `notifications/quiet.json` (with legacy
+/// `notifications.json` fallback) `dnd` flag. Strictly read-only.
 #[derive(Default)]
 pub struct DndPollCache {
-    stamp: Option<(std::time::SystemTime, u64, u64)>,
+    state_root: Option<std::path::PathBuf>,
+    notif_dir: Option<std::path::PathBuf>,
+    quiet_path: Option<std::path::PathBuf>,
+    legacy_path: Option<std::path::PathBuf>,
+    stamp: Option<DndStamp>,
     value: bool,
 }
 
 impl DndPollCache {
-    pub fn poll(&mut self) -> bool {
-        match omarchy_state_path() {
-            Some(path) => self.poll_at(&path),
-            None => {
-                self.stamp = None;
-                self.value = false;
-                false
-            }
+    pub fn new() -> Self {
+        let state_root = crate::omarchy::state_root();
+        let notif_dir = state_root.as_ref().map(|d| d.join("notifications"));
+        let quiet_path = notif_dir.as_ref().map(|d| d.join("quiet.json"));
+        let legacy_path = state_root.as_ref().map(|d| d.join("notifications.json"));
+        Self {
+            state_root,
+            notif_dir,
+            quiet_path,
+            legacy_path,
+            stamp: None,
+            value: false,
         }
     }
 
-    pub(crate) fn poll_at(&mut self, path: &std::path::Path) -> bool {
+    fn reset(&mut self) -> bool {
+        self.stamp = None;
+        self.value = false;
+        false
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let (Some(root), Some(notif_dir), Some(quiet), Some(legacy)) = (
+            self.state_root.as_deref(),
+            self.notif_dir.as_deref(),
+            self.quiet_path.as_deref(),
+            self.legacy_path.as_deref(),
+        ) else {
+            return self.reset();
+        };
+        let (root, notif_dir, quiet, legacy) = (
+            root.to_path_buf(),
+            notif_dir.to_path_buf(),
+            quiet.to_path_buf(),
+            legacy.to_path_buf(),
+        );
+        self.poll_paths(&root, &notif_dir, &quiet, &legacy)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_in(&mut self, state_root: &std::path::Path) -> bool {
+        let notif_dir = state_root.join("notifications");
+        let quiet = notif_dir.join("quiet.json");
+        let legacy = state_root.join("notifications.json");
+        self.poll_paths(state_root, &notif_dir, &quiet, &legacy)
+    }
+
+    fn poll_paths(
+        &mut self,
+        state_root: &std::path::Path,
+        notif_dir: &std::path::Path,
+        quiet_path: &std::path::Path,
+        legacy_path: &std::path::Path,
+    ) -> bool {
+        match check_state_root(state_root) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return self.reset(),
+        }
+        // Always inspect `notifications/` first (even when cached on legacy) so
+        // symlinked parent dirs fail closed and Omarchy 2.x->3.x upgrades switch immediately.
+        match check_notifications_dir(notif_dir, false) {
+            Ok(true) => self.poll_file(quiet_path),
+            Ok(false) => self.poll_file(legacy_path),
+            Err(_) => self.reset(),
+        }
+    }
+
+    fn poll_file(&mut self, path: &std::path::Path) -> bool {
         use std::os::unix::fs::MetadataExt;
-        match std::fs::metadata(path) {
+        match std::fs::symlink_metadata(path) {
             Ok(meta) => {
-                let stamp = meta.modified().ok().map(|t| (t, meta.len(), meta.ino()));
+                let stamp = DndStamp::from_meta(path, &meta);
                 if stamp.is_some() && stamp == self.stamp {
                     return self.value;
                 }
-                match std::fs::read_to_string(path) {
-                    Ok(raw) => {
-                        self.stamp = stamp;
-                        self.value = parse_omarchy_dnd(&raw).unwrap_or(false);
+                if !meta.file_type().is_file()
+                    || meta.uid() != crate::util::current_uid()
+                    || meta.len() > MAX_DND_FILE_BYTES as u64
+                {
+                    self.stamp = stamp;
+                    self.value = false;
+                    return false;
+                }
+                match crate::util::read_file_limited_with_meta(path, MAX_DND_FILE_BYTES, false) {
+                    Ok((bytes, fd_meta)) if fd_meta.uid() == crate::util::current_uid() => {
+                        self.stamp = DndStamp::from_meta(path, &fd_meta);
+                        self.value = std::str::from_utf8(&bytes)
+                            .ok()
+                            .and_then(parse_omarchy_dnd)
+                            .unwrap_or(false);
                     }
-                    Err(_) => {
-                        self.stamp = None;
+                    Ok(_) | Err(_) => {
+                        self.stamp = stamp;
                         self.value = false;
                     }
                 }
                 self.value
             }
-            Err(_) => {
-                self.stamp = None;
-                self.value = false;
-                false
-            }
+            Err(_) => self.reset(),
         }
     }
 }
 
 /// Omarchy's state file with `dnd` set, other keys kept. A missing or broken
-/// file starts from Omarchy's own shape (`{"version":3}`).
+/// file starts from Omarchy's shape (`{}` for `quiet.json`, `{"version":3}` for legacy).
 #[cfg(test)]
 pub fn with_omarchy_dnd(raw: Option<&str>, on: bool) -> String {
     let parsed = raw
         .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
         .filter(|v| v.is_object());
-    format_omarchy_dnd_value(parsed, on)
+    format_omarchy_dnd_value(parsed, on, DndFormat::Legacy)
 }
 
-fn format_omarchy_dnd_value(parsed: Option<serde_json::Value>, on: bool) -> String {
-    let mut value = parsed.unwrap_or_else(|| serde_json::json!({ "version": 3 }));
+fn format_omarchy_dnd_value(
+    parsed: Option<serde_json::Value>,
+    on: bool,
+    format: DndFormat,
+) -> String {
+    let mut value = parsed.unwrap_or_else(|| match format {
+        DndFormat::Quiet => serde_json::json!({}),
+        DndFormat::Legacy => serde_json::json!({ "version": 3 }),
+    });
     value["dnd"] = serde_json::Value::Bool(on);
     let mut out = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
     out.push('\n');
@@ -241,7 +409,10 @@ fn format_omarchy_dnd_value(parsed: Option<serde_json::Value>, on: bool) -> Stri
 }
 
 fn backup_corrupt_dnd_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
+
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
@@ -249,15 +420,50 @@ fn backup_corrupt_dnd_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
             "state path has no filename",
         )
     })?;
-    let mut backup_name = name.to_os_string();
-    backup_name.push(format!(
-        ".recovery-{}-{}-{}",
-        crate::util::now_unix(),
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let backup_path = path.with_file_name(backup_name);
-    crate::util::atomic_write_private(&backup_path, bytes)?;
+    let (backup_path, mut file) = {
+        let mut created = None;
+        for _ in 0..32 {
+            let mut backup_name = name.to_os_string();
+            backup_name.push(format!(
+                ".recovery-{}-{}-{}",
+                crate::util::now_nanos(),
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let candidate = path.with_file_name(backup_name);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(crate::util::O_NOFOLLOW)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        created.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate non-clobbering recovery backup",
+            )
+        })?
+    };
+    let write_res = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&backup_path);
+        return Err(error);
+    }
+    if let Some(parent) = backup_path.parent() {
+        let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
+    }
     log::warn!(
         "backed up invalid {} to {}",
         path.display(),
@@ -266,24 +472,41 @@ fn backup_corrupt_dnd_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
     Ok(())
 }
 
-/// Persist do-not-disturb where Omarchy keeps it, so the setting is shared and
-/// survives restarts. Written atomically with `0o600` permissions; invalid
-/// existing files are backed up first and non-`NotFound` read errors abort.
-pub(crate) fn set_omarchy_dnd_file_at(
+fn read_existing_dnd(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::os::unix::fs::MetadataExt;
+    match crate::util::read_file_limited_with_meta(path, MAX_DND_FILE_BYTES, false) {
+        Ok((bytes, meta)) => {
+            if meta.uid() != crate::util::current_uid() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "DND state file is not owned by current user",
+                ));
+            }
+            Ok(Some(bytes))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn write_dnd_file(
     path: &std::path::Path,
+    existing: Option<Vec<u8>>,
     want: Option<bool>,
+    format: DndFormat,
 ) -> std::io::Result<bool> {
-    let existing = match std::fs::read(path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
+    let is_empty = existing
+        .as_deref()
+        .is_some_and(|bytes| std::str::from_utf8(bytes).is_ok_and(|s| s.trim().is_empty()));
     let parsed = existing
         .as_deref()
+        .filter(|_| !is_empty)
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
         .filter(|v| v.is_object());
     if let (Some(bytes), None) = (existing.as_deref(), &parsed) {
-        backup_corrupt_dnd_file(path, bytes)?;
+        if !is_empty {
+            backup_corrupt_dnd_file(path, bytes)?;
+        }
     }
     let current_on = parsed
         .as_ref()
@@ -291,19 +514,59 @@ pub(crate) fn set_omarchy_dnd_file_at(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let on = want.unwrap_or(!current_on);
-    let out = format_omarchy_dnd_value(parsed, on);
+    let out = format_omarchy_dnd_value(parsed, on, format);
     crate::util::atomic_write_private(path, out.as_bytes())?;
     Ok(on)
 }
 
+/// Persist do-not-disturb where Omarchy keeps it (`notifications/quiet.json` on
+/// Omarchy 3.x, falling back to legacy `notifications.json` when `notifications/`
+/// is absent and `notifications.json` exists). Written atomically with `0o600`
+/// permissions; invalid non-empty existing files are backed up first and
+/// symlink / FIFO / >256 KiB / non-`NotFound` errors abort.
+pub(crate) fn set_omarchy_dnd_file_in(
+    state_root: &std::path::Path,
+    want: Option<bool>,
+) -> std::io::Result<bool> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let notif_dir = state_root.join("notifications");
+    let quiet_path = notif_dir.join("quiet.json");
+    let legacy_path = state_root.join("notifications.json");
+
+    if !check_state_root(state_root)? {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(state_root)?;
+        std::fs::set_permissions(state_root, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::DirBuilder::new().mode(0o700).create(&notif_dir)?;
+        return write_dnd_file(&quiet_path, None, want, DndFormat::Quiet);
+    }
+
+    if check_notifications_dir(&notif_dir, true)? {
+        let existing = read_existing_dnd(&quiet_path)?;
+        return write_dnd_file(&quiet_path, existing, want, DndFormat::Quiet);
+    }
+
+    // `notifications/` is absent: single-pass open on legacy `notifications.json`.
+    if let Some(existing) = read_existing_dnd(&legacy_path)? {
+        return write_dnd_file(&legacy_path, Some(existing), want, DndFormat::Legacy);
+    }
+
+    // Neither exists: default fresh installs to Omarchy 3.x `notifications/quiet.json`.
+    std::fs::DirBuilder::new().mode(0o700).create(&notif_dir)?;
+    write_dnd_file(&quiet_path, None, want, DndFormat::Quiet)
+}
+
 pub fn set_omarchy_dnd_file(want: Option<bool>) -> std::io::Result<bool> {
-    let path = omarchy_state_path().ok_or_else(|| {
+    let root = crate::omarchy::state_root().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "neither XDG_STATE_HOME nor HOME is set to an absolute path",
         )
     })?;
-    set_omarchy_dnd_file_at(&path, want)
+    set_omarchy_dnd_file_in(&root, want)
 }
 
 struct PendingGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -314,7 +577,7 @@ impl Drop for PendingGuard {
     }
 }
 
-/// Serialized background writer for Omarchy's `notifications.json`.
+/// Serialized background writer for Omarchy's `notifications/quiet.json` (and legacy fallback).
 /// Keeps the GTK loop responsive and prevents toggle races or stale 2s polls.
 #[derive(Default)]
 pub struct DndWriter {
@@ -560,6 +823,7 @@ pub fn card(b: &Banner, shared: &Rc<Shared>, body_lines: i32) -> gtk4::Box {
         card.add_css_class("critical");
     }
     card.set_cursor_from_name(Some("pointer"));
+    card.set_focusable(true);
 
     let head = hbox(8);
     let sum = label(&["na-title"], &b.summary);
@@ -596,7 +860,7 @@ pub fn card(b: &Banner, shared: &Rc<Shared>, body_lines: i32) -> gtk4::Box {
     super::describe(
         &card,
         &format!(
-            "{}: {}. {what}Click to open, right-click to dismiss.",
+            "{}: {}. {what}Press Enter or click to open, Delete or right-click to dismiss.",
             if b.app_name.is_empty() {
                 "Notification"
             } else {
@@ -605,6 +869,34 @@ pub fn card(b: &Banner, shared: &Rc<Shared>, body_lines: i32) -> gtk4::Box {
             b.summary
         ),
     );
+
+    let key = gtk4::EventControllerKey::new();
+    {
+        let shared = shared.clone();
+        let b = b.clone();
+        key.connect_key_pressed(move |_, keyval, _, mods| {
+            let blocked = mods.intersects(
+                gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK,
+            );
+            if blocked {
+                return glib::Propagation::Proceed;
+            }
+            match keyval {
+                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space => {
+                    activate(&shared, &b);
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Delete | gdk::Key::BackSpace => {
+                    dismiss(&shared, b.id, b.generation, 2);
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        });
+    }
+    card.add_controller(key);
 
     let click = GestureClick::new();
     click.set_button(0);
@@ -682,13 +974,26 @@ impl Peek {
         let key = gtk4::EventControllerKey::new();
         {
             let shared = shared.clone();
-            let (id, generation) = (b.id, b.generation);
-            key.connect_key_pressed(move |_, key, _, _| {
-                if key == gdk::Key::Escape {
-                    dismiss(&shared, id, generation, 2);
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
+            let b = b.clone();
+            key.connect_key_pressed(move |_, keyval, _, mods| {
+                let blocked = mods.intersects(
+                    gdk::ModifierType::CONTROL_MASK
+                        | gdk::ModifierType::ALT_MASK
+                        | gdk::ModifierType::SUPER_MASK,
+                );
+                if blocked {
+                    return glib::Propagation::Proceed;
+                }
+                match keyval {
+                    gdk::Key::Escape | gdk::Key::Delete | gdk::Key::BackSpace => {
+                        dismiss(&shared, b.id, b.generation, 2);
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space => {
+                        activate(&shared, &b);
+                        glib::Propagation::Stop
+                    }
+                    _ => glib::Propagation::Proceed,
                 }
             });
         }
@@ -764,6 +1069,7 @@ impl Peek {
 /// The list shown on Home while the island is expanded.
 pub struct ListSection {
     root: gtk4::Box,
+    bell: gtk4::Label,
     title: gtk4::Label,
     rows: gtk4::Box,
 }
@@ -773,11 +1079,14 @@ impl ListSection {
         let root = vbox(6);
         root.add_css_class("na-notices");
         let head = hbox(8);
-        let bell = label(&["na-glyph"], BELL);
+        let bell = super::decorative_label(&["na-glyph"], BELL);
         let title = label(&["na-title"], "Notifications");
         title.set_xalign(0.0);
         title.set_hexpand(true);
-        let hint = label(&["na-dim"], "click to open · right-click to dismiss");
+        let hint = label(
+            &["na-dim"],
+            "Enter/click to open · Del/right-click to dismiss",
+        );
         let clear = gtk4::Button::with_label("Clear all");
         clear.set_css_classes(&["na-btn", "ghost"]);
         {
@@ -803,7 +1112,12 @@ impl ListSection {
         scroll.set_child(Some(&rows));
         root.append(&scroll);
         root.set_visible(false);
-        Self { root, title, rows }
+        Self {
+            root,
+            bell,
+            title,
+            rows,
+        }
     }
 
     pub fn root(&self) -> &gtk4::Box {
@@ -819,6 +1133,7 @@ impl ListSection {
         let dnd = inbox.dnd();
         drop(inbox);
         self.root.set_visible(!items.is_empty());
+        super::set_label_text(&self.bell, if dnd { BELL_OFF } else { BELL });
         self.title.set_text(&match (items.len(), dnd) {
             (n, true) => format!("Notifications ({n}) · do not disturb"),
             (n, false) => format!("Notifications ({n})"),
@@ -998,7 +1313,7 @@ mod tests {
     }
 
     #[test]
-    fn set_omarchy_dnd_file_preserves_data_and_backs_up_corrupt_files() {
+    fn set_omarchy_dnd_file_supports_quiet_json_legacy_fallback_and_hardening() {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1011,70 +1326,155 @@ mod tests {
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
-                let _ = std::fs::set_permissions(
-                    self.0.join("omarchy"),
-                    std::fs::Permissions::from_mode(0o700),
-                );
+                for rel in ["", "omarchy", "omarchy/notifications"] {
+                    let p = if rel.is_empty() {
+                        self.0.clone()
+                    } else {
+                        self.0.join(rel)
+                    };
+                    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
+                }
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
         let _cleanup = Cleanup(root.clone());
 
-        let state = root.join("omarchy/notifications.json");
-        // Missing file -> creates with private permissions and toggles false -> true.
-        assert!(set_omarchy_dnd_file_at(&state, None).unwrap());
+        let state_root = root.join("omarchy");
+        let notif_dir = state_root.join("notifications");
+        let quiet = notif_dir.join("quiet.json");
+
+        // Fresh missing state_root -> creates 0755 state_root + 0700 notifications/ + 0600 quiet.json without version:3.
+        assert!(set_omarchy_dnd_file_in(&state_root, None).unwrap());
         assert_eq!(
-            std::fs::metadata(&state).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&notif_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&quiet).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        let fresh_body = std::fs::read_to_string(&quiet).unwrap();
+        assert!(!fresh_body.contains("\"version\""));
+        assert_eq!(parse_omarchy_dnd(&fresh_body), Some(true));
         // Toggle true -> false.
-        assert!(!set_omarchy_dnd_file_at(&state, None).unwrap());
+        assert!(!set_omarchy_dnd_file_in(&state_root, None).unwrap());
 
-        // Corrupt existing JSON is backed up before replacement.
-        std::fs::write(&state, b"{not valid json").unwrap();
-        assert!(set_omarchy_dnd_file_at(&state, Some(true)).unwrap());
-        let parent = state.parent().unwrap();
-        let backups: Vec<_> = std::fs::read_dir(parent)
+        // Preserves all Omarchy 3.x sibling keys.
+        std::fs::write(
+            &quiet,
+            r#"{"snoozes":{"app":1},"dnd":true,"silencedSince":42,"codesBypassQuiet":true}"#,
+        )
+        .unwrap();
+        assert!(!set_omarchy_dnd_file_in(&state_root, None).unwrap());
+        let saved = std::fs::read_to_string(&quiet).unwrap();
+        assert!(saved.contains("\"snoozes\""));
+        assert!(saved.contains("\"silencedSince\": 42"));
+        assert!(saved.contains("\"codesBypassQuiet\": true"));
+        assert_eq!(parse_omarchy_dnd(&saved), Some(false));
+
+        // 0-byte and whitespace-only quiet.json (Omarchy storePrepare) skip recovery backup.
+        for empty in ["", "  \n\t \n"] {
+            std::fs::write(&quiet, empty).unwrap();
+            assert!(set_omarchy_dnd_file_in(&state_root, None).unwrap());
+            let backups = std::fs::read_dir(&notif_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".recovery-"))
+                .count();
+            assert_eq!(backups, 0, "empty quiet.json must not create backup");
+        }
+
+        // Corrupt non-empty JSON is backed up non-clobberingly before replacement.
+        std::fs::write(&quiet, b"{not valid json").unwrap();
+        assert!(set_omarchy_dnd_file_in(&state_root, Some(true)).unwrap());
+        std::fs::write(&quiet, b"\xff\xfe").unwrap();
+        assert!(!set_omarchy_dnd_file_in(&state_root, Some(false)).unwrap());
+        let backups: Vec<_> = std::fs::read_dir(&notif_dir)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| {
                 e.file_name()
                     .to_string_lossy()
-                    .starts_with("notifications.json.recovery-")
+                    .starts_with("quiet.json.recovery-")
             })
             .collect();
-        assert_eq!(backups.len(), 1);
+        assert_eq!(backups.len(), 2);
+        for b in &backups {
+            assert_eq!(
+                std::fs::metadata(b.path()).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Oversized (>256 KiB) file aborts without clobbering or creating backup.
+        let exact_pad = MAX_DND_FILE_BYTES - r#"{"dnd":true,"p":""}"#.len();
+        let exact_json = format!(r#"{{"dnd":true,"p":"{}"}}"#, "a".repeat(exact_pad));
+        assert_eq!(exact_json.len(), MAX_DND_FILE_BYTES);
+        std::fs::write(&quiet, &exact_json).unwrap();
+        assert!(!set_omarchy_dnd_file_in(&state_root, Some(false)).unwrap());
+
+        let over_json = format!(r#"{{"dnd":true,"p":"{}"}}"#, "a".repeat(exact_pad + 1));
+        assert_eq!(over_json.len(), MAX_DND_FILE_BYTES + 1);
+        std::fs::write(&quiet, &over_json).unwrap();
+        assert!(set_omarchy_dnd_file_in(&state_root, Some(false)).is_err());
+        assert_eq!(std::fs::read(&quiet).unwrap().len(), MAX_DND_FILE_BYTES + 1);
+
+        // Read-only (0o500) notifications/ dir stays read-only and aborts without clobbering.
+        std::fs::write(&quiet, b"[1, 2, 3]").unwrap();
+        std::fs::set_permissions(&notif_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(set_omarchy_dnd_file_in(&state_root, Some(false)).is_err());
         assert_eq!(
-            std::fs::read(backups[0].path()).unwrap(),
-            b"{not valid json"
+            std::fs::metadata(&notif_dir).unwrap().permissions().mode() & 0o777,
+            0o500
         );
+        std::fs::set_permissions(&notif_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(std::fs::read(&quiet).unwrap(), b"[1, 2, 3]");
+
+        // Group-writable notifications/ dir is refused (never silently chmod'd).
+        std::fs::set_permissions(&notif_dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(set_omarchy_dnd_file_in(&state_root, Some(true)).is_err());
+        // Readable 0o750 dir (not group-writable) is tightened to 0o700.
+        std::fs::set_permissions(&notif_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::write(&quiet, r#"{"dnd":false}"#).unwrap();
+        assert!(set_omarchy_dnd_file_in(&state_root, Some(true)).unwrap());
         assert_eq!(
-            std::fs::metadata(backups[0].path())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
+            std::fs::metadata(&notif_dir).unwrap().permissions().mode() & 0o777,
+            0o700
         );
 
-        // If backup cannot be written (read-only directory), abort without clobbering.
-        std::fs::write(&state, b"[1, 2, 3]").unwrap();
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let err = set_omarchy_dnd_file_at(&state, Some(false));
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(err.is_err());
-        assert_eq!(std::fs::read(&state).unwrap(), b"[1, 2, 3]");
+        // Symlinked quiet.json (regular & dangling) fails closed on write.
+        let decoy = root.join("decoy.json");
+        std::fs::write(&decoy, r#"{"dnd":false}"#).unwrap();
+        std::fs::remove_file(&quiet).unwrap();
+        std::os::unix::fs::symlink(&decoy, &quiet).unwrap();
+        assert!(set_omarchy_dnd_file_in(&state_root, Some(true)).is_err());
+        std::fs::remove_file(&quiet).unwrap();
+        std::os::unix::fs::symlink(root.join("missing-target"), &quiet).unwrap();
+        assert!(set_omarchy_dnd_file_in(&state_root, Some(true)).is_err());
+        std::fs::remove_file(&quiet).unwrap();
 
-        // Non-NotFound read error (directory at file path) propagates without writing.
-        let as_dir = root.join("as-dir");
-        std::fs::create_dir(&as_dir).unwrap();
-        assert!(set_omarchy_dnd_file_at(&as_dir, Some(true)).is_err());
-        assert!(as_dir.is_dir());
+        // Symlinked notifications/ parent directory fails closed even when quiet.json exists inside target.
+        let outside_dir = root.join("outside-notif");
+        std::fs::create_dir(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("quiet.json"), r#"{"dnd":true}"#).unwrap();
+        std::fs::remove_dir_all(&notif_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, &notif_dir).unwrap();
+        assert!(set_omarchy_dnd_file_in(&state_root, Some(false)).is_err());
+        std::fs::remove_file(&notif_dir).unwrap();
+
+        // Legacy fallback when notifications/ is absent and notifications.json exists.
+        let legacy = state_root.join("notifications.json");
+        std::fs::write(&legacy, r#"{"version":3,"dnd":true,"extra":1}"#).unwrap();
+        assert!(!set_omarchy_dnd_file_in(&state_root, None).unwrap());
+        let leg_body = std::fs::read_to_string(&legacy).unwrap();
+        assert!(leg_body.contains("\"version\": 3") && leg_body.contains("\"extra\": 1"));
+        assert_eq!(parse_omarchy_dnd(&leg_body), Some(false));
+        assert!(!notif_dir.exists());
     }
 
     #[test]
-    fn dnd_poll_cache_tracks_changes_and_missing_file_read_only() {
+    fn dnd_poll_cache_handles_quiet_precedence_upgrades_caps_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::{AtomicU64, Ordering};
 
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1083,7 +1483,9 @@ mod tests {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&root).unwrap();
+        let state_root = root.join("omarchy");
+        std::fs::create_dir_all(&state_root).unwrap();
+        std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o755)).unwrap();
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -1092,23 +1494,50 @@ mod tests {
         }
         let _cleanup = Cleanup(root.clone());
 
-        let state = root.join("notifications.json");
+        let notif_dir = state_root.join("notifications");
+        let quiet = notif_dir.join("quiet.json");
+        let legacy = state_root.join("notifications.json");
         let mut cache = DndPollCache::default();
-        assert!(!cache.poll_at(&state));
+        assert!(!cache.poll_in(&state_root));
 
-        std::fs::write(&state, r#"{"version":3,"dnd":true}"#).unwrap();
-        assert!(cache.poll_at(&state));
-        assert!(cache.poll_at(&state));
+        // Legacy fallback when notifications/ absent.
+        std::fs::write(&legacy, r#"{"dnd":true }"#).unwrap();
+        assert!(cache.poll_in(&state_root));
+        assert!(cache.poll_in(&state_root));
 
-        // Corrupt JSON is never modified or backed up by polling.
-        std::fs::write(&state, "{broken").unwrap();
-        assert!(!cache.poll_at(&state));
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        // Creating notifications/ (Omarchy 2.x->3.x upgrade) immediately supersedes cached legacy.
+        std::fs::create_dir(&notif_dir).unwrap();
+        std::fs::set_permissions(&notif_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!cache.poll_in(&state_root));
 
-        // Removing the file resets cached state to false.
-        std::fs::write(&state, r#"{"version":3,"dnd":true}"#).unwrap();
-        assert!(cache.poll_at(&state));
-        std::fs::remove_file(&state).unwrap();
-        assert!(!cache.poll_at(&state));
+        // Equal-length quiet.json ("dnd":false) still beats legacy ("dnd":true).
+        std::fs::write(&quiet, r#"{"dnd":false}"#).unwrap();
+        assert!(!cache.poll_in(&state_root));
+        std::fs::write(&quiet, r#"{"dnd":true }"#).unwrap();
+        assert!(cache.poll_in(&state_root));
+
+        // 0-byte, missing-key, or corrupt quiet.json never falls back to legacy notifications.json.
+        for content in ["", r#"{"snoozes":{}}"#, "{broken"] {
+            std::fs::write(&quiet, content).unwrap();
+            assert!(!cache.poll_in(&state_root), "{content:?}");
+        }
+        assert_eq!(std::fs::read_dir(&notif_dir).unwrap().count(), 1);
+
+        // Oversized (>256 KiB) quiet.json rejected cleanly without fallback.
+        let over = format!(r#"{{"dnd":true,"p":"{}"}}"#, "a".repeat(MAX_DND_FILE_BYTES));
+        std::fs::write(&quiet, over).unwrap();
+        assert!(!cache.poll_in(&state_root));
+
+        // Symlink replacing a cached regular quiet.json is rejected.
+        std::fs::write(&quiet, r#"{"dnd":true}"#).unwrap();
+        assert!(cache.poll_in(&state_root));
+        let real = root.join("real.json");
+        std::fs::rename(&quiet, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &quiet).unwrap();
+        assert!(!cache.poll_in(&state_root));
+
+        // Removing notifications/ falls back to legacy notifications.json again.
+        std::fs::remove_dir_all(&notif_dir).unwrap();
+        assert!(cache.poll_in(&state_root));
     }
 }
