@@ -10,7 +10,7 @@ const LIVE_H: i32 = super::liquid::LIVE_H as i32;
 const PILL_ART_PX: i32 = 32;
 
 /// Which content pair is currently wrapped around the notch.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mood {
     None,
     Done,
@@ -21,6 +21,73 @@ enum Mood {
     Plugin,
     /// Notifications waiting: bell + count (see `super::notices`).
     Notices,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActivePluginAction {
+    plugin: String,
+    id: String,
+    action: crate::plugins::protocol::Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum ClickDecision {
+    TogglePanel,
+    Dispatch(ActivePluginAction),
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn decide_pill_click(
+    mood: Mood,
+    expanded: bool,
+    plugins_enabled: bool,
+    primary_button: bool,
+    hit_action_btn: bool,
+    active_action: Option<&ActivePluginAction>,
+) -> ClickDecision {
+    if !expanded && plugins_enabled && primary_button && hit_action_btn && mood == Mood::Plugin {
+        if let Some(action) = active_action {
+            return ClickDecision::Dispatch(action.clone());
+        }
+    }
+    ClickDecision::TogglePanel
+}
+
+fn plugin_base_accessible_label(stable_label: &str, more: usize) -> String {
+    match more {
+        0 => stable_label.to_string(),
+        1 => format!("{stable_label}, and 1 more activity"),
+        n => format!("{stable_label}, and {n} more activities"),
+    }
+}
+
+fn plugin_action_accessible_label(
+    stable_label: &str,
+    more: usize,
+    action: &crate::plugins::protocol::Action,
+) -> String {
+    let base = plugin_base_accessible_label(stable_label, more);
+    match action {
+        crate::plugins::protocol::Action::Url(_) => format!("{base}. Activate to open link."),
+        crate::plugins::protocol::Action::Invoke { .. } => {
+            format!("{base}. Activate to run plugin action.")
+        }
+    }
+}
+
+fn picked_hits_widget(
+    win: &ApplicationWindow,
+    x: f64,
+    y: f64,
+    target: &impl IsA<gtk4::Widget>,
+) -> bool {
+    let target = target.upcast_ref::<gtk4::Widget>();
+    if !target.is_visible() {
+        return false;
+    }
+    win.pick(x, y, gtk4::PickFlags::DEFAULT)
+        .is_some_and(|picked| picked == *target || picked.is_ancestor(target))
 }
 
 pub struct PillUi {
@@ -41,6 +108,9 @@ pub struct PillUi {
     files_pile: gtk4::Box,
     plugin_icon: Label,
     plugin_text: Label,
+    plugin_action_btn: gtk4::Button,
+    plugin_action_label: Label,
+    active_plugin_action: Rc<RefCell<Option<ActivePluginAction>>>,
     notice_icon: Label,
     notice_count: Label,
     /// Small bell + count riding along while another activity owns the ears.
@@ -186,6 +256,35 @@ impl PillUi {
         plugin_text.set_xalign(1.0);
         plugin_text.set_visible(false);
         right_box.append(&plugin_text);
+
+        let plugin_action_label = label(&["na-bubble-text"], "");
+        plugin_action_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        plugin_action_label.set_single_line_mode(true);
+        plugin_action_label.set_width_chars(22);
+        plugin_action_label.set_max_width_chars(34);
+        plugin_action_label.set_xalign(1.0);
+        let plugin_action_btn = gtk4::Button::new();
+        plugin_action_btn.set_has_frame(false);
+        plugin_action_btn.set_widget_name("na-plugin-activity-action");
+        plugin_action_btn.set_css_classes(&["na-plugin-action"]);
+        plugin_action_btn.set_cursor_from_name(Some("pointer"));
+        plugin_action_btn.set_valign(gtk4::Align::Center);
+        plugin_action_btn.set_child(Some(&plugin_action_label));
+        plugin_action_btn.set_visible(false);
+        let active_plugin_action: Rc<RefCell<Option<ActivePluginAction>>> =
+            Rc::new(RefCell::new(None));
+        {
+            let active_action = active_plugin_action.clone();
+            let monitor = monitor.cloned();
+            plugin_action_btn.connect_clicked(move |_| {
+                crate::app::activate_monitor(monitor.as_ref());
+                let target = active_action.borrow().clone();
+                if let Some(act) = target {
+                    crate::app::dispatch_plugin_action(act.plugin, act.id, act.action);
+                }
+            });
+        }
+        right_box.append(&plugin_action_btn);
         let notice_count = label(&["na-bubble-text", "na-pill-count"], "0");
         notice_count.set_visible(false);
         right_box.append(&notice_count);
@@ -245,12 +344,30 @@ impl PillUi {
         overlay.add_overlay(&root);
         win.set_child(Some(&overlay));
 
-        // Click toggles
+        // Click toggles panel except when clicking an active API 2 plugin action button.
         let click = GestureClick::new();
+        {
+            let win_weak = win.downgrade();
+            let btn_weak = plugin_action_btn.downgrade();
+            click.connect_pressed(move |g, _n, x, y| {
+                if let (Some(win), Some(btn)) = (win_weak.upgrade(), btn_weak.upgrade()) {
+                    if picked_hits_widget(&win, x, y, &btn) {
+                        g.set_state(gtk4::EventSequenceState::Denied);
+                    }
+                }
+            });
+        }
         {
             let cb = on_click.clone();
             let monitor = monitor.cloned();
-            click.connect_released(move |_g, _n, _x, _y| {
+            let win_weak = win.downgrade();
+            let btn_weak = plugin_action_btn.downgrade();
+            click.connect_released(move |_g, _n, x, y| {
+                if let (Some(win), Some(btn)) = (win_weak.upgrade(), btn_weak.upgrade()) {
+                    if picked_hits_widget(&win, x, y, &btn) {
+                        return;
+                    }
+                }
                 crate::app::activate_monitor(monitor.as_ref());
                 if let Some(f) = cb.borrow().as_ref() {
                     f();
@@ -259,18 +376,66 @@ impl PillUi {
         }
         win.add_controller(click);
 
-        // Hover directly on pill expands too
+        // Hover directly on pill expands too, unless pointer targets an actionable
+        // API 2 plugin activity button (so default `hover_open = true` never hides it).
         {
             let sh = shared.clone();
             let monitor = monitor.cloned();
+            let win_weak = win.downgrade();
+            let btn_weak = plugin_action_btn.downgrade();
+            let notch_weak = notch_box.downgrade();
             let motion = EventControllerMotion::new();
-            motion.connect_enter(move |_m, _x, _y| {
-                crate::app::activate_monitor(monitor.as_ref());
-                crate::app::surface_pointer_enter();
-                if !sh.expanded.get() && !sh.fullscreen_hide.get() && sh.hover_enabled() {
+            {
+                let sh = sh.clone();
+                let monitor = monitor.clone();
+                let win_weak = win_weak.clone();
+                let btn_weak = btn_weak.clone();
+                let notch_weak = notch_weak.clone();
+                motion.connect_enter(move |_m, x, y| {
+                    crate::app::activate_monitor(monitor.as_ref());
+                    crate::app::surface_pointer_enter();
+                    if sh.expanded.get() || sh.fullscreen_hide.get() || !sh.hover_enabled() {
+                        return;
+                    }
+                    let action_visible = btn_weak.upgrade().is_some_and(|btn| btn.is_visible());
+                    if action_visible {
+                        // When an API 2 action button is visible on the right ear, only
+                        // hover-expand over the center notch so approaching the button from
+                        // below or the sides never hides the pill mid-pointer-travel.
+                        let over_notch = win_weak
+                            .upgrade()
+                            .zip(notch_weak.upgrade())
+                            .is_some_and(|(win, notch)| picked_hits_widget(&win, x, y, &notch));
+                        if !over_notch {
+                            return;
+                        }
+                    }
                     sh.expand_now();
-                }
-            });
+                });
+            }
+            {
+                let sh = sh.clone();
+                motion.connect_motion(move |_m, x, y| {
+                    if sh.expanded.get() || sh.fullscreen_hide.get() || !sh.hover_enabled() {
+                        return;
+                    }
+                    let Some(win) = win_weak.upgrade() else {
+                        return;
+                    };
+                    let over_action = btn_weak
+                        .upgrade()
+                        .is_some_and(|btn| picked_hits_widget(&win, x, y, &btn));
+                    if over_action {
+                        return;
+                    }
+                    let over_notch = notch_weak
+                        .upgrade()
+                        .is_some_and(|notch| picked_hits_widget(&win, x, y, &notch));
+                    if over_notch {
+                        sh.expand_now();
+                    }
+                });
+            }
             motion.connect_leave(move |_m| {
                 crate::app::surface_pointer_leave();
             });
@@ -303,6 +468,9 @@ impl PillUi {
             files_pile,
             plugin_icon,
             plugin_text,
+            plugin_action_btn,
+            plugin_action_label,
+            active_plugin_action,
             notice_icon,
             notice_count,
             notice_badge,
@@ -452,22 +620,36 @@ impl PillUi {
         self.notice_count.set_visible(mood == Mood::Notices);
         self.notice_badge
             .set_visible(notice_n > 0 && !matches!(mood, Mood::Notices | Mood::None));
+        let mut plugin_has_action = false;
         if mood == Mood::Plugin {
             if let Some(h) = headline.as_ref() {
-                self.plugin_icon.set_text(&h.icon);
+                super::set_label_text(&self.plugin_icon, &h.icon);
                 let text = if h.more > 0 {
                     format!("{} +{}", h.text, h.more)
                 } else {
                     h.text.clone()
                 };
-                self.plugin_text.set_text(&text);
-                let plugin_desc = match h.more {
-                    0 => h.text.clone(),
-                    1 => format!("{}, and 1 more activity", h.text),
-                    n => format!("{}, and {n} more activities", h.text),
-                };
-                super::describe(&self.plugin_text, &plugin_desc);
+                if let Some(action) = h.action.as_ref() {
+                    plugin_has_action = true;
+                    super::set_label_text(&self.plugin_action_label, &text);
+                    let desc = plugin_action_accessible_label(&h.stable_label, h.more, action);
+                    super::describe(&self.plugin_action_btn, &desc);
+                    *self.active_plugin_action.borrow_mut() = Some(ActivePluginAction {
+                        plugin: h.plugin.clone(),
+                        id: h.id.clone(),
+                        action: action.clone(),
+                    });
+                } else {
+                    super::set_label_text(&self.plugin_text, &text);
+                    let plugin_desc = plugin_base_accessible_label(&h.stable_label, h.more);
+                    super::describe(&self.plugin_text, &plugin_desc);
+                    *self.active_plugin_action.borrow_mut() = None;
+                }
+            } else {
+                *self.active_plugin_action.borrow_mut() = None;
             }
+        } else if self.active_plugin_action.borrow().is_some() {
+            *self.active_plugin_action.borrow_mut() = None;
         }
 
         if let Some(secs) = timer.as_ref().map(|t| t.remaining_secs()) {
@@ -518,7 +700,10 @@ impl PillUi {
         self.files_pile.set_visible(pile_on);
         self.files_count.set_visible(mood == Mood::Files);
         self.plugin_icon.set_visible(mood == Mood::Plugin);
-        self.plugin_text.set_visible(mood == Mood::Plugin);
+        self.plugin_text
+            .set_visible(mood == Mood::Plugin && !plugin_has_action);
+        self.plugin_action_btn
+            .set_visible(mood == Mood::Plugin && plugin_has_action);
 
         // Camera hole stays `base_w` in the center. Live content lives on
         // the ears so a physical notch does not eat the countdown.
@@ -772,5 +957,86 @@ impl Drop for PillUi {
             tick.remove();
         }
         self.win.destroy();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::protocol::Action;
+
+    #[test]
+    fn pill_click_dispatches_only_when_plugin_mood_is_frontmost_and_actionable() {
+        let act = ActivePluginAction {
+            plugin: "t3-live".into(),
+            id: "run-1".into(),
+            action: Action::Invoke {
+                token: "focus-1".into(),
+            },
+        };
+        assert_eq!(
+            decide_pill_click(Mood::Plugin, false, true, true, true, Some(&act)),
+            ClickDecision::Dispatch(act.clone())
+        );
+
+        // Non-Plugin moods preempting the island MUST always toggle the panel, never fire hidden actions.
+        for preempting in [
+            Mood::None,
+            Mood::Done,
+            Mood::Timer,
+            Mood::Media,
+            Mood::Files,
+            Mood::Notices,
+        ] {
+            assert_eq!(
+                decide_pill_click(preempting, false, true, true, true, Some(&act)),
+                ClickDecision::TogglePanel,
+                "mood {preempting:?} must not dispatch hidden plugin action"
+            );
+        }
+
+        // Expanded panel, disabled plugins feature, missing action, notch click, or non-primary button -> TogglePanel.
+        assert_eq!(
+            decide_pill_click(Mood::Plugin, true, true, true, true, Some(&act)),
+            ClickDecision::TogglePanel
+        );
+        assert_eq!(
+            decide_pill_click(Mood::Plugin, false, false, true, true, Some(&act)),
+            ClickDecision::TogglePanel
+        );
+        assert_eq!(
+            decide_pill_click(Mood::Plugin, false, true, false, true, Some(&act)),
+            ClickDecision::TogglePanel
+        );
+        assert_eq!(
+            decide_pill_click(Mood::Plugin, false, true, true, false, Some(&act)),
+            ClickDecision::TogglePanel
+        );
+        assert_eq!(
+            decide_pill_click(Mood::Plugin, false, true, true, true, None),
+            ClickDecision::TogglePanel
+        );
+    }
+
+    #[test]
+    fn pill_action_accessible_labels_are_plain_text_and_exclude_1hz_ticker() {
+        let url_label = plugin_action_accessible_label(
+            "CI failed · naarchy #12",
+            2,
+            &Action::Url("https://github.com/michaelmonetized/naarchy".into()),
+        );
+        assert!(url_label.contains("CI failed · naarchy #12"));
+        assert!(url_label.contains("2 more activities"));
+        assert!(url_label.contains("open link"));
+
+        let inv_label = plugin_action_accessible_label(
+            "t3-live · needs approval",
+            0,
+            &Action::Invoke {
+                token: "focus-9".into(),
+            },
+        );
+        assert!(inv_label.contains("t3-live · needs approval"));
+        assert!(inv_label.contains("run plugin action"));
     }
 }

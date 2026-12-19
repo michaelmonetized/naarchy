@@ -158,6 +158,7 @@ pub fn discover(root: &Path) -> Vec<Found> {
 
 /// Discover runnable packages (capped at [`MAX_ACTIVE_PLUGINS`]) plus any
 /// `(name, error)` diagnostics so callers can log warnings without spamming.
+#[cfg(test)]
 pub(crate) fn runnable_checked(root: &Path) -> (Vec<manifest::Package>, Vec<(String, String)>) {
     let found = match discover_checked(root) {
         Ok(found) => found,
@@ -203,11 +204,16 @@ pub struct Board {
 /// What the island shows for plugins right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Headline {
+    pub plugin: String,
+    pub id: String,
     pub icon: String,
     pub text: String,
+    /// Stable display summary without the 1 Hz elapsed ticker (for tooltips & screen readers).
+    pub stable_label: String,
     pub priority: u8,
     /// Other activities not shown.
     pub more: usize,
+    pub action: Option<protocol::Action>,
 }
 
 impl Board {
@@ -258,22 +264,28 @@ impl Board {
                 .then_with(|| b.id.cmp(&a.id))
         })?;
         let a = &best.1;
-        let mut parts = vec![a.title.clone()];
+        let mut stable_parts = vec![a.title.clone()];
         if !a.detail.is_empty() {
-            parts.push(a.detail.clone());
+            stable_parts.push(a.detail.clone());
         }
+        let stable_label = stable_parts.join(" · ");
+        let mut parts = stable_parts;
         if let Some(start) = a.started_at {
             parts.push(protocol::elapsed_label(start, now));
         }
         Some(Headline {
+            plugin: best.0.clone(),
+            id: a.id.clone(),
             icon: if a.icon.is_empty() {
                 "\u{f12e}".into() // nf-fa-puzzle_piece
             } else {
                 a.icon.clone()
             },
             text: parts.join(" · "),
+            stable_label,
             priority: a.priority,
             more: self.items.len() - 1,
+            action: a.action.clone(),
         })
     }
 }
@@ -291,6 +303,7 @@ mod tests {
             detail: "running".into(),
             started_at,
             priority,
+            action: None,
         }
     }
 
@@ -308,10 +321,28 @@ mod tests {
         board.apply(up("p", act("new", 40, Some(900))));
         board.apply(up("p", act("old", 40, Some(100))));
         let h = board.headline(1000).unwrap();
+        assert_eq!(h.plugin, "p");
+        assert_eq!(h.id, "old");
         assert_eq!(h.text, "t-old · running · 15m");
+        assert_eq!(h.stable_label, "t-old · running");
         assert_eq!(h.more, 1);
+        assert_eq!(h.action, None);
+
+        let mut urgent = act("urgent", 60, None);
+        urgent.action = Some(protocol::Action::Url("https://example.com".into()));
+        board.apply(up("q", urgent));
+        let h2 = board.headline(1000).unwrap();
+        assert_eq!(h2.plugin, "q");
+        assert_eq!(h2.id, "urgent");
+        assert_eq!(h2.text, "t-urgent · running");
+        assert_eq!(
+            h2.action,
+            Some(protocol::Action::Url("https://example.com".into()))
+        );
+
+        // Replacing the same id with action=None clears the previous action cleanly.
         board.apply(up("q", act("urgent", 60, None)));
-        assert_eq!(board.headline(1000).unwrap().text, "t-urgent · running");
+        assert_eq!(board.headline(1000).unwrap().action, None);
     }
 
     #[test]

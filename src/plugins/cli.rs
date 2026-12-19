@@ -37,12 +37,7 @@ fn next_temp_seq() -> u64 {
 }
 
 fn sanitize_cli_text(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .trim()
-        .to_string()
+    super::protocol::sanitize_status_line(input, 512)
 }
 
 fn plugins_feature_disabled() -> bool {
@@ -336,10 +331,15 @@ fn installed_dir(name: &str, root: &Path) -> Result<PathBuf, String> {
     }
     let dir = root.join(name);
     let meta = std::fs::symlink_metadata(&dir).map_err(|_| format!("{name} is not installed"))?;
-    if meta.file_type().is_symlink()
-        || !meta.is_dir()
-        || !dir.join(manifest::MANIFEST_FILE).exists()
-    {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("{} is not a plugin package", dir.display()));
+    }
+    if !manifest::private_enough(&meta) {
+        return Err(manifest::permission_error("plugin directory", &dir));
+    }
+    let manifest_meta = std::fs::symlink_metadata(dir.join(manifest::MANIFEST_FILE))
+        .map_err(|_| format!("{} is not a plugin package", dir.display()))?;
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.is_file() {
         return Err(format!("{} is not a plugin package", dir.display()));
     }
     Ok(dir)
@@ -360,10 +360,10 @@ fn resolve_path(path: &Path) -> Option<PathBuf> {
 }
 
 fn write_disabled_marker(marker: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
     let file = OpenOptions::new()
         .write(true)
         .create(true)
-        .truncate(true)
         .mode(0o600)
         .custom_flags(crate::util::O_NOFOLLOW | crate::util::O_NONBLOCK)
         .open(marker)
@@ -372,6 +372,11 @@ fn write_disabled_marker(marker: &Path) -> Result<(), String> {
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", marker.display()));
     }
+    if meta.uid() != crate::util::current_uid() {
+        return Err(format!("{} must be owned by you", marker.display()));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -720,12 +725,20 @@ pub(crate) fn remove_in(
     Ok(())
 }
 
-fn set_enabled(name: &str, root: &Path, enabled: bool) -> Result<(), String> {
+pub(crate) fn set_enabled(name: &str, root: &Path, enabled: bool) -> Result<(), String> {
     let marker = installed_dir(name, root)?.join(DISABLED_MARKER);
     if enabled {
-        match std::fs::remove_file(&marker) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok(()),
+        match std::fs::symlink_metadata(&marker) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(format!(
+                "{} is not a regular file; inspect and remove manually",
+                marker.display()
+            )),
+            Ok(_) => match std::fs::remove_file(&marker) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+                _ => Ok(()),
+            },
         }
     } else {
         write_disabled_marker(&marker)
@@ -753,10 +766,19 @@ fn run_foreground(name: &str, root: &Path) -> Result<(), String> {
         println!("{update:?}");
         board.apply(update);
         match board.headline(crate::util::now_unix()) {
-            Some(h) => println!(
-                "  island: {} {} (+{} more, priority {})",
-                h.icon, h.text, h.more, h.priority
-            ),
+            Some(h) => {
+                let action_note = match &h.action {
+                    Some(super::protocol::Action::Url(url)) => format!(", action url={url}"),
+                    Some(super::protocol::Action::Invoke { token }) => {
+                        format!(", action invoke={token}")
+                    }
+                    None => String::new(),
+                };
+                println!(
+                    "  island: {} {} (+{} more, priority {}{})",
+                    h.icon, h.text, h.more, h.priority, action_note
+                );
+            }
             None => println!("  island: (nothing from plugins)"),
         }
         if done {
@@ -903,5 +925,85 @@ mod tests {
 
         assert!(remove_in("../etc", &root, Some(&data), || {}).is_err());
         assert!(remove_in("demo", &root, Some(&data), || {}).is_err());
+    }
+
+    #[test]
+    fn set_enabled_enforces_ownership_permissions_and_symlink_safety() {
+        let base =
+            std::env::temp_dir().join(format!("naarchy-en-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(base.clone());
+        let src = base.join("src");
+        let root = base.join("plugins");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::write(
+            src.join("plugin.toml"),
+            "name = \"safe\"\nversion = \"1\"\napi = 2\nexec = \"bin/run\"\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("bin/run"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(src.join("bin/run"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        install(&src, &root, false).unwrap();
+
+        // Invalid names rejected cleanly.
+        assert!(set_enabled("../etc", &root, false).is_err());
+        assert!(set_enabled(".hidden", &root, true).is_err());
+
+        // Idempotent enable/disable on regular package.
+        set_enabled("safe", &root, true).unwrap();
+        set_enabled("safe", &root, false).unwrap();
+        set_enabled("safe", &root, false).unwrap();
+        assert!(root.join("safe/.disabled").is_file());
+        set_enabled("safe", &root, true).unwrap();
+        assert!(!root.join("safe/.disabled").exists());
+
+        // Group-writable root (0o770) or package dir (0o775) fails closed.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(set_enabled("safe", &root, false)
+            .unwrap_err()
+            .contains("chmod go-w"));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let pkg_dir = root.join("safe");
+        std::fs::set_permissions(&pkg_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(set_enabled("safe", &root, false)
+            .unwrap_err()
+            .contains("chmod go-w"));
+        std::fs::set_permissions(&pkg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Symlinked .disabled fails closed on BOTH disable (decoy never truncated) and enable.
+        let decoy = base.join("decoy");
+        std::fs::write(&decoy, "preserve-me").unwrap();
+        let marker = pkg_dir.join(DISABLED_MARKER);
+        std::os::unix::fs::symlink(&decoy, &marker).unwrap();
+        assert!(set_enabled("safe", &root, false).is_err());
+        assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "preserve-me");
+        assert!(set_enabled("safe", &root, true)
+            .unwrap_err()
+            .contains("not a regular file"));
+        assert!(std::fs::symlink_metadata(&marker).is_ok());
+        std::fs::remove_file(&marker).unwrap();
+
+        // Directory or FIFO at .disabled fails closed on both disable and enable.
+        std::fs::create_dir(&marker).unwrap();
+        assert!(set_enabled("safe", &root, false).is_err());
+        assert!(set_enabled("safe", &root, true).is_err());
+        std::fs::remove_dir(&marker).unwrap();
+
+        extern "C" {
+            fn mkfifo(pathname: *const std::ffi::c_char, mode: u32) -> i32;
+        }
+        let c_fifo = std::ffi::CString::new(marker.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(set_enabled("safe", &root, false).is_err());
+        assert!(set_enabled("safe", &root, true).is_err());
+        std::fs::remove_file(&marker).unwrap();
+
+        // Symlinked plugin.toml is rejected by installed_dir.
+        let real_manifest = base.join("real.toml");
+        std::fs::copy(pkg_dir.join("plugin.toml"), &real_manifest).unwrap();
+        std::fs::remove_file(pkg_dir.join("plugin.toml")).unwrap();
+        std::os::unix::fs::symlink(&real_manifest, pkg_dir.join("plugin.toml")).unwrap();
+        assert!(set_enabled("safe", &root, false).is_err());
     }
 }

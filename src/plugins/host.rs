@@ -18,9 +18,10 @@
 
 use super::manifest::{self, Manifest, Package, Restart};
 use super::protocol::{self, Message};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
@@ -41,6 +42,98 @@ pub enum Update {
 }
 
 pub type Sink = Arc<dyn Fn(Update) + Send + Sync>;
+pub type StatusNotify = Arc<dyn Fn() + Send + Sync>;
+
+/// Live supervisor state tracked per active plugin inside [`FencedSink`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuntimeStatus {
+    pub running: bool,
+    pub last_log: Option<String>,
+}
+
+/// Result of attempting to dispatch an API 2 `invoke` event to a plugin's stdin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvokeOutcome {
+    Sent { seq: u64 },
+    InvalidInput,
+    NotRunning,
+    UnsupportedApi,
+    RateLimited,
+    WouldBlock,
+    BrokenPipe,
+}
+
+pub const ACTION_RATE_LIMIT_MAX: usize = 4;
+pub const ACTION_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(1);
+
+/// Per-plugin sliding-window rate limiter shared by `invoke` and URL actions.
+#[derive(Debug)]
+pub struct ActionRateLimiter {
+    max_events: usize,
+    window: Duration,
+    windows: HashMap<String, VecDeque<Instant>>,
+}
+
+impl Default for ActionRateLimiter {
+    fn default() -> Self {
+        Self::new(ACTION_RATE_LIMIT_MAX, ACTION_RATE_LIMIT_WINDOW)
+    }
+}
+
+impl ActionRateLimiter {
+    pub fn new(max_events: usize, window: Duration) -> Self {
+        Self {
+            max_events: max_events.max(1),
+            window,
+            windows: HashMap::new(),
+        }
+    }
+
+    fn prune(entries: &mut VecDeque<Instant>, now: Instant, window: Duration) {
+        while let Some(&oldest) = entries.front() {
+            if now.saturating_duration_since(oldest) >= window {
+                entries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn can_accept(&mut self, plugin: &str, now: Instant) -> bool {
+        let Some(entries) = self.windows.get_mut(plugin) else {
+            return true;
+        };
+        Self::prune(entries, now, self.window);
+        if entries.is_empty() {
+            self.windows.remove(plugin);
+            return true;
+        }
+        entries.len() < self.max_events
+    }
+
+    pub fn record(&mut self, plugin: &str, now: Instant) {
+        let entries = self.windows.entry(plugin.to_string()).or_default();
+        Self::prune(entries, now, self.window);
+        entries.push_back(now);
+    }
+
+    pub fn check_and_record(&mut self, plugin: &str, now: Instant) -> bool {
+        if !self.can_accept(plugin, now) {
+            return false;
+        }
+        self.record(plugin, now);
+        true
+    }
+
+    pub fn retain_plugins(&mut self, active: &HashSet<&str>) {
+        self.windows
+            .retain(|name, _| active.contains(name.as_str()));
+    }
+
+    pub fn clear(&mut self) {
+        self.windows.clear();
+    }
+}
 
 const FIRST_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
@@ -54,6 +147,9 @@ const SIGKILL: i32 = 9;
 const P_PID: i32 = 1;
 const WEXITED: i32 = 4;
 const WNOWAIT: i32 = 0x0100_0000;
+const F_GETFL: i32 = 3;
+const F_SETFL: i32 = 4;
+const PIPE_BUF_LIMIT: usize = 4096;
 
 /// Metadata stamp for change detection (includes `mode`/`ctime` so `chmod` diffs).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,14 +223,18 @@ pub struct ReconcileReport {
 
 struct FencedSink {
     active_gens: HashMap<String, u64>,
+    statuses: HashMap<String, RuntimeStatus>,
     sink: Sink,
+    status_notify: Option<StatusNotify>,
 }
 
 impl FencedSink {
-    fn new(sink: Sink) -> Arc<Mutex<Self>> {
+    fn new(sink: Sink, status_notify: Option<StatusNotify>) -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             active_gens: HashMap::new(),
+            statuses: HashMap::new(),
             sink,
+            status_notify,
         }))
     }
 
@@ -147,33 +247,149 @@ impl FencedSink {
     }
 
     fn register(gate: &Mutex<Self>, plugin: &str, generation: u64, clear_existing: bool) {
-        if let Ok(mut guard) = gate.lock() {
+        let notify = if let Ok(mut guard) = gate.lock() {
             guard.active_gens.insert(plugin.to_string(), generation);
+            guard
+                .statuses
+                .insert(plugin.to_string(), RuntimeStatus::default());
             if clear_existing {
                 (guard.sink)(Update::Clear {
                     plugin: plugin.to_string(),
                     id: None,
                 });
             }
+            guard.status_notify.clone()
+        } else {
+            None
+        };
+        if let Some(notify) = notify {
+            notify();
         }
     }
 
     fn remove_and_clear(gate: &Mutex<Self>, plugin: &str) {
-        if let Ok(mut guard) = gate.lock() {
+        let notify = if let Ok(mut guard) = gate.lock() {
             guard.active_gens.remove(plugin);
+            guard.statuses.remove(plugin);
             (guard.sink)(Update::Clear {
                 plugin: plugin.to_string(),
                 id: None,
             });
+            guard.status_notify.clone()
+        } else {
+            None
+        };
+        if let Some(notify) = notify {
+            notify();
         }
     }
 
     fn rollback(gate: &Mutex<Self>, plugin: &str, generation: u64) {
-        if let Ok(mut guard) = gate.lock() {
+        let notify = if let Ok(mut guard) = gate.lock() {
             if guard.active_gens.get(plugin) == Some(&generation) {
                 guard.active_gens.remove(plugin);
+                guard.statuses.remove(plugin);
+                guard.status_notify.clone()
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(notify) = notify {
+            notify();
         }
+    }
+
+    fn set_running(gate: &Mutex<Self>, plugin: &str, generation: u64, running: bool) {
+        let notify = if let Ok(mut guard) = gate.lock() {
+            if guard.active_gens.get(plugin) == Some(&generation) {
+                let entry = guard.statuses.entry(plugin.to_string()).or_default();
+                if entry.running != running {
+                    entry.running = running;
+                    guard.status_notify.clone()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
+    fn record_log(gate: &Mutex<Self>, plugin: &str, generation: u64, raw: &str) {
+        let clean = protocol::sanitize_status_line(raw, protocol::MAX_STATUS_LOG_CHARS);
+        if clean.is_empty() {
+            return;
+        }
+        let notify = if let Ok(mut guard) = gate.lock() {
+            if guard.active_gens.get(plugin) == Some(&generation) {
+                let entry = guard.statuses.entry(plugin.to_string()).or_default();
+                if entry.last_log.as_deref() != Some(clean.as_str()) {
+                    entry.last_log = Some(clean);
+                    guard.status_notify.clone()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
+    fn set_stopped_with_log(
+        gate: &Mutex<Self>,
+        plugin: &str,
+        generation: u64,
+        raw_log: Option<&str>,
+    ) {
+        let clean = raw_log
+            .map(|line| protocol::sanitize_status_line(line, protocol::MAX_STATUS_LOG_CHARS))
+            .filter(|s| !s.is_empty());
+        let notify = if let Ok(mut guard) = gate.lock() {
+            if guard.active_gens.get(plugin) == Some(&generation) {
+                let entry = guard.statuses.entry(plugin.to_string()).or_default();
+                let mut changed = false;
+                if entry.running {
+                    entry.running = false;
+                    changed = true;
+                }
+                if let Some(msg) = clean {
+                    if entry.last_log.as_deref() != Some(msg.as_str()) {
+                        entry.last_log = Some(msg);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    guard.status_notify.clone()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
+    fn snapshot_statuses(gate: &Mutex<Self>) -> HashMap<String, RuntimeStatus> {
+        gate.lock()
+            .map(|guard| guard.statuses.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -183,6 +399,7 @@ struct StopState {
     finished: bool,
     pgid: Option<u32>,
     stdin: Option<ChildStdin>,
+    stdin_nonblock: bool,
 }
 
 struct StopSignal {
@@ -200,6 +417,7 @@ impl StopSignal {
                 finished: false,
                 pgid: None,
                 stdin: None,
+                stdin_nonblock: false,
             }),
             cvar: Condvar::new(),
             isolate_pgrp,
@@ -220,6 +438,7 @@ impl StopSignal {
                 return;
             }
             state.stopped = true;
+            state.stdin_nonblock = false;
             drop(state.stdin.take());
             if let Some(pgid) = state.pgid {
                 signal_target(pgid, SIGTERM, self.isolate_pgrp);
@@ -231,6 +450,7 @@ impl StopSignal {
     fn force_kill_if_running(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.killed = true;
+            state.stdin_nonblock = false;
             drop(state.stdin.take());
             if let Some(pgid) = state.pgid {
                 signal_target(pgid, SIGKILL, self.isolate_pgrp);
@@ -279,8 +499,48 @@ impl StopSignal {
         if let Ok(mut state) = self.state.lock() {
             state.finished = true;
             state.pgid = None;
+            state.stdin_nonblock = false;
             drop(state.stdin.take());
             self.cvar.notify_all();
+        }
+    }
+}
+
+fn set_fd_nonblock(fd: std::os::unix::io::RawFd) -> bool {
+    extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    // SAFETY: `fd` is a valid owned pipe file descriptor. C `fcntl` is variadic;
+    // `F_GETFL` takes no extra args and `F_SETFL` takes one `c_int` flags arg.
+    unsafe {
+        let flags = fcntl(fd, F_GETFL);
+        if flags < 0 {
+            return false;
+        }
+        fcntl(fd, F_SETFL, flags | crate::util::O_NONBLOCK) >= 0
+    }
+}
+
+enum PipeWriteError {
+    WouldBlock,
+    BrokenOrFatal,
+}
+
+/// Issue one atomic non-blocking `write(2)` of a single NDJSON line `<= PIPE_BUF`.
+/// Never uses `writeln!` or `write_all` so partial JSON frames cannot occur.
+fn write_atomic_nonblock(stdin: &mut ChildStdin, payload: &[u8]) -> Result<(), PipeWriteError> {
+    if payload.is_empty() || payload.len() > PIPE_BUF_LIMIT {
+        return Err(PipeWriteError::BrokenOrFatal);
+    }
+    loop {
+        match stdin.write(payload) {
+            Ok(n) if n == payload.len() => return Ok(()),
+            Ok(_) => return Err(PipeWriteError::BrokenOrFatal),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(PipeWriteError::WouldBlock);
+            }
+            Err(_) => return Err(PipeWriteError::BrokenOrFatal),
         }
     }
 }
@@ -365,6 +625,7 @@ fn stop_instances(targets: &[Arc<StopSignal>], grace: Duration) {
 
 struct SupervisedEntry {
     fingerprint: PackageFingerprint,
+    api: u32,
     stop: Arc<StopSignal>,
 }
 
@@ -373,20 +634,33 @@ pub struct Host {
     gate: Arc<Mutex<FencedSink>>,
     entries: HashMap<String, SupervisedEntry>,
     active_stops: Mutex<Vec<Arc<StopSignal>>>,
+    rate_limiter: ActionRateLimiter,
     next_gen: u64,
+    next_invoke_seq: u64,
     isolate_pgrp: bool,
     stop_grace: Duration,
 }
 
 impl Host {
     /// Create an empty daemon host (process-group isolated).
+    #[cfg(test)]
     pub fn new(data_root: PathBuf, sink: Sink) -> Self {
+        Self::new_with_status_notify(data_root, sink, None)
+    }
+
+    pub fn new_with_status_notify(
+        data_root: PathBuf,
+        sink: Sink,
+        status_notify: Option<StatusNotify>,
+    ) -> Self {
         Self {
             data_root,
-            gate: FencedSink::new(sink),
+            gate: FencedSink::new(sink, status_notify),
             entries: HashMap::new(),
             active_stops: Mutex::new(Vec::new()),
+            rate_limiter: ActionRateLimiter::default(),
             next_gen: 0,
+            next_invoke_seq: 0,
             isolate_pgrp: true,
             stop_grace: DEFAULT_STOP_GRACE,
         }
@@ -403,15 +677,106 @@ impl Host {
     pub fn start_foreground(package: Package, data_root: PathBuf, sink: Sink) -> Self {
         let mut host = Self {
             data_root,
-            gate: FencedSink::new(sink),
+            gate: FencedSink::new(sink, None),
             entries: HashMap::new(),
             active_stops: Mutex::new(Vec::new()),
+            rate_limiter: ActionRateLimiter::default(),
             next_gen: 0,
+            next_invoke_seq: 0,
             isolate_pgrp: false,
             stop_grace: DEFAULT_STOP_GRACE,
         };
         host.reconcile(vec![package], false);
         host
+    }
+
+    /// Snapshot live generation-fenced supervisor statuses for every active entry.
+    #[cfg(test)]
+    pub fn runtime_statuses(&self) -> HashMap<String, RuntimeStatus> {
+        FencedSink::snapshot_statuses(&self.gate)
+    }
+
+    /// Shared handle to live status map for lock-light reads from `PluginLoader`.
+    pub(crate) fn status_snapshot_reader(
+        &self,
+    ) -> impl Fn() -> HashMap<String, RuntimeStatus> + Send + Sync {
+        let gate = self.gate.clone();
+        move || FencedSink::snapshot_statuses(&gate)
+    }
+
+    /// Deliver one rate-limited, non-blocking API 2 `invoke` NDJSON line to `plugin`'s stdin.
+    pub fn invoke(&mut self, plugin: &str, id: &str, token: &str) -> InvokeOutcome {
+        self.invoke_at(plugin, id, token, Instant::now())
+    }
+
+    pub(crate) fn invoke_at(
+        &mut self,
+        plugin: &str,
+        id: &str,
+        token: &str,
+        now: Instant,
+    ) -> InvokeOutcome {
+        if !protocol::valid_id(id) || protocol::validate_invoke_token(token).is_err() {
+            return InvokeOutcome::InvalidInput;
+        }
+        let Some(entry) = self.entries.get(plugin) else {
+            return InvokeOutcome::NotRunning;
+        };
+        if entry.api < manifest::API_V2 {
+            return InvokeOutcome::UnsupportedApi;
+        }
+        if entry.stop.is_stopped() || entry.stop.is_finished() {
+            return InvokeOutcome::NotRunning;
+        }
+        if !self.rate_limiter.can_accept(plugin, now) {
+            return InvokeOutcome::RateLimited;
+        }
+        let seq = self.next_invoke_seq.wrapping_add(1).max(1);
+        let Ok(mut payload) = serde_json::to_vec(&protocol::InvokeEvent::new(id, token, seq))
+        else {
+            return InvokeOutcome::InvalidInput;
+        };
+        payload.push(b'\n');
+        if payload.len() > PIPE_BUF_LIMIT {
+            return InvokeOutcome::InvalidInput;
+        }
+
+        let write_result = {
+            let Ok(mut state) = entry.stop.state.lock() else {
+                return InvokeOutcome::NotRunning;
+            };
+            if state.stopped || state.finished || !state.stdin_nonblock {
+                return InvokeOutcome::NotRunning;
+            }
+            let Some(stdin) = state.stdin.as_mut() else {
+                return InvokeOutcome::NotRunning;
+            };
+            match write_atomic_nonblock(stdin, &payload) {
+                Ok(()) => Ok(()),
+                Err(PipeWriteError::WouldBlock) => Err(PipeWriteError::WouldBlock),
+                Err(PipeWriteError::BrokenOrFatal) => {
+                    state.stdin_nonblock = false;
+                    drop(state.stdin.take());
+                    Err(PipeWriteError::BrokenOrFatal)
+                }
+            }
+        };
+
+        match write_result {
+            Ok(()) => {
+                self.next_invoke_seq = seq;
+                self.rate_limiter.record(plugin, now);
+                InvokeOutcome::Sent { seq }
+            }
+            Err(PipeWriteError::WouldBlock) => {
+                log::warn!("plugin {plugin}: stdin full, dropping invoke for {id}");
+                InvokeOutcome::WouldBlock
+            }
+            Err(PipeWriteError::BrokenOrFatal) => {
+                log::debug!("plugin {plugin}: stdin closed, dropping invoke for {id}");
+                InvokeOutcome::BrokenPipe
+            }
+        }
     }
 
     /// Convenience starter used by unit tests.
@@ -504,6 +869,8 @@ impl Host {
         }
 
         self.sync_active_stops();
+        let active_names: HashSet<&str> = self.entries.keys().map(String::as_str).collect();
+        self.rate_limiter.retain_plugins(&active_names);
         report
     }
 
@@ -516,6 +883,7 @@ impl Host {
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
         let generation = self.next_gen;
         let name = package.manifest.name.clone();
+        let api = package.manifest.api;
         let stop = StopSignal::new(self.isolate_pgrp);
         FencedSink::register(&self.gate, &name, generation, clear_existing);
 
@@ -532,8 +900,14 @@ impl Host {
             .spawn(move || runner.supervise())
         {
             Ok(_) => {
-                self.entries
-                    .insert(name, SupervisedEntry { fingerprint, stop });
+                self.entries.insert(
+                    name,
+                    SupervisedEntry {
+                        fingerprint,
+                        api,
+                        stop,
+                    },
+                );
                 true
             }
             Err(error) => {
@@ -565,12 +939,19 @@ impl Host {
             .lock()
             .map(|mut s| std::mem::take(&mut *s))
             .unwrap_or_default();
-        if let Ok(mut guard) = self.gate.lock() {
+        let notify = if let Ok(mut guard) = self.gate.lock() {
             let names: Vec<String> = guard.active_gens.keys().cloned().collect();
             guard.active_gens.clear();
+            guard.statuses.clear();
             for plugin in names {
                 (guard.sink)(Update::Clear { plugin, id: None });
             }
+            guard.status_notify.clone()
+        } else {
+            None
+        };
+        if let Some(notify) = notify {
+            notify();
         }
         stop_instances(&stops, self.stop_grace);
     }
@@ -629,6 +1010,11 @@ struct Runner {
     stop: Arc<StopSignal>,
 }
 
+struct RunOutcome {
+    success: bool,
+    error: Option<String>,
+}
+
 impl Runner {
     fn supervise(self) {
         let _finish = FinishGuard(self.stop.clone());
@@ -651,9 +1037,13 @@ impl Runner {
                             && loaded.manifest == self.package.manifest => {}
                     Ok(_) => break,
                     Err(error) => {
-                        log::warn!(
-                            "plugin {name} failed re-validation before restart: {}",
-                            sanitize_log_line(&error)
+                        let clean = sanitize_log_line(&error);
+                        log::warn!("plugin {name} failed re-validation before restart: {clean}");
+                        FencedSink::set_stopped_with_log(
+                            &self.gate,
+                            &name,
+                            self.generation,
+                            Some(&clean),
                         );
                         break;
                     }
@@ -661,7 +1051,7 @@ impl Runner {
             }
             attempt += 1;
             let started = Instant::now();
-            let success = self.run_once();
+            let outcome = self.run_once();
             FencedSink::emit_if_current(
                 &self.gate,
                 &name,
@@ -673,15 +1063,35 @@ impl Runner {
             );
             let restart = match self.package.manifest.restart {
                 Restart::Never => false,
-                Restart::OnFailure => !success,
+                Restart::OnFailure => !outcome.success,
                 Restart::Always => true,
             };
             if !restart || self.stop.is_stopped() {
+                if !self.stop.is_stopped() {
+                    FencedSink::set_stopped_with_log(
+                        &self.gate,
+                        &name,
+                        self.generation,
+                        outcome.error.as_deref(),
+                    );
+                } else {
+                    FencedSink::set_running(&self.gate, &name, self.generation, false);
+                }
                 break;
             }
             if started.elapsed() >= HEALTHY_RUN {
                 backoff = FIRST_BACKOFF;
             }
+            let status_note = match outcome.error {
+                Some(err) => format!("{err} (restarting in {}s)", backoff.as_secs()),
+                None => format!("restarting in {}s", backoff.as_secs()),
+            };
+            FencedSink::set_stopped_with_log(
+                &self.gate,
+                &name,
+                self.generation,
+                Some(&status_note),
+            );
             log::info!("plugin {name} exited; restarting in {}s", backoff.as_secs());
             if self.stop.wait_backoff(backoff) {
                 break;
@@ -690,7 +1100,7 @@ impl Runner {
         }
     }
 
-    fn run_once(&self) -> bool {
+    fn run_once(&self) -> RunOutcome {
         let name = &self.package.manifest.name;
         if let Some(parent) = self.data_root.parent() {
             match super::check_parent_dir(&self.data_root) {
@@ -701,7 +1111,10 @@ impl Runner {
                             "plugin {name} data parent unsafe: {}",
                             sanitize_log_line(&error.to_string())
                         );
-                        return false;
+                        return RunOutcome {
+                            success: false,
+                            error: Some("plugin data parent directory unsafe".into()),
+                        };
                     }
                 }
                 Err(error) => {
@@ -709,7 +1122,10 @@ impl Runner {
                         "plugin {name} data parent unsafe: {}",
                         sanitize_log_line(&error)
                     );
-                    return false;
+                    return RunOutcome {
+                        success: false,
+                        error: Some("plugin data parent directory unsafe".into()),
+                    };
                 }
             }
         }
@@ -718,7 +1134,10 @@ impl Runner {
                 "plugin {name} data root unsafe: {}",
                 sanitize_log_line(&error.to_string())
             );
-            return false;
+            return RunOutcome {
+                success: false,
+                error: Some("plugin data directory unsafe".into()),
+            };
         }
         let data = self.data_root.join(name);
         if let Err(error) = ensure_private_dir(&data, 0o700) {
@@ -726,16 +1145,23 @@ impl Runner {
                 "plugin {name} data dir unsafe: {}",
                 sanitize_log_line(&error.to_string())
             );
-            return false;
+            return RunOutcome {
+                success: false,
+                error: Some("plugin data directory unsafe".into()),
+            };
         }
         if self.stop.is_stopped() {
-            return true;
+            return RunOutcome {
+                success: true,
+                error: None,
+            };
         }
 
+        let api = self.package.manifest.api;
         let mut cmd = Command::new(&self.package.program);
         cmd.args(&self.package.manifest.args)
             .current_dir(&self.package.dir)
-            .env("NAARCHY_API", manifest::API_VERSION.to_string())
+            .env("NAARCHY_API", api.to_string())
             .env("NAARCHY_PLUGIN", name)
             .env("NAARCHY_PLUGIN_DIR", &self.package.dir)
             .env("NAARCHY_PLUGIN_DATA", &data)
@@ -750,21 +1176,39 @@ impl Runner {
             Ok(child) => child,
             Err(error) => {
                 log::warn!("plugin {name} failed to start: {error}");
-                return false;
+                return RunOutcome {
+                    success: false,
+                    error: Some(format!("failed to start ({})", error.kind())),
+                };
             }
         };
         let pid = child.id();
 
-        // Keep stdin open for the life of the child: EOF means "Naarchy is gone".
+        // Set O_NONBLOCK on our write end before sending `hello` so future API 2
+        // `invoke` writes are atomic (<= PIPE_BUF) and never block supervision.
         let mut stdin = child.stdin.take();
+        let mut stdin_nonblock = false;
         if let Some(input) = stdin.as_mut() {
-            if let Ok(hello) = serde_json::to_string(&protocol::Hello::new(name)) {
-                let _ = writeln!(input, "{hello}");
-                let _ = input.flush();
+            stdin_nonblock = set_fd_nonblock(input.as_raw_fd());
+            if let Ok(mut hello) = serde_json::to_vec(&protocol::Hello::new(api, name)) {
+                hello.push(b'\n');
+                let write_ok = if stdin_nonblock {
+                    matches!(
+                        write_atomic_nonblock(input, &hello),
+                        Ok(()) | Err(PipeWriteError::WouldBlock)
+                    )
+                } else {
+                    input.write_all(&hello).is_ok()
+                };
+                if !write_ok {
+                    stdin_nonblock = false;
+                    stdin = None;
+                }
             }
         }
 
         // Register (pgid, stdin) under StopSignal; if stopped mid-spawn, terminate immediately.
+        let mut started_live = false;
         if let Ok(mut state) = self.stop.state.lock() {
             state.pgid = Some(pid);
             if state.killed {
@@ -775,7 +1219,12 @@ impl Runner {
                 signal_target(pid, SIGTERM, self.stop.isolate_pgrp);
             } else {
                 state.stdin = stdin;
+                state.stdin_nonblock = stdin_nonblock;
+                started_live = true;
             }
+        }
+        if started_live {
+            FencedSink::set_running(&self.gate, name, self.generation, true);
         }
 
         if let Some(stderr) = child.stderr.take() {
@@ -792,7 +1241,7 @@ impl Runner {
             std::thread::Builder::new()
                 .name(format!("naarchy-plugin-{plugin}-stdout"))
                 .spawn(move || {
-                    read_messages(stdout, |message| match message {
+                    read_messages(stdout, api, |message| match message {
                         Message::Upsert(activity) => FencedSink::emit_if_current(
                             &gate,
                             &plugin,
@@ -812,7 +1261,10 @@ impl Runner {
                             },
                         ),
                         Message::Log { level, message } => {
-                            log::log!(level, "plugin {plugin}: {message}")
+                            log::log!(level, "plugin {plugin}: {message}");
+                            if level != log::Level::Debug {
+                                FencedSink::record_log(&gate, &plugin, generation, &message);
+                            }
                         }
                     });
                 })
@@ -830,12 +1282,14 @@ impl Runner {
                     match child.try_wait() {
                         Ok(Some(status)) => {
                             state.pgid = None;
+                            state.stdin_nonblock = false;
                             drop(state.stdin.take());
                             Some(Ok(status))
                         }
                         Ok(None) => None,
                         Err(e) => {
                             state.pgid = None;
+                            state.stdin_nonblock = false;
                             drop(state.stdin.take());
                             Some(Err(e))
                         }
@@ -860,6 +1314,7 @@ impl Runner {
                     signal_target(pid, SIGKILL, true);
                 }
                 state.pgid = None;
+                state.stdin_nonblock = false;
                 drop(state.stdin.take());
             }
         }
@@ -877,10 +1332,21 @@ impl Runner {
             Ok(status) => {
                 if !status.success() && !self.stop.is_stopped() {
                     log::warn!("plugin {name} exited with {status}");
+                    RunOutcome {
+                        success: false,
+                        error: Some(format!("exited with {status}")),
+                    }
+                } else {
+                    RunOutcome {
+                        success: status.success(),
+                        error: None,
+                    }
                 }
-                status.success()
             }
-            Err(_) => false,
+            Err(_) => RunOutcome {
+                success: false,
+                error: Some("plugin process failed".into()),
+            },
         }
     }
 }
@@ -926,17 +1392,12 @@ fn drain_stderr(stderr: impl Read, label: &str) {
 }
 
 fn sanitize_log_line(line: &str) -> String {
-    line.chars()
-        .take(512)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .trim()
-        .to_string()
+    protocol::sanitize_status_line(line, 512)
 }
 
 /// Read newline-delimited messages with a hard per-line memory bound.
 /// Oversized lines are skipped up to their newline, never buffered whole.
-pub fn read_messages(reader: impl Read, mut on_message: impl FnMut(Message)) {
+pub fn read_messages(reader: impl Read, api: u32, mut on_message: impl FnMut(Message)) {
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::with_capacity(1024);
     loop {
@@ -960,7 +1421,7 @@ pub fn read_messages(reader: impl Read, mut on_message: impl FnMut(Message)) {
             continue;
         }
         if let Ok(line) = std::str::from_utf8(&buf) {
-            if let Some(message) = protocol::parse_line(line.trim_end()) {
+            if let Some(message) = protocol::parse_line_for_api(line.trim_end(), api) {
                 on_message(message);
             }
         }
@@ -979,7 +1440,13 @@ mod tests {
         }
     }
 
-    fn write_pkg(root: &Path, name: &str, restart: &str, script: &str) -> Package {
+    fn write_pkg_with_api(
+        root: &Path,
+        name: &str,
+        api: u32,
+        restart: &str,
+        script: &str,
+    ) -> Package {
         let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -987,7 +1454,7 @@ mod tests {
         std::fs::write(
             &manifest_path,
             format!(
-                "name = \"{name}\"\nversion = \"1\"\napi = 1\nexec = \"run\"\nrestart = \"{restart}\"\n"
+                "name = \"{name}\"\nversion = \"1\"\napi = {api}\nexec = \"run\"\nrestart = \"{restart}\"\n"
             ),
         )
         .unwrap();
@@ -996,6 +1463,10 @@ mod tests {
         std::fs::write(&run, script).unwrap();
         std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
         manifest::load(&dir).unwrap()
+    }
+
+    fn write_pkg(root: &Path, name: &str, restart: &str, script: &str) -> Package {
+        write_pkg_with_api(root, name, manifest::API_V1, restart, script)
     }
 
     fn test_sink() -> (Sink, std::sync::mpsc::Receiver<Update>) {
@@ -1017,7 +1488,7 @@ mod tests {
         input.extend_from_slice(br#"{"type":"clear","id":"a"}"#);
         // No trailing newline: the last line still counts.
         let mut seen = Vec::new();
-        read_messages(&input[..], |m| seen.push(m));
+        read_messages(&input[..], manifest::API_V2, |m| seen.push(m));
         assert_eq!(seen.len(), 2);
         assert!(matches!(&seen[0], Message::Upsert(a) if a.title == "first"));
         assert_eq!(seen[1], Message::Clear(Some("a".into())));
@@ -1232,10 +1703,13 @@ mod tests {
     #[test]
     fn fenced_sink_blocks_late_stale_generation_updates() {
         let (sink, rx) = test_sink();
-        let gate = FencedSink::new(sink);
+        let gate = FencedSink::new(sink, None);
         FencedSink::register(&gate, "p", 1, false);
-        // Replace gen 1 -> gen 2 (synchronously emits Clear).
+        FencedSink::set_running(&gate, "p", 1, true);
+        // Replace gen 1 -> gen 2 (synchronously emits Clear and resets RuntimeStatus).
         FencedSink::register(&gate, "p", 2, true);
+        FencedSink::set_running(&gate, "p", 2, true);
+        FencedSink::record_log(&gate, "p", 2, "gen-2 ok");
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             Update::Clear {
@@ -1251,6 +1725,7 @@ mod tests {
             detail: String::new(),
             started_at: None,
             priority: 40,
+            action: None,
         };
         FencedSink::emit_if_current(
             &gate,
@@ -1261,7 +1736,8 @@ mod tests {
                 activity: act2.clone(),
             },
         );
-        // Dying gen 1 tries to emit a stale Upsert and a stale exit Clear — both MUST be dropped!
+        // Dying gen 1 tries to emit stale Upsert/Clear/status/log — ALL MUST be dropped!
+        FencedSink::set_stopped_with_log(&gate, "p", 1, Some("gen-1 died"));
         let act1 = protocol::Activity {
             title: "gen-1-stale".into(),
             ..act2.clone()
@@ -1290,5 +1766,303 @@ mod tests {
             board.apply(u);
         }
         assert_eq!(board.headline(0).unwrap().text, "gen-2");
+        let statuses = FencedSink::snapshot_statuses(&gate);
+        assert_eq!(
+            statuses.get("p"),
+            Some(&RuntimeStatus {
+                running: true,
+                last_log: Some("gen-2 ok".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn api_v2_invoke_delivers_ndjson_enforces_rate_limits_and_handles_broken_and_full_pipes() {
+        let base =
+            std::env::temp_dir().join(format!("naarchy-inv-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(base.clone());
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1) API 2 plugin verifies NAARCHY_API=2 and hello.api==2, emits invoke activity,
+        //    then echoes every received invoke line back as an activity detail.
+        let v2_script = r#"#!/bin/sh
+read hello
+case "$hello" in *'"api":2'*) ;; *) exit 3;; esac
+[ "$NAARCHY_API" = "2" ] || exit 4
+printf '{"type":"log","level":"warn","message":"\\u001b[31mready\\u001b[0m"}\n'
+printf 'raw-stderr-secret-must-not-appear\n' >&2
+printf '{"type":"activity","id":"item-1","title":"ready","action":{"kind":"invoke","token":"focus-9"}}\n'
+while IFS= read -r line; do
+  printf '{"type":"activity","id":"echo","title":"invoked","detail":"%s"}\n' "$(printf '%s' "$line" | tr '"' "'")"
+done
+"#;
+        // 2) API 1 plugin verifies hello.api==1 and NAARCHY_API=1, refuses invoke.
+        let v1_script = r#"#!/bin/sh
+read hello
+case "$hello" in *'"api":1'*) ;; *) exit 3;; esac
+[ "$NAARCHY_API" = "1" ] || exit 4
+printf '{"type":"activity","id":"v1","title":"v1-ok","action":{"kind":"url","url":"https://example.com"}}\n'
+read _eof
+"#;
+        // 3) Plugin that immediately closes stdin (fd 0) to verify broken-pipe resilience.
+        let closed_stdin_script = r#"#!/bin/sh
+exec 0<&-
+printf '{"type":"activity","id":"c","title":"closed-stdin"}\n'
+sleep 30
+"#;
+
+        let pkg_v2 = write_pkg_with_api(&base, "alpha", manifest::API_V2, "never", v2_script);
+        let pkg_v1 = write_pkg_with_api(&base, "legacy", manifest::API_V1, "never", v1_script);
+        let pkg_closed = write_pkg_with_api(
+            &base,
+            "closed",
+            manifest::API_V2,
+            "never",
+            closed_stdin_script,
+        );
+
+        let (sink, rx) = test_sink();
+        let mut host =
+            Host::new(base.join("data"), sink).with_stop_grace(Duration::from_millis(200));
+        host.reconcile(vec![pkg_v2, pkg_v1, pkg_closed], false);
+
+        let mut seen = HashSet::new();
+        while seen.len() < 3 {
+            if let Update::Upsert { plugin, activity } =
+                rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            {
+                if plugin == "legacy" {
+                    assert_eq!(activity.action, None, "api = 1 must drop actions");
+                }
+                if plugin == "alpha" && activity.id == "item-1" {
+                    assert_eq!(
+                        activity.action,
+                        Some(protocol::Action::Invoke {
+                            token: "focus-9".into()
+                        })
+                    );
+                }
+                seen.insert(plugin);
+            }
+        }
+
+        // Live RuntimeStatus reflects Running + sanitized Message::Log, never raw stderr.
+        let statuses = host.runtime_statuses();
+        let alpha_status = statuses.get("alpha").unwrap();
+        assert!(alpha_status.running);
+        assert_eq!(alpha_status.last_log.as_deref(), Some("ready"));
+        assert!(
+            !alpha_status
+                .last_log
+                .as_deref()
+                .unwrap_or("")
+                .contains("raw-stderr-secret"),
+            "raw stderr must never leak into UI status"
+        );
+
+        // API 1 plugin refuses invoke; unknown plugin returns NotRunning; bad inputs return InvalidInput.
+        let t0 = Instant::now();
+        assert_eq!(
+            host.invoke_at("legacy", "v1", "tok", t0),
+            InvokeOutcome::UnsupportedApi
+        );
+        assert_eq!(
+            host.invoke_at("missing", "x", "tok", t0),
+            InvokeOutcome::NotRunning
+        );
+        assert_eq!(
+            host.invoke_at("alpha", "bad\nid", "tok", t0),
+            InvokeOutcome::InvalidInput
+        );
+        assert_eq!(
+            host.invoke_at("alpha", "item-1", "bad\ntok", t0),
+            InvokeOutcome::InvalidInput
+        );
+
+        // API 2 plugin receives 4 monotonic invokes within 1s, 5th is rate-limited,
+        // and another plugin ("closed") is NOT affected by alpha's rate limit.
+        for expected_seq in 1..=ACTION_RATE_LIMIT_MAX as u64 {
+            assert_eq!(
+                host.invoke_at("alpha", "item-1", "focus-9", t0),
+                InvokeOutcome::Sent { seq: expected_seq }
+            );
+            let echoed = loop {
+                if let Update::Upsert { plugin, activity } =
+                    rx.recv_timeout(Duration::from_secs(5)).unwrap()
+                {
+                    if plugin == "alpha" && activity.id == "echo" {
+                        break activity.detail;
+                    }
+                }
+            };
+            assert!(
+                echoed.contains(&format!("'seq':{expected_seq}")),
+                "expected seq {expected_seq} in {echoed}"
+            );
+            assert!(echoed.contains("'type':'invoke'") && echoed.contains("'token':'focus-9'"));
+        }
+        assert_eq!(
+            host.invoke_at("alpha", "item-1", "focus-9", t0),
+            InvokeOutcome::RateLimited
+        );
+        // After window elapses, alpha accepts again with monotonic seq 5.
+        assert_eq!(
+            host.invoke_at(
+                "alpha",
+                "item-1",
+                "focus-9",
+                t0 + ACTION_RATE_LIMIT_WINDOW + Duration::from_millis(10)
+            ),
+            InvokeOutcome::Sent { seq: 5 }
+        );
+
+        // Closed stdin plugin handles BrokenPipe cleanly without crashing or wedging supervision;
+        // subsequent invoke sees NotRunning (stdin dropped cleanly).
+        let first_closed = host.invoke_at("closed", "c", "ping", t0);
+        assert!(
+            matches!(
+                first_closed,
+                InvokeOutcome::BrokenPipe | InvokeOutcome::NotRunning
+            ),
+            "got {first_closed:?}"
+        );
+        assert_eq!(
+            host.invoke_at("closed", "c", "ping", t0),
+            InvokeOutcome::NotRunning
+        );
+
+        // 4) Non-blocking full-pipe WouldBlock safety: a plugin that never reads stdin cannot
+        //    block Host::invoke; draining afterward preserves clean uncorrupted NDJSON frames.
+        let out_file = base.join("drained.jsonl");
+        let full_pipe_script = r#"#!/usr/bin/env python3
+import fcntl, signal, sys, time
+
+F_SETPIPE_SZ = 1031
+try:
+    fcntl.fcntl(0, F_SETPIPE_SZ, 4096)
+except OSError:
+    pass
+
+sys.stdout.write('{"type":"activity","id":"blk","title":"ready"}\n')
+sys.stdout.flush()
+
+def drain(_sig, _frame):
+    data = sys.stdin.read()
+    with open("__OUT__", "w", encoding="utf-8") as fh:
+        fh.write(data)
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, drain)
+time.sleep(30)
+"#
+        .replace("__OUT__", &out_file.to_string_lossy());
+        let pkg_full =
+            write_pkg_with_api(&base, "full", manifest::API_V2, "never", &full_pipe_script);
+        host.reconcile(vec![pkg_full], false);
+        loop {
+            if let Update::Upsert { plugin, .. } = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            {
+                if plugin == "full" {
+                    break;
+                }
+            }
+        }
+        // Pump invokes advancing virtual clock past rate-limit window until WouldBlock hits.
+        let mut t = Instant::now();
+        let long_tok = "k".repeat(120);
+        let mut saw_would_block = false;
+        let wall_start = Instant::now();
+        for _ in 0..2000 {
+            t += Duration::from_secs(2);
+            match host.invoke_at("full", "blk", &long_tok, t) {
+                InvokeOutcome::Sent { .. } => {}
+                InvokeOutcome::WouldBlock => {
+                    saw_would_block = true;
+                    break;
+                }
+                other => panic!("unexpected full-pipe outcome: {other:?}"),
+            }
+        }
+        assert!(
+            saw_would_block,
+            "expected non-blocking WouldBlock once pipe fills"
+        );
+        assert!(
+            wall_start.elapsed() < Duration::from_secs(2),
+            "full-pipe writes must never block"
+        );
+
+        // Stop host -> triggers SIGTERM drain handler -> every buffered frame must parse as valid JSON.
+        host.shutdown();
+        let drained = std::fs::read_to_string(&out_file).unwrap();
+        let lines: Vec<&str> = drained.lines().collect();
+        assert!(lines.len() >= 2, "expected hello + invoke lines");
+        for line in lines {
+            let val: serde_json::Value =
+                serde_json::from_str(line).expect("every buffered NDJSON frame must be intact");
+            assert!(val["type"] == "hello" || val["type"] == "invoke");
+        }
+    }
+
+    #[test]
+    fn runtime_status_reports_stopped_on_clean_exit_and_crash_backoff() {
+        let base =
+            std::env::temp_dir().join(format!("naarchy-st-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(base.clone());
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (sink, rx) = test_sink();
+        let mut host = Host::new(base.join("data"), sink);
+
+        let once_pkg = write_pkg(
+            &base,
+            "once",
+            "never",
+            "#!/bin/sh\nread hello\nprintf '{\"type\":\"log\",\"level\":\"info\",\"message\":\"finished cleanly\"}\\n'\n",
+        );
+        let crash_pkg = write_pkg(&base, "crasher", "always", "#!/bin/sh\nexit 7\n");
+        host.reconcile(vec![once_pkg, crash_pkg], false);
+        assert!(host.wait_entry_finished("once", Duration::from_secs(5)));
+        // Wait until crasher emits its exit Clear (now sleeping in 2s backoff).
+        loop {
+            if let Update::Clear { plugin, id: None } =
+                rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            {
+                if plugin == "crasher" {
+                    break;
+                }
+            }
+        }
+        // Small settle for supervise() to record backoff status right after emit_if_current.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let st = host.runtime_statuses();
+            if st.get("crasher").is_some_and(|s| {
+                !s.running
+                    && s.last_log
+                        .as_deref()
+                        .is_some_and(|l| l.contains("restarting"))
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let st = host.runtime_statuses();
+        let once_st = st.get("once").unwrap();
+        assert!(!once_st.running);
+        assert_eq!(once_st.last_log.as_deref(), Some("finished cleanly"));
+        let crash_st = st.get("crasher").unwrap();
+        assert!(!crash_st.running, "backoff plugin must not report Running");
+        assert!(
+            crash_st
+                .last_log
+                .as_deref()
+                .is_some_and(|l| l.contains("exited") && l.contains("restarting")),
+            "got {:?}",
+            crash_st.last_log
+        );
+        host.shutdown();
     }
 }

@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS \
+  HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
+for _na_var in "${!NAARCHY_@}"; do
+  unset "$_na_var"
+done
+unset _na_var
+
 BIN="${BIN:-${CARGO_TARGET_DIR:-./target}/debug/naarchy}"
 if [[ ! -x "$BIN" ]]; then
   cargo build --locked --bins
@@ -214,6 +221,75 @@ ec=$?
 set -e
 [[ "$ec" -eq 2 ]]
 "$BIN" plugin remove t3-live >/dev/null
+"$BIN" plugin list | grep -F 'No plugins'
+
+# Plugin API 2 package: install, list, doctor, disable/enable, foreground run with click action, and unsupported API rejection.
+API2_SRC="$SMOKE_RT/api2-src"
+mkdir -p "$API2_SRC/bin"
+cat > "$API2_SRC/plugin.toml" <<'EOF'
+name = "api2-smoke"
+version = "0.2.0"
+description = "Headless API 2 click-action fixture"
+api = 2
+slot = "live-activity"
+exec = "bin/run"
+restart = "never"
+EOF
+cat > "$API2_SRC/bin/run" <<'EOF'
+#!/bin/sh
+read hello
+case "$hello" in *'"api":2'*) ;; *) exit 3;; esac
+[ "$NAARCHY_API" = "2" ] || exit 4
+printf '{"type":"activity","id":"link-1","title":"CI check","detail":"ready","action":{"kind":"url","url":"https://example.com/status"}}\n'
+EOF
+chmod 700 "$API2_SRC/bin/run"
+"$BIN" plugin install "$API2_SRC" >/dev/null
+"$BIN" plugin list | grep -E '^api2-smoke +0\.2\.0 +enabled +live-activity'
+"$BIN" doctor | grep -E '^OK[[:space:]]+Plugins - 1 enabled'
+"$BIN" plugin disable api2-smoke >/dev/null
+"$BIN" plugin list | grep -E '^api2-smoke .* disabled '
+"$BIN" plugin enable api2-smoke >/dev/null
+"$BIN" plugin list | grep -E '^api2-smoke .* enabled '
+api2_run_out="$(timeout 15 "$BIN" plugin run api2-smoke)"
+echo "$api2_run_out" | grep -Fq 'action url=https://example.com/status'
+"$BIN" plugin remove api2-smoke >/dev/null
+rm -rf "$API2_SRC"
+
+# Unsupported API version (api = 99) fails install (exit 2) and warns safely in list/doctor without leaking manifest secrets.
+API99_SRC="$SMOKE_RT/api99-src"
+mkdir -p "$API99_SRC/bin"
+cat > "$API99_SRC/plugin.toml" <<'EOF'
+name = "api99-bad"
+version = "0.9.0"
+api = 99
+exec = "bin/run"
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$API99_SRC/bin/run"
+chmod 700 "$API99_SRC/bin/run"
+set +e
+"$BIN" plugin install "$API99_SRC" >/dev/null 2>&1
+ec=$?
+set -e
+[[ "$ec" -eq 2 ]]
+rm -rf "$API99_SRC"
+
+API99_DIR="$XDG_CONFIG_HOME/naarchy/plugins/api99-bad"
+mkdir -p "$API99_DIR/bin"
+chmod 700 "$API99_DIR" "$API99_DIR/bin"
+cat > "$API99_DIR/plugin.toml" <<'EOF'
+name = "api99-bad"
+version = "0.9.0"
+api = 99
+exec = "bin/run"
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$API99_DIR/bin/run"
+chmod 600 "$API99_DIR/plugin.toml"
+chmod 700 "$API99_DIR/bin/run"
+"$BIN" plugin list | grep -E '^api99-bad +.*invalid'
+doctor_api99="$("$BIN" doctor)"
+echo "$doctor_api99" | grep -E '^WARN[[:space:]]+Plugins - 0 enabled, 0 disabled, 1 invalid'
+echo "$doctor_api99" | grep -Fq 'supports api 1 or 2'
+rm -rf "$API99_DIR"
 "$BIN" plugin list | grep -F 'No plugins'
 if command -v python3 >/dev/null; then
   PYTHONDONTWRITEBYTECODE=1 python3 contrib/plugins/t3-live/test_t3_live.py

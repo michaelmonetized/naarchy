@@ -383,6 +383,54 @@ pub fn open_paths(paths: &[String]) {
     }
 }
 
+/// Build direct-argv `xdg-open` arguments for a validated `http://` or `https://` URL.
+///
+/// Note: `/usr/bin/xdg-open` rejects `--` as an unexpected option (`-*)`), so the
+/// validated URL (guaranteed to start with `http://` or `https://`, never `-`) is
+/// passed as a single direct argv without `--` and without invoking a shell.
+pub(crate) fn build_http_url_opener_args(url: &str) -> Result<Vec<String>, &'static str> {
+    let valid = crate::plugins::protocol::validate_action_url(url)?;
+    if valid.starts_with('-') {
+        return Err("action URL must not start with '-'");
+    }
+    Ok(vec![valid])
+}
+
+/// Open a plugin-supplied `http://` or `https://` URL via direct `xdg-open` argv
+/// (never via a shell), re-validating as defense-in-depth and notifying gently on failure.
+pub fn open_http_url(url: &str) -> Result<(), &'static str> {
+    let args = build_http_url_opener_args(url)?;
+    match std::process::Command::new("xdg-open")
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            let started = std::time::Instant::now();
+            std::thread::spawn(move || {
+                if let Ok(status) = child.wait() {
+                    if !status.success() && started.elapsed() < std::time::Duration::from_secs(5) {
+                        log::warn!("xdg-open exited with {status} for plugin action URL");
+                        gtk4::glib::idle_add_once(|| {
+                            crate::app::notify_ui(
+                                "Couldn't open link",
+                                "Install xdg-utils or configure a default web browser.",
+                            );
+                        });
+                    }
+                }
+            });
+            Ok(())
+        }
+        Err(error) => {
+            log::warn!("cannot launch xdg-open for plugin URL: {error}");
+            Err("could not launch xdg-open")
+        }
+    }
+}
+
 pub fn reveal_in_files(paths: &[String]) {
     if let Some(first) = paths.first() {
         let target = std::path::Path::new(first);
@@ -774,5 +822,25 @@ mod tests {
             read_file_limited(&fifo, 16, false).unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn http_url_opener_revalidates_and_never_passes_double_dash_or_non_http_schemes() {
+        let args = build_http_url_opener_args("https://github.com/michaelmonetized/naarchy")
+            .expect("valid https url");
+        assert_eq!(args, vec!["https://github.com/michaelmonetized/naarchy"]);
+        assert!(!args.iter().any(|a| a == "--"));
+
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "-https://example.com",
+            "--help",
+            "https://example.com/a\nb",
+            "https://user@example.com/",
+        ] {
+            assert!(build_http_url_opener_args(bad).is_err(), "{bad:?}");
+            assert!(open_http_url(bad).is_err(), "{bad:?}");
+        }
     }
 }

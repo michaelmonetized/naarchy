@@ -2,22 +2,22 @@
 
 This document specifies the architecture, security boundaries, lifecycle invariants,
 and forward roadmap for Naarchy's plugin package system. For day-to-day plugin usage
-and the `api = 1` wire examples, see [Plugins](PLUGINS.md) and the
+and wire examples (`api = 1` and `api = 2`), see [Plugins](PLUGINS.md) and the
 [CLI reference](CLI.md).
 
 ## Shipped vs Planned Status
 
 | Capability | Status | Details |
 |---|---|---|
-| Package layout & `plugin.toml` manifest (`api = 1`) | **Shipped** | `$XDG_CONFIG_HOME/naarchy/plugins/<name>/`, strict `deny_unknown_fields`, bounded 16 KiB `O_NOFOLLOW \| O_NONBLOCK` read, redacted parse errors |
-| Process supervisor (`Host`) | **Shipped** | Direct `execve` (no shell), process-group isolation, zero-wakeup Linux `waitid(WNOWAIT)`, parallel `SIGTERM` → `SIGKILL` teardown, backoff |
+| Package layout & `plugin.toml` manifest (`api = 1` & `api = 2`) | **Shipped** | `$XDG_CONFIG_HOME/naarchy/plugins/<name>/`, strict `deny_unknown_fields`, bounded 16 KiB `O_NOFOLLOW \| O_NONBLOCK` read, redacted parse errors |
+| Process supervisor (`Host`) | **Shipped** | Direct `execve` (no shell), process-group isolation, zero-wakeup Linux `waitid(WNOWAIT)`, parallel `SIGTERM` → `SIGKILL` teardown, backoff, generation-fenced live runtime status |
 | Live-activity island slot (`slot = "live-activity"`) | **Shipped** | Up to 8 activities per plugin, priority arbitration, monotonic generation fencing |
 | Dynamic hot-reload loader (`PluginLoader`) | **Shipped** | Live `features.plugins` toggle, 2 s non-recursive watcher (0 wakeups when disabled), `naarchy plugin reload` with synchronous IPC ack |
+| Click actions (`api = 2`) | **Shipped** | Strict `http://`/`https://` URL allowlist via direct `xdg-open` argv (no shell) or non-blocking rate-limited `O_NONBLOCK` (`<= PIPE_BUF`) `invoke` NDJSON events on stdin; `api = 1` remains strictly read-only |
+| Per-plugin Preferences UI | **Shipped** | Native Preferences **Plugins** section with name, version, description, live `Running`/`Disabled`/`Stopped`/`Invalid` status, immediate `.disabled` toggle + live reload, **Reload plugins** button, and last sanitized log/error line |
 | CLI & diagnostics (`naarchy plugin`, `naarchy doctor`) | **Shipped** | Staged atomic-swap install/reinstall, `.disabled` preservation, `remove` stop-before-data-delete, control-char sanitization, root permission checks |
-| Bundled `t3-live` example | **Shipped** | Stdlib Python plugin in the repository / source archive (`contrib/plugins/t3-live`) |
-| Click actions (`api = 2`) | **Planned** | Allowlisted URL open or host-to-plugin `invoke` event on stdin |
+| Bundled `t3-live` example | **Shipped** | Stdlib Python `api = 1` plugin in the repository / source archive (`contrib/plugins/t3-live`) |
 | Home widget slot & full activity list view (`api = 2`) | **Planned** | Dedicated Home card and multi-activity drawer beyond the single island headline |
-| Per-plugin Preferences UI | **Planned** | Individual enable/disable switches, live process status, last sanitized log line |
 | Opt-in process sandboxing (`bubblewrap` / Landlock) | **Planned** | Fail-closed filesystem, network, and IPC socket isolation |
 | Pinned Git-URL installs (`naarchy plugin install <url>`) | **Planned** | Commit-pinned, SHA-256 verified fetches with pre-checksum Git RCE hardening |
 | Optional D-Bus plugin surface | **Planned** | Alternative transport for long-running desktop services |
@@ -53,7 +53,7 @@ and the `api = 1` wire examples, see [Plugins](PLUGINS.md) and the
 
 ---
 
-## 2. Shipped Architecture (`api = 1` + Hot Reload)
+## 2. Shipped Architecture (`api = 1` / `api = 2` + Hot Reload)
 
 ### 2.1 On-Disk Layout & Ownership Invariants
 
@@ -192,18 +192,21 @@ thread:
 
 ## 3. Security Model & Planned Sandbox
 
-### 3.1 Honest API 1 Trust Boundary
+### 3.1 Honest Unsandboxed Trust Boundary (`api = 1` / `api = 2`)
 
-Unsandboxed API 1 plugins run as your user account with your inherited desktop
-session environment. Installing a plugin is therefore a real trust decision:
+Unsandboxed `api = 1` and `api = 2` plugins run as your user account with your
+inherited desktop session environment. Installing a plugin is therefore a real
+trust decision:
 
-- **What API 1 enforces today:** no shell invocation, bounded manifest/message sizes,
-  symlink/special-file refusal during install and load, owner-only permissions
-  (`chmod go-w`), process-group cleanup, and no internal Rust/GTK API exposure.
-- **What API 1 does NOT isolate today:** because the plugin runs as your UID with
-  your session environment, a malicious plugin could still read user files or open
-  `$XDG_RUNTIME_DIR/naarchy.sock` directly if it chose to. Only install plugins whose
-  code you have inspected or trust.
+- **What Naarchy enforces today:** no shell invocation, bounded manifest/message
+  sizes, strict `http://`/`https://` URL allowlisting and bounded non-blocking
+  `invoke` delivery for `api = 2`, symlink/special-file refusal during install
+  and load, owner-only permissions (`chmod go-w`), process-group cleanup, and no
+  internal Rust/GTK API exposure.
+- **What Naarchy does NOT isolate today:** because unsandboxed plugins run as
+  your UID with your session environment, a malicious plugin could still read
+  user files or open `$XDG_RUNTIME_DIR/naarchy.sock` directly if it chose to.
+  Only install plugins whose code you have inspected or trust.
 
 ### 3.2 Planned Fail-Closed Opt-In Sandbox (`api = 2` / `sandbox = "strict"`)
 
@@ -244,45 +247,67 @@ Design requirements for `sandbox = "strict"`:
 
 ---
 
-## 4. Planned Protocol Evolution (`api = 2`)
+## 4. Protocol Evolution (`api = 2` Shipped + Planned)
 
 API 1 remains supported alongside API 2 (`api = 1` vs `api = 2` in `plugin.toml`).
+The host negotiates each package's declared version via `NAARCHY_API` and the
+initial `hello` line; `api = 1` packages stay strictly read-only (any `action`
+field is ignored and no `invoke` lines are ever written to stdin).
 
-### 4.1 Click Actions
+### 4.1 Click Actions (**Shipped**)
 
-Activities gain an optional structured `action` field:
+API 2 activities gain an optional structured `action` field:
 
 ```json
 {"type":"activity","id":"pr-12","title":"CI failed","detail":"naarchy #12","action":{"kind":"url","url":"https://github.com/..."}}
 {"type":"activity","id":"t3-9","title":"t3-live","detail":"needs approval","action":{"kind":"invoke","token":"focus-9"}}
 ```
 
-- `kind = "url"`: host validates `https://` or `http://` scheme, rejects control
-  characters and local `file://` URIs, and opens via `xdg-open` using direct argv
-  (no shell). Click actions never accept or execute arbitrary shell commands (`sh -c`).
-- `kind = "invoke"`: host writes one line to the plugin's stdin:
-  `{"type":"invoke","id":"t3-9","token":"focus-9","seq":17}` (rate-limited per
-  plugin, bounded token length <= 128 bytes).
+- `kind = "url"`: host strictly validates lowercase `https://` or `http://` scheme,
+  printable ASCII graphic bytes (`0x21..=0x7E`, rejecting whitespace, control/bidi
+  characters, RFC 3986 unsafe characters, leading `-`, authority userinfo `@`,
+  malformed hosts/ports, local `file://` URIs, and URLs over 2,048 bytes),
+  rate-limits clicks per plugin, and opens via `xdg-open` using direct argv (no
+  shell). Click actions never accept or execute arbitrary shell commands (`sh -c`).
+- `kind = "invoke"`: host validates bounded `id` and `token` (1–128 bytes,
+  non-blank, no control/bidi characters), enforces a per-plugin rate limit (4/sec),
+  and writes one atomic (`<= PIPE_BUF`) newline-delimited JSON line off the GTK
+  main thread to the plugin's `O_NONBLOCK` stdin:
+  `{"type":"invoke","id":"t3-9","token":"focus-9","seq":17}\n`. Full pipes
+  (`WouldBlock`) drop cleanly without wedging supervision or the UI; broken pipes
+  drop the host's stdin handle cleanly.
+- Invalid or unknown `action` payloads degrade to `None` so the activity remains
+  safe, non-clickable text. In the island pill, actionable activities render as a
+  keyboard-activatable (`Enter`/`Space`) button with a contrast-checked focus ring
+  on the black capsule and a plain-text accessible description; hovering the action
+  button keeps the pill open even when `behavior.hover_open = true`.
 
-### 4.2 Home Widget Slot & Activity Drawer
+### 4.2 Home Widget Slot & Activity Drawer (**Planned**)
 
 - `slot = "home-widget"` allows a plugin to emit compact read-only key/value rows
   rendered with Naarchy's native GTK widgets inside Home (never raw markup or CSS).
 - Clicking `+N` on the island or opening the Plugins view lists all active items
   across all running plugins, sorted by the same deterministic priority rules.
 
-### 4.3 Per-Plugin Preferences UI
+### 4.3 Per-Plugin Preferences UI (**Shipped**)
 
-Extend native Preferences with a **Plugins** section showing each discovered
-package:
+Native Preferences includes a **Plugins** section showing each discovered package:
 
-- Name, version, description, and live state (`Running`, `Disabled`, `Stopped`,
-  `Invalid`).
-- Per-plugin enable/disable switch writing `.disabled` and sending `Verb::PluginReload`.
-- **Reload plugins** button calling the live loader directly.
-- Last sanitized log/error line (strictly redacted, never leaking raw manifest lines).
+- Name, version, description, and live generation-fenced state (`Running`,
+  `Disabled`, `Stopped`, `Invalid`) rendered in plain text with WCAG 2.1 AA
+  contrast tokens (never relying solely on color or Nerd Font glyphs).
+- Per-plugin enable/disable switch running off the GTK main thread via the same
+  hardened `.disabled` helper (`O_NOFOLLOW | O_NONBLOCK`, `0o600`, ownership and
+  symlink checks) and reconciling live without restarting Naarchy or losing
+  keyboard focus across live status transitions.
+- **Reload plugins** button calling the live loader directly and announcing
+  completion via `AccessibleRole::Status`.
+- Last sanitized log/error line sourced only from redacted manifest errors,
+  structured supervisor lifecycle events, and non-Debug protocol `log` messages
+  (ANSI/OSC/bidi/control-char stripped, capped at 160 chars; raw child `stderr`
+  remains debug-log only so stack traces and secrets never leak into the UI).
 
-### 4.4 Pinned Git-URL Package Installation (Pre-Checksum RCE Hardening)
+### 4.4 Pinned Git-URL Package Installation (**Planned**, Pre-Checksum RCE Hardening)
 
 Before supporting `naarchy plugin install https://... --rev <40-hex-sha> [--sha256 <hex>]`,
 the installer must guarantee that fetching untrusted repositories **cannot execute
@@ -332,15 +357,19 @@ Every shipped and planned plugin surface must uphold these invariants:
      150%–200% scaling, uses `AccessibleRole::Status` plus `announce(...)` for save
      feedback, and associates every feature switch via `LabelledBy` and `DescribedBy`
      stating whether changes apply live or require restart.
-   - Planned API 2 interactive plugin rows and Home cards must provide keyboard
-     activation (`Enter`/`Space`), visible focus rings, and plain-text accessible
-     labels (never relying solely on Nerd Font glyphs or color to convey state).
+   - Shipped API 2 interactive island actions and per-plugin Preferences rows
+     provide keyboard activation (`Enter`/`Space`), visible WCAG AA focus rings
+     (including a black-surface focus ring on the collapsed pill), focus
+     preservation across live status updates, and plain-text accessible labels
+     (never relying solely on Nerd Font glyphs or color to convey state).
+   - Planned Home widget cards must uphold the same keyboard and screen-reader
+     invariants.
 
 ---
 
 ## 6. Related Documents
 
-- [Plugins guide & API 1 protocol](PLUGINS.md)
+- [Plugins guide & wire protocol](PLUGINS.md)
 - [Configuration](CONFIG.md)
 - [CLI reference](CLI.md)
 - [Roadmap](../ROADMAP.md)

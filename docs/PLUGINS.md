@@ -5,10 +5,11 @@ running timer or the current track already shows. A plugin is a small program
 in any language. Naarchy starts it, it prints JSON lines, the island shows the
 most important one.
 
-> Status: **API 1 + dynamic hot reload**. One slot, `live-activity`. The
-> `api` field in `plugin.toml` lets Naarchy refuse plugins written for an
-> incompatible protocol revision instead of misreading them. For architecture,
-> supervision invariants, and the API 2 / sandbox roadmap, see
+> Status: **API 1 & API 2 click actions + dynamic hot reload + Preferences status UI**.
+> One slot, `live-activity`. The `api` field in `plugin.toml` (`1` or `2`) lets
+> Naarchy negotiate capabilities cleanly and refuse plugins written for an
+> incompatible protocol revision. For architecture, supervision invariants, and
+> the remaining sandbox/Home-widget roadmap, see
 > [Plugin system design](PLUGIN-SYSTEM-DESIGN.md).
 
 ## Package layout
@@ -23,10 +24,10 @@ most important one.
 name = "t3-live"                 # a-z 0-9 - _, max 64, must match the directory
 version = "0.1.0"
 description = "Active T3 Code agent runs as island live activities"
-api = 1                          # protocol revision
+api = 2                          # protocol revision: 1 (read-only) or 2 (click actions)
 exec = "bin/t3-live"             # relative to the package; no shell, no ..
 args = []                        # optional, max 16
-slot = "live-activity"           # the only slot in api 1
+slot = "live-activity"           # currently supported display slot
 restart = "on-failure"           # never | on-failure | always
 ```
 
@@ -60,15 +61,24 @@ wakeups). Run `naarchy doctor` for a quick summary of enabled, disabled, and
 invalid packages (including root directory permission checks); see
 [CLI reference](CLI.md) for all subcommands.
 
-## Protocol (api 1)
+## Protocol (api 1 and api 2)
 
 Newline-delimited JSON. Lines over 16 KiB, unknown types, and malformed JSON
 are ignored.
 
-**Naarchy → plugin (stdin).** One line, then nothing:
+**Naarchy → plugin (stdin).** Starts with one `hello` line carrying the
+plugin's declared `api` (`1` or `2`):
 
 ```json
-{"type":"hello","api":1,"naarchy":"0.5.3","plugin":"t3-live"}
+{"type":"hello","api":2,"naarchy":"0.5.3","plugin":"t3-live"}
+```
+
+For `api = 1`, nothing else is sent. For `api = 2`, clicking an activity that
+declared `"action":{"kind":"invoke","token":"..."}` delivers one non-blocking
+JSON line (rate-limited per plugin, monotonic `seq`):
+
+```json
+{"type":"invoke","id":"t3-9","token":"focus-9","seq":17}
 ```
 
 When stdin reaches end of file, Naarchy has gone away: **exit**. Naarchy also
@@ -79,6 +89,8 @@ about 1 second if it does not exit) on reload, disable, removal, or shutdown.
 
 ```json
 {"type":"activity","id":"run-42","icon":"","title":"naarchy","detail":"running · fix pill width","started_at":1791636747,"priority":40}
+{"type":"activity","id":"pr-12","title":"CI failed","detail":"naarchy #12","action":{"kind":"url","url":"https://github.com/michaelmonetized/naarchy"}}
+{"type":"activity","id":"t3-9","title":"t3-live","detail":"needs approval","action":{"kind":"invoke","token":"focus-9"}}
 {"type":"clear","id":"run-42"}
 {"type":"clear"}
 {"type":"log","level":"warn","message":"server unavailable"}
@@ -86,16 +98,17 @@ about 1 second if it does not exit) on reload, disable, removal, or shutdown.
 
 | Field | Meaning |
 |---|---|
-| `id` | Your key for this activity (max 128 bytes). Sending the same `id` replaces it. |
+| `id` | Your key for this activity (1–128 bytes, no control chars). Sending the same `id` replaces it. |
 | `title` | Required. Shown first; trimmed to 48 characters. |
-| `detail` | Optional; trimmed to 96 characters. Control characters become spaces. |
+| `detail` | Optional; trimmed to 96 characters. ANSI escapes and control characters are sanitized. |
 | `icon` | Optional Nerd Font glyph (up to 4 characters). |
 | `started_at` | Optional Unix seconds. Naarchy renders the elapsed time (`42s`, `12m`, `1h04m`) itself, so only write when something changes. |
 | `priority` | 0–100, default 40. **50 or more** outranks parked files and music. |
+| `action` | Optional (`api = 2` only; ignored under `api = 1`). Either `{"kind":"url","url":"https://..."}` (strictly `http://` or `https://`, <= 2,048 bytes, opened via direct `xdg-open` argv, never a shell) or `{"kind":"invoke","token":"..."}` (1–128 bytes, no control chars; sends an `invoke` line to stdin on click). |
 
 Each plugin can show at most 8 activities; extras are ignored. When a plugin
-exits, everything it showed is cleared. `log` lines go to Naarchy's log
-(`RUST_LOG=info naarchy run`); stderr is logged at debug level.
+exits, everything it showed is cleared. Non-debug `log` lines also populate the
+last sanitized log line in Preferences → **Plugins** (stderr stays debug-log only).
 
 ### What the island shows
 
@@ -108,7 +121,7 @@ longest-running one. `+N` means N more are waiting.
 
 | Variable | Value |
 |---|---|
-| `NAARCHY_API` | `1` |
+| `NAARCHY_API` | `1` or `2` (matching `api` in `plugin.toml`) |
 | `NAARCHY_PLUGIN` | the plugin name |
 | `NAARCHY_PLUGIN_DIR` | the package directory (also the working directory) |
 | `NAARCHY_PLUGIN_DATA` | `~/.local/share/naarchy/plugins/<name>/`, owner-only, for tokens and caches |
@@ -130,10 +143,11 @@ small:
   the next rescan).
 - It is executed directly, never through a shell, with a bounded argument list.
 - Through the plugin protocol itself, it can only publish bounded plain text to
-  one display slot — Naarchy never exposes GTK/internal APIs or raw CSS. Because
-  unsandboxed API 1 plugins run as your user with your inherited session
-  environment, they are **not** OS-sandboxed from local files or
-  `$XDG_RUNTIME_DIR/naarchy.sock`; only install plugins you trust. See
+  one display slot (plus allowlisted `http://`/`https://` URL or `invoke` click
+  actions under `api = 2`) — Naarchy never exposes GTK/internal APIs or raw CSS.
+  Because unsandboxed `api = 1`/`api = 2` plugins run as your user with your
+  inherited session environment, they are **not** OS-sandboxed from local files
+  or `$XDG_RUNTIME_DIR/naarchy.sock`; only install plugins you trust. See
   [Plugin system design](PLUGIN-SYSTEM-DESIGN.md#3-security-model--planned-sandbox)
   for the planned fail-closed `bubblewrap` / Landlock sandbox.
 - Crashes restart with backoff (2 s doubling to 5 minutes; a run longer than a

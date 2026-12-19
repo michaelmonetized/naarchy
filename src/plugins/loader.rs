@@ -9,18 +9,225 @@
 //!   so Python `__pycache__` writes never cause spurious reloads).
 //! - Coalesces `Verb::PluginReload` bursts with a 250ms trailing-edge cooldown,
 //!   signaling any attached `SyncSender<()>` acks only after reconcile finishes.
+//! - Handles off-GTK-thread API 2 `invoke` delivery, per-plugin `.disabled`
+//!   toggles, and cached live status inventory for native Preferences.
 
-use super::host::{FileStamp, Host, Sink};
+use super::host::{FileStamp, Host, InvokeOutcome, RuntimeStatus, Sink, StatusNotify};
 use super::manifest;
+use super::protocol::{sanitize_status_line, MAX_STATUS_LOG_CHARS};
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_RELOAD_COOLDOWN: Duration = Duration::from_millis(250);
+
+/// Live per-package status displayed in native Preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginRunState {
+    Running,
+    Disabled,
+    Stopped,
+    Invalid,
+}
+
+impl PluginRunState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Disabled => "Disabled",
+            Self::Stopped => "Stopped",
+            Self::Invalid => "Invalid",
+        }
+    }
+}
+
+/// Sanitized snapshot of one discovered plugin package + live supervisor state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSummary {
+    pub name: String,
+    pub version: Option<String>,
+    pub description: String,
+    pub api: Option<u32>,
+    pub enabled: bool,
+    pub state: PluginRunState,
+    pub last_log: Option<String>,
+}
+
+/// Complete sanitized plugin inventory for Preferences UI (read without disk I/O on GTK).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginInventory {
+    pub plugins_enabled: bool,
+    pub root_error: Option<String>,
+    pub plugins: Vec<PluginSummary>,
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredEntry {
+    name: String,
+    version: Option<String>,
+    description: String,
+    api: Option<u32>,
+    enabled: bool,
+    invalid_error: Option<String>,
+    limit_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedDiscovery {
+    plugins_enabled: bool,
+    entries: Result<Vec<DiscoveredEntry>, String>,
+}
+
+impl Default for CachedDiscovery {
+    fn default() -> Self {
+        Self {
+            plugins_enabled: false,
+            entries: Ok(Vec::new()),
+        }
+    }
+}
+
+fn build_inventory(
+    discovery: &CachedDiscovery,
+    runtime: &HashMap<String, RuntimeStatus>,
+) -> PluginInventory {
+    let plugins_enabled = discovery.plugins_enabled;
+    match &discovery.entries {
+        Err(err) => PluginInventory {
+            plugins_enabled,
+            root_error: Some(err.clone()),
+            plugins: Vec::new(),
+        },
+        Ok(entries) => {
+            let plugins = entries
+                .iter()
+                .map(|entry| {
+                    let (state, last_log) = if let Some(err) = &entry.invalid_error {
+                        (PluginRunState::Invalid, Some(err.clone()))
+                    } else if !entry.enabled {
+                        (PluginRunState::Disabled, None)
+                    } else if !plugins_enabled {
+                        (PluginRunState::Stopped, None)
+                    } else if let Some(rt) = runtime.get(&entry.name) {
+                        if rt.running {
+                            (PluginRunState::Running, rt.last_log.clone())
+                        } else {
+                            (
+                                PluginRunState::Stopped,
+                                rt.last_log.clone().or_else(|| entry.limit_error.clone()),
+                            )
+                        }
+                    } else {
+                        (PluginRunState::Stopped, entry.limit_error.clone())
+                    };
+                    PluginSummary {
+                        name: entry.name.clone(),
+                        version: entry.version.clone(),
+                        description: entry.description.clone(),
+                        api: entry.api,
+                        enabled: entry.enabled,
+                        state,
+                        last_log,
+                    }
+                })
+                .collect();
+            PluginInventory {
+                plugins_enabled,
+                root_error: None,
+                plugins,
+            }
+        }
+    }
+}
+
+struct DiscoveryScan {
+    entries: Result<Vec<DiscoveredEntry>, String>,
+    packages: Vec<manifest::Package>,
+    errors: Vec<(String, String)>,
+}
+
+fn discover_entries(root: &Path) -> DiscoveryScan {
+    let found = match super::discover_checked(root) {
+        Ok(found) => found,
+        Err(error) => {
+            let clean = sanitize_status_line(&error, MAX_STATUS_LOG_CHARS);
+            return DiscoveryScan {
+                entries: Err(clean),
+                packages: Vec::new(),
+                errors: vec![("<root>".to_string(), error)],
+            };
+        }
+    };
+    let mut entries = Vec::with_capacity(found.len());
+    let mut packages = Vec::new();
+    let mut errors = Vec::new();
+    for f in found {
+        match f.package {
+            Ok(p) => {
+                let name = sanitize_status_line(&p.manifest.name, 64);
+                let version =
+                    Some(sanitize_status_line(&p.manifest.version, 32)).filter(|v| !v.is_empty());
+                let description =
+                    sanitize_status_line(&p.manifest.description, MAX_STATUS_LOG_CHARS);
+                let api = Some(p.manifest.api);
+                let mut limit_error = None;
+                if f.enabled {
+                    if packages.len() < super::MAX_ACTIVE_PLUGINS {
+                        packages.push(p);
+                    } else {
+                        let msg = format!(
+                            "limit of {} active plugins reached",
+                            super::MAX_ACTIVE_PLUGINS
+                        );
+                        errors.push((f.dir_name.clone(), msg.clone()));
+                        limit_error = Some(msg);
+                    }
+                }
+                entries.push(DiscoveredEntry {
+                    name,
+                    version,
+                    description,
+                    api,
+                    enabled: f.enabled,
+                    invalid_error: None,
+                    limit_error,
+                });
+            }
+            Err(error) => {
+                let clean_name = sanitize_status_line(&f.dir_name, 64);
+                let clean_err = sanitize_status_line(&error, MAX_STATUS_LOG_CHARS);
+                errors.push((f.dir_name, error));
+                entries.push(DiscoveredEntry {
+                    name: if clean_name.is_empty() {
+                        "plugin".into()
+                    } else {
+                        clean_name
+                    },
+                    version: None,
+                    description: String::new(),
+                    api: None,
+                    enabled: f.enabled,
+                    invalid_error: Some(if clean_err.is_empty() {
+                        "invalid plugin package".into()
+                    } else {
+                        clean_err
+                    }),
+                    limit_error: None,
+                });
+            }
+        }
+    }
+    DiscoveryScan {
+        entries: Ok(entries),
+        packages,
+        errors,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DirIdentity {
@@ -203,16 +410,42 @@ pub(crate) struct LoaderCore {
     enabled: bool,
     last_snapshot: Option<DirectorySnapshot>,
     last_errors: HashMap<String, String>,
+    discovery: Arc<Mutex<CachedDiscovery>>,
+    status_notify: Option<StatusNotify>,
 }
 
 impl LoaderCore {
+    #[cfg(test)]
     pub(crate) fn new(plugins_dir: PathBuf, data_root: PathBuf, sink: Sink, enabled: bool) -> Self {
+        let discovery = Arc::new(Mutex::new(CachedDiscovery {
+            plugins_enabled: enabled,
+            entries: Ok(Vec::new()),
+        }));
+        Self::with_shared(plugins_dir, data_root, sink, enabled, discovery, None)
+    }
+
+    fn with_shared(
+        plugins_dir: PathBuf,
+        data_root: PathBuf,
+        sink: Sink,
+        enabled: bool,
+        discovery: Arc<Mutex<CachedDiscovery>>,
+        status_notify: Option<StatusNotify>,
+    ) -> Self {
         Self {
             plugins_dir,
-            host: Host::new(data_root, sink),
+            host: Host::new_with_status_notify(data_root, sink, status_notify.clone()),
             enabled,
             last_snapshot: None,
             last_errors: HashMap::new(),
+            discovery,
+            status_notify,
+        }
+    }
+
+    fn notify_status(&self) {
+        if let Some(notify) = &self.status_notify {
+            notify();
         }
     }
 
@@ -227,6 +460,7 @@ impl LoaderCore {
             self.last_snapshot = None;
             self.last_errors.clear();
             self.host.reconcile(Vec::new(), false);
+            self.refresh_discovery_only();
         }
     }
 
@@ -249,6 +483,7 @@ impl LoaderCore {
     /// concurrent mid-scan edits are never lost.
     pub(crate) fn force_reconcile(&mut self, restart_exited: bool) {
         if !self.enabled {
+            self.refresh_discovery_only();
             return;
         }
         let snap = DirectorySnapshot::capture(&self.plugins_dir, None);
@@ -256,10 +491,20 @@ impl LoaderCore {
         self.scan_and_reconcile(restart_exited);
     }
 
+    /// Read-only discovery scan (starts zero plugins; used when disabled or on Preferences open).
+    pub(crate) fn refresh_discovery_only(&mut self) {
+        let scan = discover_entries(&self.plugins_dir);
+        if let Ok(mut guard) = self.discovery.lock() {
+            guard.plugins_enabled = self.enabled;
+            guard.entries = scan.entries;
+        }
+        self.notify_status();
+    }
+
     fn scan_and_reconcile(&mut self, restart_exited: bool) {
-        let (packages, errors) = super::runnable_checked(&self.plugins_dir);
-        let mut next_errors = HashMap::with_capacity(errors.len());
-        for (name, err) in errors {
+        let scan = discover_entries(&self.plugins_dir);
+        let mut next_errors = HashMap::with_capacity(scan.errors.len());
+        for (name, err) in scan.errors {
             if self.last_errors.get(&name) != Some(&err) {
                 log::warn!(
                     "plugin {} skipped: {}",
@@ -270,7 +515,29 @@ impl LoaderCore {
             next_errors.insert(name, err);
         }
         self.last_errors = next_errors;
-        self.host.reconcile(packages, restart_exited);
+        if let Ok(mut guard) = self.discovery.lock() {
+            guard.plugins_enabled = self.enabled;
+            guard.entries = scan.entries;
+        }
+        self.host.reconcile(scan.packages, restart_exited);
+        self.notify_status();
+    }
+
+    pub(crate) fn invoke(&mut self, plugin: &str, id: &str, token: &str) -> InvokeOutcome {
+        if !self.enabled {
+            return InvokeOutcome::NotRunning;
+        }
+        self.host.invoke(plugin, id, token)
+    }
+
+    pub(crate) fn set_package_enabled(&mut self, name: &str, enabled: bool) -> Result<(), String> {
+        super::cli::set_enabled(name, &self.plugins_dir, enabled)?;
+        if self.enabled {
+            self.force_reconcile(false);
+        } else {
+            self.refresh_discovery_only();
+        }
+        Ok(())
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -279,24 +546,37 @@ impl LoaderCore {
 }
 
 fn sanitize_log_text(input: &str) -> String {
-    input
-        .chars()
-        .take(512)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .trim()
-        .to_string()
+    sanitize_status_line(input, 512)
 }
 
 enum LoaderCmd {
     SetEnabled(bool),
-    Reload(Option<mpsc::SyncSender<()>>),
+    Reload {
+        ack: Option<mpsc::SyncSender<()>>,
+        ui_seq: Option<u64>,
+    },
+    Invoke {
+        plugin: String,
+        id: String,
+        token: String,
+    },
+    SetPackageEnabled {
+        name: String,
+        enabled: bool,
+        req_id: u64,
+    },
+    RefreshStatus,
     Shutdown,
 }
+
+type RuntimeReader = Arc<dyn Fn() -> HashMap<String, RuntimeStatus> + Send + Sync>;
 
 /// Background plugin hot-reload manager owned by [`crate::app::App`].
 pub struct PluginLoader {
     tx: mpsc::Sender<LoaderCmd>,
+    discovery: Arc<Mutex<CachedDiscovery>>,
+    runtime_reader: RuntimeReader,
+    status_dirty: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -306,22 +586,24 @@ impl PluginLoader {
     pub fn start(enabled: bool, event_tx: crate::services::EventTx) -> Option<Self> {
         let plugins_dir = super::plugins_dir_checked()?;
         let data_root = super::host::data_root_checked()?;
-        let tx = std::sync::Mutex::new(event_tx);
-        let sink: Sink = std::sync::Arc::new(move |update| {
-            if let Ok(tx) = tx.lock() {
+        let tx_updates = Mutex::new(event_tx.clone());
+        let sink: Sink = Arc::new(move |update| {
+            if let Ok(tx) = tx_updates.lock() {
                 tx.send(crate::services::Event::Plugin(update));
             }
         });
-        Self::start_in(
+        Self::start_with_events(
             plugins_dir,
             data_root,
             enabled,
             sink,
+            Some(event_tx),
             DEFAULT_POLL_INTERVAL,
             DEFAULT_RELOAD_COOLDOWN,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn start_in(
         plugins_dir: PathBuf,
         data_root: PathBuf,
@@ -330,16 +612,54 @@ impl PluginLoader {
         poll_interval: Duration,
         reload_cooldown: Duration,
     ) -> Option<Self> {
+        Self::start_with_events(
+            plugins_dir,
+            data_root,
+            enabled,
+            sink,
+            None,
+            poll_interval,
+            reload_cooldown,
+        )
+    }
+
+    pub(crate) fn start_with_events(
+        plugins_dir: PathBuf,
+        data_root: PathBuf,
+        enabled: bool,
+        sink: Sink,
+        event_tx: Option<crate::services::EventTx>,
+        poll_interval: Duration,
+        reload_cooldown: Duration,
+    ) -> Option<Self> {
         let (tx, rx) = mpsc::channel::<LoaderCmd>();
+        let discovery = Arc::new(Mutex::new(CachedDiscovery {
+            plugins_enabled: enabled,
+            entries: Ok(Vec::new()),
+        }));
+        let status_dirty = Arc::new(AtomicBool::new(false));
+        let status_notify: Option<StatusNotify> = event_tx.as_ref().map(|ev_tx| {
+            let dirty = status_dirty.clone();
+            let ev_tx = ev_tx.clone();
+            Arc::new(move || {
+                if !dirty.swap(true, Ordering::SeqCst) {
+                    ev_tx.send(crate::services::Event::PluginStatusChanged);
+                }
+            }) as StatusNotify
+        });
+        let core = LoaderCore::with_shared(
+            plugins_dir,
+            data_root,
+            sink,
+            enabled,
+            discovery.clone(),
+            status_notify,
+        );
+        let runtime_reader: RuntimeReader = Arc::new(core.host.status_snapshot_reader());
         let thread = match std::thread::Builder::new()
             .name("naarchy-plugin-loader".into())
             .spawn(move || {
-                run_loop(
-                    LoaderCore::new(plugins_dir, data_root, sink, enabled),
-                    rx,
-                    poll_interval,
-                    reload_cooldown,
-                );
+                run_loop(core, rx, event_tx, poll_interval, reload_cooldown);
             }) {
             Ok(handle) => handle,
             Err(error) => {
@@ -349,6 +669,9 @@ impl PluginLoader {
         };
         Some(Self {
             tx,
+            discovery,
+            runtime_reader,
+            status_dirty,
             thread: Some(thread),
         })
     }
@@ -358,7 +681,49 @@ impl PluginLoader {
     }
 
     pub fn reload(&self, ack: Option<mpsc::SyncSender<()>>) {
-        let _ = self.tx.send(LoaderCmd::Reload(ack));
+        let _ = self.tx.send(LoaderCmd::Reload { ack, ui_seq: None });
+    }
+
+    /// Trigger a live reload initiated from native Preferences, emitting
+    /// `Event::PluginReloaded(ui_seq)` once reconciliation settles.
+    pub fn reload_for_ui(&self, ui_seq: u64) {
+        let _ = self.tx.send(LoaderCmd::Reload {
+            ack: None,
+            ui_seq: Some(ui_seq),
+        });
+    }
+
+    /// Deliver an API 2 `invoke` action off the GTK main thread.
+    pub fn invoke(&self, plugin: String, id: String, token: String) {
+        let _ = self.tx.send(LoaderCmd::Invoke { plugin, id, token });
+    }
+
+    /// Safely toggle a package's `.disabled` marker off the GTK main thread
+    /// and reconcile live. Result arrives asynchronously via `Event::PluginToggleResult`.
+    pub fn set_package_enabled(&self, name: String, enabled: bool, req_id: u64) {
+        let _ = self.tx.send(LoaderCmd::SetPackageEnabled {
+            name,
+            enabled,
+            req_id,
+        });
+    }
+
+    /// Request a non-blocking read-only discovery refresh (used when Preferences opens).
+    pub fn refresh_status(&self) {
+        let _ = self.tx.send(LoaderCmd::RefreshStatus);
+    }
+
+    /// Clear the coalescing dirty flag before reading the snapshot on the GTK thread.
+    pub fn clear_status_dirty(&self) {
+        self.status_dirty.store(false, Ordering::SeqCst);
+    }
+
+    /// Read the cached discovery + live generation-fenced supervisor inventory without disk I/O.
+    pub fn inventory(&self) -> PluginInventory {
+        self.clear_status_dirty();
+        let discovery = self.discovery.lock().map(|d| d.clone()).unwrap_or_default();
+        let runtime = (self.runtime_reader)();
+        build_inventory(&discovery, &runtime)
     }
 
     pub fn shutdown(mut self) {
@@ -379,21 +744,34 @@ impl Drop for PluginLoader {
     }
 }
 
-fn flush_acks(acks: &mut Vec<mpsc::SyncSender<()>>) {
+fn flush_acks(
+    acks: &mut Vec<mpsc::SyncSender<()>>,
+    ui_seqs: &mut Vec<u64>,
+    event_tx: Option<&crate::services::EventTx>,
+) {
     for ack in acks.drain(..) {
         let _ = ack.try_send(());
+    }
+    if let Some(tx) = event_tx {
+        for seq in ui_seqs.drain(..) {
+            tx.send(crate::services::Event::PluginReloaded(seq));
+        }
+    } else {
+        ui_seqs.clear();
     }
 }
 
 fn run_loop(
     mut core: LoaderCore,
     rx: mpsc::Receiver<LoaderCmd>,
+    event_tx: Option<crate::services::EventTx>,
     poll_interval: Duration,
     reload_cooldown: Duration,
 ) {
     let mut last_reload: Option<Instant> = None;
     let mut pending_reload: Option<Instant> = None;
     let mut pending_acks: Vec<mpsc::SyncSender<()>> = Vec::new();
+    let mut pending_ui_seqs: Vec<u64> = Vec::new();
 
     if core.enabled {
         core.force_reconcile(false);
@@ -425,6 +803,7 @@ fn run_loop(
             Some(LoaderCmd::Shutdown) => {
                 core.shutdown();
                 pending_acks.clear();
+                pending_ui_seqs.clear();
                 return;
             }
             Some(LoaderCmd::SetEnabled(enabled)) => {
@@ -435,18 +814,25 @@ fn run_loop(
                 if enabled {
                     last_reload = Some(Instant::now());
                 } else {
-                    flush_acks(&mut pending_acks);
+                    flush_acks(&mut pending_acks, &mut pending_ui_seqs, event_tx.as_ref());
                 }
             }
-            Some(LoaderCmd::Reload(ack)) => {
+            Some(LoaderCmd::Reload { ack, ui_seq }) => {
                 if !core.enabled {
+                    core.refresh_discovery_only();
                     if let Some(ack) = ack {
                         let _ = ack.try_send(());
+                    }
+                    if let (Some(seq), Some(tx)) = (ui_seq, event_tx.as_ref()) {
+                        tx.send(crate::services::Event::PluginReloaded(seq));
                     }
                     continue;
                 }
                 if let Some(ack) = ack {
                     pending_acks.push(ack);
+                }
+                if let Some(seq) = ui_seq {
+                    pending_ui_seqs.push(seq);
                 }
                 let now = Instant::now();
                 let due = last_reload
@@ -458,8 +844,34 @@ fn run_loop(
                     pending_reload = None;
                     core.force_reconcile(true);
                     last_reload = Some(Instant::now());
-                    flush_acks(&mut pending_acks);
+                    flush_acks(&mut pending_acks, &mut pending_ui_seqs, event_tx.as_ref());
                 }
+            }
+            Some(LoaderCmd::Invoke { plugin, id, token }) => {
+                let outcome = core.invoke(&plugin, &id, &token);
+                if !matches!(outcome, InvokeOutcome::Sent { .. }) {
+                    log::debug!("plugin {plugin}: invoke {id} not delivered ({outcome:?})");
+                }
+            }
+            Some(LoaderCmd::SetPackageEnabled {
+                name,
+                enabled,
+                req_id,
+            }) => {
+                let result = core
+                    .set_package_enabled(&name, enabled)
+                    .map_err(|err| sanitize_status_line(&err, MAX_STATUS_LOG_CHARS));
+                if let Some(tx) = event_tx.as_ref() {
+                    tx.send(crate::services::Event::PluginToggleResult {
+                        name,
+                        enabled,
+                        req_id,
+                        result,
+                    });
+                }
+            }
+            Some(LoaderCmd::RefreshStatus) => {
+                core.refresh_discovery_only();
             }
             None => {
                 if let Some(at) = pending_reload {
@@ -467,7 +879,7 @@ fn run_loop(
                         pending_reload = None;
                         core.force_reconcile(true);
                         last_reload = Some(Instant::now());
-                        flush_acks(&mut pending_acks);
+                        flush_acks(&mut pending_acks, &mut pending_ui_seqs, event_tx.as_ref());
                         continue;
                     }
                 }
@@ -478,6 +890,7 @@ fn run_loop(
 
     core.shutdown();
     pending_acks.clear();
+    pending_ui_seqs.clear();
 }
 
 #[cfg(test)]
@@ -498,7 +911,7 @@ mod tests {
         }
     }
 
-    fn install_fixture(root: &Path, name: &str, body: &str) {
+    fn install_fixture_api(root: &Path, name: &str, api: u32, body: &str) {
         std::fs::create_dir_all(root).unwrap();
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let dir = root.join(name);
@@ -509,7 +922,7 @@ mod tests {
         std::fs::write(
             &manifest_path,
             format!(
-                "name = \"{name}\"\nversion = \"1\"\napi = 1\nexec = \"bin/run\"\nrestart = \"never\"\n"
+                "name = \"{name}\"\nversion = \"1.0\"\ndescription = \"Fixture {name}\"\napi = {api}\nexec = \"bin/run\"\nrestart = \"never\"\n"
             ),
         )
         .unwrap();
@@ -517,6 +930,10 @@ mod tests {
         let prog = dir.join("bin/run");
         std::fs::write(&prog, body).unwrap();
         std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn install_fixture(root: &Path, name: &str, body: &str) {
+        install_fixture_api(root, name, manifest::API_V1, body);
     }
 
     #[test]
@@ -726,6 +1143,225 @@ mod tests {
                 id: None
             }
         );
+
+        loader.shutdown();
+    }
+
+    #[test]
+    fn loader_inventory_invoke_and_package_toggle_cover_all_four_states_and_errors() {
+        let base =
+            std::env::temp_dir().join(format!("naarchy-inv-ldr-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(base.clone());
+        let plugins = base.join("plugins");
+        let data = base.join("data");
+
+        // 1) Running API 2 plugin that echoes invoke lines.
+        let live_script = r#"#!/bin/sh
+read hello
+printf '{"type":"activity","id":"live-1","title":"running","action":{"kind":"invoke","token":"go"}}\n'
+while IFS= read -r line; do
+  printf '{"type":"activity","id":"got","title":"got","detail":"%s"}\n' "$(printf '%s' "$line" | tr '"' "'")"
+done
+"#;
+        install_fixture_api(&plugins, "alpha", manifest::API_V2, live_script);
+        // 2) Exited (Stopped) plugin.
+        install_fixture_api(
+            &plugins,
+            "beta",
+            manifest::API_V1,
+            "#!/bin/sh\nread hello\nprintf '{\"type\":\"log\",\"level\":\"warn\",\"message\":\"one-shot done\"}\\n'\n",
+        );
+        // 3) Disabled plugin.
+        install_fixture_api(
+            &plugins,
+            "gamma",
+            manifest::API_V1,
+            "#!/bin/sh\nread hello\n",
+        );
+        std::fs::write(plugins.join("gamma/.disabled"), b"").unwrap();
+        std::fs::set_permissions(
+            plugins.join("gamma/.disabled"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        // 4) Invalid plugin (bad api & malformed secret key).
+        let broken = plugins.join("delta");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            broken.join("plugin.toml"),
+            "name = \"delta\"\nversion = \"1\"\napi = \"secret-xyz\"\nexec = \"run\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            broken.join("plugin.toml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+
+        let (ev_tx, ev_rx) = crate::services::EventTx::pair();
+        let ev_tx_sink = Mutex::new(ev_tx.clone());
+        let sink: Sink = Arc::new(move |u| {
+            ev_tx_sink
+                .lock()
+                .unwrap()
+                .send(crate::services::Event::Plugin(u));
+        });
+
+        let loader = PluginLoader::start_with_events(
+            plugins.clone(),
+            data,
+            true,
+            sink,
+            Some(ev_tx),
+            Duration::from_secs(60),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        // Wait until alpha reports live and beta finishes cleanly.
+        let mut saw_alpha = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(crate::services::Event::Plugin(Update::Upsert { plugin, .. })) =
+                ev_rx.recv_timeout(Duration::from_millis(100))
+            {
+                if plugin == "alpha" {
+                    saw_alpha = true;
+                }
+            }
+            if saw_alpha {
+                let inv = loader.inventory();
+                let beta = inv.plugins.iter().find(|p| p.name == "beta");
+                if beta.is_some_and(|b| {
+                    b.state == PluginRunState::Stopped
+                        && b.last_log.as_deref() == Some("one-shot done")
+                }) {
+                    break;
+                }
+            }
+        }
+        assert!(saw_alpha);
+
+        let inv = loader.inventory();
+        assert!(inv.plugins_enabled);
+        assert_eq!(inv.root_error, None);
+        let find = |n: &str| inv.plugins.iter().find(|p| p.name == n).unwrap();
+        assert_eq!(find("alpha").state, PluginRunState::Running);
+        assert_eq!(find("alpha").api, Some(2));
+        assert_eq!(find("beta").state, PluginRunState::Stopped);
+        assert_eq!(find("beta").last_log.as_deref(), Some("one-shot done"));
+        assert_eq!(find("gamma").state, PluginRunState::Disabled);
+        assert!(!find("gamma").enabled);
+        assert_eq!(find("delta").state, PluginRunState::Invalid);
+        assert!(
+            !find("delta")
+                .last_log
+                .as_deref()
+                .unwrap_or("")
+                .contains("secret-xyz"),
+            "invalid manifest must never leak raw values"
+        );
+
+        // End-to-end PluginLoader::invoke delivers to alpha.
+        loader.invoke("alpha".into(), "live-1".into(), "go".into());
+        let mut saw_echo = false;
+        let invoke_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < invoke_deadline {
+            if let Ok(crate::services::Event::Plugin(Update::Upsert { plugin, activity })) =
+                ev_rx.recv_timeout(Duration::from_millis(200))
+            {
+                if plugin == "alpha"
+                    && activity.id == "got"
+                    && activity.detail.contains("'token':'go'")
+                {
+                    saw_echo = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_echo, "PluginLoader::invoke must reach api = 2 plugin");
+
+        // Toggle alpha off via SetPackageEnabled -> updates .disabled & transitions to Disabled.
+        loader.set_package_enabled("alpha".into(), false, 1);
+        let toggle_ok = loop {
+            match ev_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                crate::services::Event::PluginToggleResult {
+                    name,
+                    enabled,
+                    req_id,
+                    result,
+                } if name == "alpha" && req_id == 1 => {
+                    assert!(!enabled);
+                    break result;
+                }
+                _ => {}
+            }
+        };
+        assert!(toggle_ok.is_ok());
+        assert_eq!(
+            loader
+                .inventory()
+                .plugins
+                .iter()
+                .find(|p| p.name == "alpha")
+                .unwrap()
+                .state,
+            PluginRunState::Disabled
+        );
+
+        // Toggle missing target fails cleanly without crashing loader.
+        loader.set_package_enabled("nonexistent".into(), false, 2);
+        let toggle_err = loop {
+            if let crate::services::Event::PluginToggleResult {
+                req_id: 2, result, ..
+            } = ev_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            {
+                break result;
+            }
+        };
+        assert!(toggle_err.is_err());
+
+        // Global features.plugins = false: SetPackageEnabled still updates .disabled without starting plugin,
+        // and invoke is a safe no-op.
+        loader.set_enabled(false);
+        loader.invoke("alpha".into(), "live-1".into(), "go".into());
+        loader.set_package_enabled("alpha".into(), true, 3);
+        loop {
+            if let crate::services::Event::PluginToggleResult {
+                req_id: 3, result, ..
+            } = ev_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            {
+                assert!(result.is_ok());
+                break;
+            }
+        }
+        let inv_off = loader.inventory();
+        assert!(!inv_off.plugins_enabled);
+        let alpha_off = inv_off.plugins.iter().find(|p| p.name == "alpha").unwrap();
+        assert!(alpha_off.enabled);
+        assert_eq!(alpha_off.state, PluginRunState::Stopped);
+
+        // Group-writable plugins/ root surfaces sanitized root_error in PluginInventory.
+        std::fs::set_permissions(&plugins, std::fs::Permissions::from_mode(0o770)).unwrap();
+        loader.refresh_status();
+        let deadline_err = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline_err {
+            if loader.inventory().root_error.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let err_inv = loader.inventory();
+        assert!(
+            err_inv
+                .root_error
+                .as_deref()
+                .is_some_and(|e| e.contains("chmod go-w")),
+            "got {:?}",
+            err_inv.root_error
+        );
+        std::fs::set_permissions(&plugins, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         loader.shutdown();
     }

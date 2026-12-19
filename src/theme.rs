@@ -227,7 +227,9 @@ pub fn build_css_for(cfg: &Config, pal: &Palette) -> String {
     let fg = &pal.fg;
     let fg_rgb = hex_rgb(&pal.fg);
     let glass_triple = blend_rgb(fg_triple, bg_triple, 0.06);
-    let surfaces = [bg_triple, bg2_triple, glass_triple];
+    let row_bg = blend_rgb(fg_triple, bg2_triple, 0.06);
+    let badge_dis_bg = blend_rgb(fg_triple, row_bg, 0.09);
+    let surfaces = [bg_triple, bg2_triple, glass_triple, row_bg, badge_dis_bg];
     let dim_alpha = alpha_for_contrast(fg_triple, &surfaces, 0.72, 4.5);
     let mute_alpha = alpha_for_contrast(fg_triple, &surfaces, 0.56, 4.5);
     let scroll_alpha = alpha_for_contrast(fg_triple, &surfaces, 0.36, 3.0);
@@ -250,6 +252,13 @@ pub fn build_css_for(cfg: &Config, pal: &Palette) -> String {
     } else {
         pal.fg.as_str()
     };
+    // The collapsed pill capsule is always solid black (#000000); compute a
+    // dedicated focus color that guarantees >= 3:1 contrast on black in light themes too.
+    let pill_focus_color = if contrast_ratio(pal.accent_rgb, (0, 0, 0)) >= 3.0 {
+        pal.accent.as_str()
+    } else {
+        "#ffffff"
+    };
     let accent_text = if contrast_ratio(pal.accent_rgb, bg_triple) >= 4.5
         && contrast_ratio(pal.accent_rgb, bg2_triple) >= 4.5
     {
@@ -258,7 +267,12 @@ pub fn build_css_for(cfg: &Config, pal: &Palette) -> String {
         pal.fg.as_str()
     };
     let accent_tint_bg = blend_rgb(pal.accent_rgb, bg_triple, 0.16);
-    let accent_tint_text = if contrast_ratio(pal.accent_rgb, accent_tint_bg) >= 4.5 {
+    let accent_tint_bg2 = blend_rgb(pal.accent_rgb, bg2_triple, 0.16);
+    let accent_tint_row = blend_rgb(pal.accent_rgb, blend_rgb(fg_triple, bg2_triple, 0.06), 0.16);
+    let accent_tint_text = if [accent_tint_bg, accent_tint_bg2, accent_tint_row]
+        .iter()
+        .all(|&s| contrast_ratio(pal.accent_rgb, s) >= 4.5)
+    {
         pal.accent.as_str()
     } else {
         pal.fg.as_str()
@@ -338,6 +352,21 @@ picture {{
 }}
 .na-pill-live .na-glyph {{
   font-size: 20px;
+}}
+.na-plugin-action {{
+  padding: 0 6px;
+  min-width: 0;
+  min-height: 0;
+  border-radius: 8px;
+  transition: background-color 140ms {ease};
+}}
+.na-plugin-action:hover {{
+  background-color: rgba(255,255,255,0.14);
+}}
+button.na-plugin-action:focus-visible {{
+  outline: 2px solid {pill_focus_color};
+  outline-offset: 2px;
+  border-radius: 8px;
 }}
 
 .na-chip {{
@@ -460,9 +489,42 @@ window.naarchy.na-preferences {{ background-color: {bg2}; }}
 .na-preference-title {{ color: {fg}; font-size: 13px; font-weight: 600; }}
 .na-preferences switch {{ background-color: {glass_3}; border-radius: 999px; }}
 .na-preferences switch:checked {{ background-color: {accent}; }}
+.na-preferences switch:disabled {{ opacity: 0.42; }}
 .na-preferences switch slider {{ background-color: {fg}; border-radius: 999px; }}
 .na-preferences switch:checked slider {{ background-color: {on_accent}; }}
 .na-preferences dropdown button, .na-preferences spinbutton {{ background-color: {glass}; color: {fg}; border-radius: 10px; border: 1px solid {border}; padding: 4px 8px; }}
+.na-plugin-row {{
+  border-radius: 12px;
+  padding: 10px 12px;
+  background-color: {glass};
+  border: 1px solid {border};
+}}
+.na-plugin-status {{
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  background-color: {glass_2};
+  color: {fg};
+}}
+.na-plugin-status.na-plugin-running {{
+  background-color: rgba({accent_rgb},0.16);
+  color: {accent_tint_text};
+}}
+.na-plugin-status.na-plugin-invalid {{
+  background-color: {glass_3};
+  color: {fg};
+  border: 1px solid {focus_color};
+}}
+.na-plugin-status.na-plugin-disabled,
+.na-plugin-status.na-plugin-stopped {{
+  background-color: {glass_2};
+  color: {fg_dim};
+}}
+.na-plugin-log {{
+  font-size: 11px;
+  color: {fg_dim};
+}}
 textview.na-entry text {{ color: {fg}; background-color: transparent; }}
 .na-page-title {{ font-size: 22px; font-weight: 800; letter-spacing: -0.6px; color: {fg}; }}
 .na-page-subtitle {{ font-size: 12px; color: {fg_dim}; }}
@@ -852,6 +914,7 @@ popover.na-pop button:hover {{ background-color: {hover}; }}
         accent_rgb = accent_rgb,
         on_accent = on_accent,
         focus_color = focus_color,
+        pill_focus_color = pill_focus_color,
         accent_text = accent_text,
         accent_tint_text = accent_tint_text,
         tabbar_bg = tabbar_bg,
@@ -993,66 +1056,116 @@ mod tests {
         cfg.appearance.theme = "auto".into();
         cfg.appearance.opacity = 0.5;
 
-        for (expect_dark, palettes) in [
-            (false, stock_light_palettes()),
-            (true, stock_dark_palettes()),
-        ] {
-            for (name, om) in palettes {
-                let pal = resolve_with(&cfg, true, Some(&om), None);
-                assert_eq!(pal.dark, expect_dark, "{name}");
-                let on = hex_triple(on_accent_hex(pal.accent_rgb)).unwrap();
-                let ratio = contrast_ratio(on, pal.accent_rgb);
-                assert!(ratio >= 4.5, "{name}: on_accent contrast {ratio:.2} < 4.5");
+        for opacity in [0.5, 1.0] {
+            cfg.appearance.opacity = opacity;
+            for (expect_dark, palettes) in [
+                (false, stock_light_palettes()),
+                (true, stock_dark_palettes()),
+            ] {
+                for (name, om) in palettes {
+                    let pal = resolve_with(&cfg, true, Some(&om), None);
+                    assert_eq!(pal.dark, expect_dark, "{name}");
+                    let on = hex_triple(on_accent_hex(pal.accent_rgb)).unwrap();
+                    let ratio = contrast_ratio(on, pal.accent_rgb);
+                    assert!(ratio >= 4.5, "{name}: on_accent contrast {ratio:.2} < 4.5");
 
-                let fg = hex_triple(&pal.fg).unwrap();
-                let bg = hex_triple(&pal.bg).unwrap();
-                let bg2 = hex_triple(&pal.bg2).unwrap();
-                let glass = blend_rgb(fg, bg, 0.06);
-                let surfaces = [bg, bg2, glass];
-                let dim_a = alpha_for_contrast(fg, &surfaces, 0.72, 4.5);
-                let mute_a = alpha_for_contrast(fg, &surfaces, 0.56, 4.5);
-                let scroll_a = alpha_for_contrast(fg, &surfaces, 0.36, 3.0);
-                for surf in surfaces {
-                    assert!(
-                        contrast_ratio(blend_rgb(fg, surf, dim_a), surf) >= 4.5,
-                        "{name}: fg_dim contrast < 4.5"
-                    );
-                    assert!(
-                        contrast_ratio(blend_rgb(fg, surf, mute_a), surf) >= 4.5,
-                        "{name}: fg_mute contrast < 4.5"
-                    );
-                    assert!(
-                        contrast_ratio(blend_rgb(fg, surf, scroll_a), surf) >= 3.0,
-                        "{name}: scrollbar slider contrast < 3.0"
-                    );
-                }
+                    let fg = hex_triple(&pal.fg).unwrap();
+                    let bg = hex_triple(&pal.bg).unwrap();
+                    let bg2 = hex_triple(&pal.bg2).unwrap();
+                    let glass = blend_rgb(fg, bg, 0.06);
+                    let row_bg = blend_rgb(fg, bg2, 0.06);
+                    let badge_dis_bg = blend_rgb(fg, row_bg, 0.09);
+                    let badge_inv_bg = blend_rgb(fg, row_bg, 0.14);
+                    let surfaces = [bg, bg2, glass, row_bg, badge_dis_bg];
+                    let dim_a = alpha_for_contrast(fg, &surfaces, 0.72, 4.5);
+                    let mute_a = alpha_for_contrast(fg, &surfaces, 0.56, 4.5);
+                    let scroll_a = alpha_for_contrast(fg, &surfaces, 0.36, 3.0);
+                    for surf in surfaces {
+                        assert!(
+                            contrast_ratio(blend_rgb(fg, surf, dim_a), surf) >= 4.5,
+                            "{name}: fg_dim contrast < 4.5"
+                        );
+                        assert!(
+                            contrast_ratio(blend_rgb(fg, surf, mute_a), surf) >= 4.5,
+                            "{name}: fg_mute contrast < 4.5"
+                        );
+                        assert!(
+                            contrast_ratio(blend_rgb(fg, surf, scroll_a), surf) >= 3.0,
+                            "{name}: scrollbar slider contrast < 3.0"
+                        );
+                    }
 
-                let css = build_css_for(&cfg, &pal);
-                assert!(css.contains(".na-preferences switch:checked slider"));
-                assert!(css.contains(".na-scroll:focus-within > scrollbar"));
-                assert!(!css.contains("background-color: #ffffff;\n}"));
-                // Hover on timer-start uses opaque pal.bg even at 50% opacity.
-                assert!(
-                    css.contains(&format!(
-                        ".na-timer-start:hover {{\n  background-color: {};\n  color: {};\n}}",
-                        pal.fg, pal.bg
-                    )),
-                    "{name}: timer-start hover must use opaque bg"
-                );
-                if name == "rose-pine" {
-                    assert!(css.contains(&format!(
-                        ".na-feedback {{ font-size: 11px; color: {}; }}",
-                        pal.fg
-                    )));
-                    assert!(css.contains(&format!(".na-tier1 {{ color: {}; }}", pal.fg)));
-                    assert!(css.contains(&format!(
-                        ".na-btn.active, .na-btn.rep-track, .na-btn.rep-all {{\n  color: {};",
-                        pal.fg
-                    )));
-                    assert!(css.contains(&format!(
-                        ".na-pin {{ color: {}; font-weight: 800; }}",
-                        pal.fg
-                    )));
+                    // Pill focus ring must have >= 3.0:1 contrast on solid black capsule.
+                    let pill_focus = if contrast_ratio(pal.accent_rgb, (0, 0, 0)) >= 3.0 {
+                        pal.accent_rgb
+                    } else {
+                        (0xff, 0xff, 0xff)
+                    };
+                    assert!(
+                        contrast_ratio(pill_focus, (0, 0, 0)) >= 3.0,
+                        "{name}: pill focus ring contrast < 3.0 on black"
+                    );
+
+                    // Plugin status badges Running, Disabled/Stopped (stacked glass_2 over row glass),
+                    // and Invalid (stacked glass_3 over row glass) all meet >= 4.5:1 WCAG AA.
+                    let running_bg = blend_rgb(pal.accent_rgb, row_bg, 0.16);
+                    let running_fg = if [
+                        blend_rgb(pal.accent_rgb, bg, 0.16),
+                        blend_rgb(pal.accent_rgb, bg2, 0.16),
+                        running_bg,
+                    ]
+                    .iter()
+                    .all(|&s| contrast_ratio(pal.accent_rgb, s) >= 4.5)
+                    {
+                        pal.accent_rgb
+                    } else {
+                        fg
+                    };
+                    assert!(
+                        contrast_ratio(running_fg, running_bg) >= 4.5,
+                        "{name}: running badge contrast < 4.5"
+                    );
+                    assert!(
+                        contrast_ratio(blend_rgb(fg, badge_dis_bg, dim_a), badge_dis_bg) >= 4.5,
+                        "{name}: disabled/stopped badge contrast < 4.5"
+                    );
+                    assert!(
+                        contrast_ratio(fg, badge_inv_bg) >= 4.5,
+                        "{name}: invalid badge text contrast < 4.5"
+                    );
+
+                    let css = build_css_for(&cfg, &pal);
+                    assert!(css.contains(".na-preferences switch:checked slider"));
+                    assert!(css.contains(".na-preferences switch:disabled { opacity: 0.42; }"));
+                    assert!(css.contains(".na-plugin-action"));
+                    assert!(css.contains("button.na-plugin-action:focus-visible"));
+                    assert!(css.contains(".na-plugin-row"));
+                    assert!(css.contains(".na-plugin-status.na-plugin-running"));
+                    assert!(css.contains(".na-scroll:focus-within > scrollbar"));
+                    assert!(!css.contains("background-color: #ffffff;\n}"));
+                    // Hover on timer-start uses opaque pal.bg even at 50% opacity.
+                    assert!(
+                        css.contains(&format!(
+                            ".na-timer-start:hover {{\n  background-color: {};\n  color: {};\n}}",
+                            pal.fg, pal.bg
+                        )),
+                        "{name}: timer-start hover must use opaque bg"
+                    );
+                    if name == "rose-pine" {
+                        assert!(css.contains(&format!(
+                            ".na-feedback {{ font-size: 11px; color: {}; }}",
+                            pal.fg
+                        )));
+                        assert!(css.contains(&format!(".na-tier1 {{ color: {}; }}", pal.fg)));
+                        assert!(css.contains(&format!(
+                            ".na-btn.active, .na-btn.rep-track, .na-btn.rep-all {{\n  color: {};",
+                            pal.fg
+                        )));
+                        assert!(css.contains(&format!(
+                            ".na-pin {{ color: {}; font-weight: 800; }}",
+                            pal.fg
+                        )));
+                    }
                 }
             }
         }

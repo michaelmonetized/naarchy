@@ -15,7 +15,16 @@ unset CDPATH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
   GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX \
   DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS \
   HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK \
-  NAARCHY_NATIVE_SEASONAL BIN
+  XDG_CURRENT_DESKTOP OMARCHY_PATH VISUAL EDITOR BROWSER \
+  PYTHONPATH PYTHONSTARTUP PYTHONUSERBASE BIN
+
+# Scrub any ambient NAARCHY_* overrides so tests never inherit host session state.
+for _na_var in "${!NAARCHY_@}"; do
+  unset "$_na_var"
+done
+unset _na_var
+
+export PYTHONDONTWRITEBYTECODE=1
 
 usage() {
   cat <<'USAGE'
@@ -25,10 +34,10 @@ Run Naarchy's headless, OOM-safe, fail-closed local CI verification suite:
   1. Shell syntax checks (bash -n) on scripts/*.sh
   2. cargo fmt --check
   3. cargo clippy --locked --all-targets -- -D warnings
-  4. cargo test --locked --bins -- --test-threads=<RUST_TEST_THREADS>
+  4. cargo test --locked --bins (compile on disk-backed TMPDIR; run with SUN_LEN-safe TMPDIR)
   5. cargo build --locked --bins
   6. bash scripts/smoke.sh (isolated temp XDG state, zero Wayland required)
-  7. Fail-closed gitleaks secret scan (git history, staged, and uncommitted files)
+  7. Fail-closed gitleaks override check + secret scan (HEAD history, staged, working tree)
 
 Options:
   --frozen        Pass --frozen (--locked --offline) to Cargo
@@ -50,6 +59,11 @@ die() {
 die_usage() {
   printf 'ERROR [ci-local]: %s\n' "$*" >&2
   exit 2
+}
+
+require_pos_int() {
+  local name="$1" val="$2"
+  [[ "$val" =~ ^[1-9][0-9]*$ ]] || die "$name must be a positive integer (got '$val')"
 }
 
 bootstrap_path() {
@@ -82,18 +96,21 @@ bootstrap_path() {
   export PATH="$new_path"
 }
 
-mem_avail_mb() {
+mem_field_mb() {
+  local key="$1"
   if [[ -r /proc/meminfo ]]; then
-    awk '/^MemAvailable:/ { printf "%d\n", int($2 / 1024); found=1; exit } END { if (!found) print 0 }' /proc/meminfo
+    awk -v k="${key}:" '$1 == k { printf "%d\n", int($2 / 1024); found=1; exit } END { if (!found) print 0 }' /proc/meminfo
   else
     printf '0\n'
   fi
 }
 
 CARGO_OFFLINE=0
-if [[ "${FLEET_CI_CARGO_OFFLINE:-0}" == "1" ]]; then
-  CARGO_OFFLINE=1
-fi
+case "${FLEET_CI_CARGO_OFFLINE:-0}" in
+  0) CARGO_OFFLINE=0 ;;
+  1) CARGO_OFFLINE=1 ;;
+  *) die "FLEET_CI_CARGO_OFFLINE must be 0 or 1 (got '${FLEET_CI_CARGO_OFFLINE}')" ;;
+esac
 
 while (( $# > 0 )); do
   case "$1" in
@@ -103,16 +120,25 @@ while (( $# > 0 )); do
   esac
 done
 
+[[ -n "${HOME:-}" && -d "$HOME" ]] || die "HOME must be an existing directory"
+CANON_HOME="$(realpath -e -- "$HOME")"
+
 bootstrap_path
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]}"
 [[ -f "$SCRIPT_SOURCE" && ! -L "$SCRIPT_SOURCE" ]] || die "Refusing missing or symlinked script path: $SCRIPT_SOURCE"
-SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_SOURCE")" && pwd -P)"
+SCRIPT_PARENT="$(dirname -- "$SCRIPT_SOURCE")"
+[[ -d "$SCRIPT_PARENT" && ! -L "$SCRIPT_PARENT" ]] || die "Refusing symlinked script directory: $SCRIPT_PARENT"
+SCRIPT_DIR="$(CDPATH= cd -- "$SCRIPT_PARENT" && pwd -P)"
 
 if [[ -n "${FLEET_CI_REPO_DIR:-}" ]]; then
-  [[ -d "$FLEET_CI_REPO_DIR" && ! -L "$FLEET_CI_REPO_DIR" ]] \
+  repo_arg="$FLEET_CI_REPO_DIR"
+  while [[ "$repo_arg" != "/" && "$repo_arg" == */ ]]; do
+    repo_arg="${repo_arg%/}"
+  done
+  [[ -d "$repo_arg" && ! -L "$repo_arg" ]] \
     || die "FLEET_CI_REPO_DIR must be an existing non-symlink directory: $FLEET_CI_REPO_DIR"
-  REPO_DIR="$(realpath -e -- "$FLEET_CI_REPO_DIR")"
+  REPO_DIR="$(realpath -e -- "$repo_arg")"
 else
   REPO_DIR="$(realpath -e -- "$SCRIPT_DIR/..")"
 fi
@@ -127,13 +153,11 @@ done
 cargo fmt --version >/dev/null 2>&1 || die "rustfmt component not available (cargo fmt --version failed)"
 cargo clippy --version >/dev/null 2>&1 || die "clippy component not available (cargo clippy --version failed)"
 
-# Short disk-backed TMPDIR strictly inside canonical $HOME (avoid /tmp tmpfs and
-# keep src/ipc.rs Unix socket sun_path well under the 108-byte kernel limit).
-[[ -n "${HOME:-}" && -d "$HOME" ]] || die "HOME must be an existing directory"
-CANON_HOME="$(realpath -e -- "$HOME")"
-
+# Disk-backed TMPDIR strictly inside canonical $HOME (avoid RAM-backed /tmp tmpfs
+# for builds and staging).
 CI_TMPDIR=""
 CI_WORK=""
+TEST_TMPDIR=""
 CLEANUP_DONE=0
 cleanup() {
   local rc=$?
@@ -142,6 +166,9 @@ cleanup() {
   fi
   CLEANUP_DONE=1
   set +e
+  if [[ -n "${TEST_TMPDIR:-}" && -d "$TEST_TMPDIR" ]]; then
+    rm -rf -- "$TEST_TMPDIR"
+  fi
   if [[ -n "${CI_WORK:-}" && -d "$CI_WORK" ]]; then
     rm -rf -- "$CI_WORK"
   fi
@@ -162,11 +189,17 @@ trap 'on_signal 143' TERM
 trap 'on_signal 129' HUP
 
 use_caller_tmp=0
-if [[ -n "${TMPDIR:-}" && -d "$TMPDIR" && ! -L "$TMPDIR" ]]; then
-  canon_tmp="$(realpath -e -- "$TMPDIR")"
-  if [[ "$canon_tmp" == "$CANON_HOME/"* ]]; then
-    export TMPDIR="$canon_tmp"
-    use_caller_tmp=1
+if [[ -n "${TMPDIR:-}" ]]; then
+  tmp_arg="$TMPDIR"
+  while [[ "$tmp_arg" != "/" && "$tmp_arg" == */ ]]; do
+    tmp_arg="${tmp_arg%/}"
+  done
+  if [[ -d "$tmp_arg" && ! -L "$tmp_arg" ]]; then
+    canon_tmp="$(realpath -e -- "$tmp_arg")"
+    if [[ "$canon_tmp" == "$CANON_HOME/"* ]]; then
+      export TMPDIR="$canon_tmp"
+      use_caller_tmp=1
+    fi
   fi
 fi
 if (( use_caller_tmp == 0 )); then
@@ -184,18 +217,47 @@ export TEMP="$TMPDIR"
 old_umask="$(umask)"
 umask 077
 CI_WORK="$(mktemp -d "$TMPDIR/naarchy-work.XXXXXX")"
-mkdir -p -m 700 -- "$CI_WORK/tmp" "$CI_WORK/wt-scan"
+mkdir -p -m 700 -- \
+  "$CI_WORK/tmp" \
+  "$CI_WORK/wt-scan" \
+  "$CI_WORK/xdg/cache" \
+  "$CI_WORK/xdg/state" \
+  "$CI_WORK/xdg/config" \
+  "$CI_WORK/xdg/data"
 EMPTY_IGNORE="$CI_WORK/empty.gitleaksignore"
 : > "$EMPTY_IGNORE"
+
+# Keep Unix-domain socket paths in src/ipc.rs unit tests well under Linux's
+# 108-byte SUN_LEN limit. Prefer a short disk-backed dir under $CANON_HOME/.cache
+# when <=32 bytes; otherwise fall back to a private 0700 dir under /tmp removed on exit.
+canon_home_bytes="$(LC_ALL=C printf '%s' "$CANON_HOME" | wc -c)"
+if (( canon_home_bytes + 17 <= 32 )) && [[ ! -L "$CANON_HOME/.cache" ]]; then
+  mkdir -p "$CANON_HOME/.cache"
+  TEST_TMPDIR="$(mktemp -d "$CANON_HOME/.cache/na.XXXXXX")"
+else
+  TEST_TMPDIR="$(mktemp -d /tmp/na-t.XXXXXX)"
+fi
+mkdir -p -m 700 -- "$TEST_TMPDIR/rt"
 umask "$old_umask"
+
+# Isolate XDG directories so CI never mutates host ~/.config, ~/.local,
+# ~/.cache/naarchy, or live /run/user/$UID sockets.
+export XDG_CACHE_HOME="$CI_WORK/xdg/cache"
+export XDG_STATE_HOME="$CI_WORK/xdg/state"
+export XDG_CONFIG_HOME="$CI_WORK/xdg/config"
+export XDG_DATA_HOME="$CI_WORK/xdg/data"
+export XDG_RUNTIME_DIR="$TEST_TMPDIR/rt"
 
 # 5 GB RAM / zram-safe Cargo defaults. Never inject custom RUSTFLAGS so existing
 # warm target/ caches stay valid.
 export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-never}"
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
+require_pos_int "RUST_TEST_THREADS" "$RUST_TEST_THREADS"
 
-if [[ -z "${CARGO_BUILD_JOBS:-}" ]]; then
-  avail_mb="$(mem_avail_mb)"
+if [[ -n "${CARGO_BUILD_JOBS:-}" ]]; then
+  require_pos_int "CARGO_BUILD_JOBS" "$CARGO_BUILD_JOBS"
+else
+  avail_mb="$(mem_field_mb MemAvailable)"
   if [[ "$avail_mb" =~ ^[0-9]+$ ]] && (( avail_mb >= 2560 )); then
     CARGO_BUILD_JOBS=2
   else
@@ -225,23 +287,36 @@ run_stage() {
   printf -- '--- [ci-local] %s OK (%ds) ---\n' "$label" "$elapsed"
 }
 
-printf '[ci-local] repo=%s cargo=%s jobs=%s test_threads=%s lock=%s tmpdir=%s\n' \
+printf '[ci-local] repo=%s cargo=%s jobs=%s test_threads=%s lock=%s tmpdir=%s test_tmpdir=%s mem_avail=%sMB swap_free=%sMB\n' \
   "$REPO_DIR" "$(cargo --version)" "$CARGO_BUILD_JOBS" "$RUST_TEST_THREADS" \
-  "${cargo_lock_args[*]}" "$TMPDIR"
+  "${cargo_lock_args[*]}" "$TMPDIR" "$TEST_TMPDIR" \
+  "$(mem_field_mb MemAvailable)" "$(mem_field_mb SwapFree)"
 
-# Stage 1: Shell syntax checks on scripts/*.sh
+# Stage 1: Shell syntax checks on required and discovered scripts/*.sh
 check_shell_syntax() {
+  local -a required_sh=(
+    scripts/ci-local.sh
+    scripts/smoke.sh
+    scripts/install.sh
+    scripts/check-seasonal.sh
+    scripts/package-release.sh
+  )
+  local -A checked=()
   local s
-  for s in \
-    scripts/ci-local.sh \
-    scripts/smoke.sh \
-    scripts/install.sh \
-    scripts/check-seasonal.sh \
-    scripts/package-release.sh; do
+  for s in "${required_sh[@]}"; do
     [[ -f "$s" && ! -L "$s" ]] || die "Missing or symlinked script: $s"
     printf 'bash -n -- %s\n' "$s"
     bash -n -- "$s"
+    checked["$s"]=1
   done
+  shopt -s nullglob
+  for s in scripts/*.sh; do
+    [[ -z "${checked[$s]:-}" ]] || continue
+    [[ -f "$s" && ! -L "$s" ]] || die "Refusing non-regular or symlinked script: $s"
+    printf 'bash -n -- %s\n' "$s"
+    bash -n -- "$s"
+  done
+  shopt -u nullglob
 }
 run_stage "shell syntax check (scripts/*.sh)" check_shell_syntax
 
@@ -252,9 +327,13 @@ run_stage "cargo fmt --check" cargo fmt --check
 run_stage "cargo clippy (${cargo_lock_args[*]} --all-targets -- -D warnings)" \
   cargo clippy "${cargo_lock_args[@]}" --all-targets -- -D warnings
 
-# Stage 4: Unit & behavioral tests (capped thread count)
+# Stage 4: Compile tests on disk-backed TMPDIR, then execute with SUN_LEN-safe TEST_TMPDIR
+run_stage "cargo test compile (${cargo_lock_args[*]} --bins --no-run)" \
+  cargo test "${cargo_lock_args[@]}" --bins --no-run
+
 run_stage "cargo test (${cargo_lock_args[*]} --bins -- --test-threads=$RUST_TEST_THREADS)" \
-  cargo test "${cargo_lock_args[@]}" --bins -- --test-threads="$RUST_TEST_THREADS"
+  env TMPDIR="$TEST_TMPDIR" TMP="$TEST_TMPDIR" TEMP="$TEST_TMPDIR" \
+    cargo test "${cargo_lock_args[@]}" --bins -- --test-threads="$RUST_TEST_THREADS"
 
 # Stage 5: Debug binary build (ensures scripts/smoke.sh always tests freshly built HEAD)
 run_stage "cargo build (${cargo_lock_args[*]} --bins)" \
@@ -269,7 +348,7 @@ run_smoke() {
 }
 run_stage "scripts/smoke.sh" run_smoke
 
-# Stage 7: Fail-closed gitleaks secret scan (never walks 3.4 GB target/ tree)
+# Stage 7: Fail-closed gitleaks override check + secret scan (never walks 3.4 GB target/ tree)
 check_no_gitleaks_overrides() {
   local p
   for p in .gitleaks.toml .gitleaksignore; do
@@ -290,15 +369,12 @@ run_stage "gitleaks override check" check_no_gitleaks_overrides
 
 copy_for_scan() {
   local rel="$1"
-  [[ -f "$rel" && ! -L "$rel" ]] || return 1
-  local canon
-  canon="$(realpath -e -- "$rel")"
+  local canon parent
+  canon="$(realpath -e -- "$rel")" || die "Failed to canonicalize file during secret scan: $rel"
   [[ "$canon" == "$REPO_DIR/"* ]] || die "Refusing file resolving outside repo during secret scan: $rel -> $canon"
-  local parent
-  parent="$(dirname -- "$rel")"
-  mkdir -p -- "$CI_WORK/wt-scan/$parent"
-  cp -P -- "./$rel" "$CI_WORK/wt-scan/$rel"
-  return 0
+  parent="$(dirname -- "$rel")" || die "Failed to resolve parent directory during secret scan: $rel"
+  mkdir -p -- "$CI_WORK/wt-scan/$parent" || die "Failed to create scan directory for: $rel"
+  cp -P -- "./$rel" "$CI_WORK/wt-scan/$rel" || die "Failed to stage file for secret scan: $rel"
 }
 
 run_gitleaks_scan() {
@@ -313,9 +389,10 @@ run_gitleaks_scan() {
 
   if (( in_git == 1 )); then
     if git rev-parse --verify HEAD >/dev/null 2>&1; then
-      printf 'Scanning git history with gitleaks...\n'
+      printf 'Scanning HEAD commit history with gitleaks...\n'
       env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
-        gitleaks git --no-banner --redact --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE"
+        gitleaks git --no-banner --no-color --redact --ignore-gitleaks-allow \
+        --gitleaks-ignore-path "$EMPTY_IGNORE" --log-opts="HEAD"
     fi
 
     local staged_rc=0
@@ -323,48 +400,60 @@ run_gitleaks_scan() {
     if (( staged_rc == 1 )); then
       printf 'Scanning staged changes with gitleaks...\n'
       env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
-        gitleaks git --staged --no-banner --redact --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE"
+        gitleaks git --staged --no-banner --no-color --redact --ignore-gitleaks-allow \
+        --gitleaks-ignore-path "$EMPTY_IGNORE"
     elif (( staged_rc > 1 )); then
       die "git diff --cached --quiet failed with exit code $staged_rc"
     fi
+
+    local wt_files="$CI_WORK/wt-files.nul"
+    : > "$wt_files"
+    git diff -z --name-only --diff-filter=ACMRT >> "$wt_files"
+    git ls-files -z --others --exclude-standard >> "$wt_files"
 
     local -A seen=()
     local copied=0 rel
     while IFS= read -r -d '' rel; do
       [[ -n "$rel" && -z "${seen[$rel]:-}" ]] || continue
       seen["$rel"]=1
-      if copy_for_scan "$rel"; then
-        copied=$((copied + 1))
+      if [[ -L "$rel" || ! -f "$rel" ]]; then
+        continue
       fi
-    done < <(
-      git diff -z --name-only --diff-filter=ACMRT
-      git ls-files -z --others --exclude-standard
-    )
+      copy_for_scan "$rel"
+      copied=$((copied + 1))
+    done < "$wt_files"
 
     if (( copied > 0 )); then
       printf 'Scanning %d unstaged/untracked working-tree file(s) with gitleaks dir...\n' "$copied"
       env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
-        gitleaks dir --max-archive-depth 2 --no-banner --redact \
+        gitleaks dir --max-archive-depth 2 --no-banner --no-color --redact \
         --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE" \
         -- "$CI_WORK/wt-scan"
     fi
   else
+    local nongit_files="$CI_WORK/nongit-files.nul"
+    find . \( -path './.git' -o -path './target' -o -path './launch/video/node_modules' -o -path './launch/artifacts' \) -prune \
+      -o -type f -print0 > "$nongit_files"
+
     local copied=0 rel
     while IFS= read -r -d '' rel; do
       rel="${rel#./}"
       [[ -n "$rel" ]] || continue
-      if copy_for_scan "$rel"; then
-        copied=$((copied + 1))
+      if [[ -L "$rel" || ! -f "$rel" ]]; then
+        continue
       fi
-    done < <(find . \( -path './.git' -o -path './target' -o -path './launch/video/node_modules' -o -path './launch/artifacts' \) -prune -o -type f -print0)
+      copy_for_scan "$rel"
+      copied=$((copied + 1))
+    done < "$nongit_files"
     (( copied > 0 )) || die "No files found to scan in non-git directory $REPO_DIR"
     printf 'Scanning %d non-git file(s) with gitleaks dir...\n' "$copied"
     env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
-      gitleaks dir --max-archive-depth 2 --no-banner --redact \
+      gitleaks dir --max-archive-depth 2 --no-banner --no-color --redact \
       --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE" \
       -- "$CI_WORK/wt-scan"
   fi
 }
 run_stage "gitleaks secret scan" run_gitleaks_scan
 
-printf '\n[ci-local] ALL STAGES PASSED (%d stages)\n' "$stages_run"
+printf '\n[ci-local] ALL STAGES PASSED (%d stages; mem_avail=%sMB swap_free=%sMB)\n' \
+  "$stages_run" "$(mem_field_mb MemAvailable)" "$(mem_field_mb SwapFree)"

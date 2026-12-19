@@ -4,11 +4,17 @@
 use serde::Deserialize;
 use std::path::{Component, Path, PathBuf};
 
-/// The only protocol revision this host speaks. Plugins declare `api = 1`.
-pub const API_VERSION: u32 = 1;
+/// Supported protocol revisions this host speaks (`api = 1` and `api = 2`).
+pub const API_V1: u32 = 1;
+pub const API_V2: u32 = 2;
 pub const MANIFEST_FILE: &str = "plugin.toml";
 pub(crate) const MAX_MANIFEST_BYTES: usize = 16 * 1024;
 const MAX_ARGS: usize = 16;
+
+/// Returns true for protocol revisions supported by this host (`api = 1` or `2`).
+pub fn is_supported_api(api: u32) -> bool {
+    matches!(api, API_V1 | API_V2)
+}
 
 /// Where a plugin's output appears. API 1 has one slot: live activities on
 /// the island (the ears around the notch), the same place a running timer
@@ -98,9 +104,9 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
     if !valid_name(&manifest.name) {
         return Err("name must be 1-64 characters of a-z, 0-9, '-' or '_'".into());
     }
-    if manifest.api != API_VERSION {
+    if !is_supported_api(manifest.api) {
         return Err(format!(
-            "plugin speaks api {} but this Naarchy speaks api {API_VERSION}",
+            "plugin speaks api {} but this Naarchy supports api {API_V1} or {API_V2}",
             manifest.api
         ));
     }
@@ -262,8 +268,16 @@ exec = "bin/t3-live"
     }
 
     #[test]
-    fn wrong_api_and_unknown_keys_are_rejected_without_leaking_values() {
-        assert!(parse(&GOOD.replace("api = 1", "api = 2")).is_err());
+    fn api_v1_and_v2_are_accepted_while_other_versions_and_unknown_keys_are_rejected() {
+        assert_eq!(parse(GOOD).unwrap().api, API_V1);
+        assert_eq!(
+            parse(&GOOD.replace("api = 1", "api = 2")).unwrap().api,
+            API_V2
+        );
+        for bad_api in ["api = 0", "api = 3", "api = 99"] {
+            let err = parse(&GOOD.replace("api = 1", bad_api)).unwrap_err();
+            assert!(err.contains("supports api 1 or 2"), "got {err}");
+        }
         for bad in [
             format!("{GOOD}\nshell = \"sk-secret-value-1\""),
             GOOD.replace("api = 1", "api = \"sk-secret-value-2\""),

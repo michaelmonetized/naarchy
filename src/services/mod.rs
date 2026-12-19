@@ -125,6 +125,17 @@ pub enum Event {
     CalendarEnriched(Vec<crate::services::calendar::CalEvent>),
     /// A plugin added, changed, or cleared a live activity.
     Plugin(crate::plugins::host::Update),
+    /// Coalesced notification that plugin inventory or runtime status changed.
+    PluginStatusChanged,
+    /// A user-initiated reload from Preferences finished reconciling.
+    PluginReloaded(u64),
+    /// Result of an async per-plugin enable/disable toggle from Preferences.
+    PluginToggleResult {
+        name: String,
+        enabled: bool,
+        req_id: u64,
+        result: Result<(), String>,
+    },
 }
 
 /// Fresh content observed on the Wayland clipboard.

@@ -18,6 +18,7 @@ pub struct App {
     hyprland: RefCell<Option<services::hyprland::HyprlandHandle>>,
     _config_watcher: RefCell<Option<crate::config::ConfigWatcher>>,
     plugins: RefCell<Option<crate::plugins::loader::PluginLoader>>,
+    plugin_url_limiter: RefCell<crate::plugins::host::ActionRateLimiter>,
     dnd_writer: RefCell<notices::DndWriter>,
     pills: RefCell<Vec<PillUi>>,
     panels: RefCell<Vec<PanelUi>>,
@@ -60,6 +61,126 @@ pub fn shutdown_plugins() {
     let loader = with_app(|app| app.plugins.borrow_mut().take()).flatten();
     if let Some(loader) = loader {
         loader.shutdown();
+    }
+}
+
+fn snapshot_plugin_inventory(app: &App) -> Option<crate::plugins::loader::PluginInventory> {
+    let features_enabled = app.shared.cfg.borrow().features.plugins;
+    let mut inv = app
+        .plugins
+        .borrow()
+        .as_ref()
+        .map(|loader| loader.inventory())?;
+    if !features_enabled {
+        inv.plugins_enabled = false;
+        for plugin in &mut inv.plugins {
+            if plugin.state == crate::plugins::loader::PluginRunState::Running {
+                plugin.state = crate::plugins::loader::PluginRunState::Stopped;
+            }
+        }
+    }
+    Some(inv)
+}
+
+/// Read the cached live plugin inventory for native Preferences without disk I/O.
+pub fn plugin_inventory() -> Option<crate::plugins::loader::PluginInventory> {
+    with_app(|app| snapshot_plugin_inventory(app)).flatten()
+}
+
+/// Ask the background loader to run a read-only discovery refresh (used when Preferences opens).
+pub fn request_plugin_status_refresh() {
+    with_app(|app| {
+        if let Some(loader) = app.plugins.borrow().as_ref() {
+            loader.refresh_status();
+        }
+    });
+}
+
+/// Toggle a plugin's `.disabled` marker off the GTK thread and reconcile live.
+pub fn set_plugin_package_enabled(name: String, enabled: bool, req_id: u64) -> Result<(), String> {
+    let sent = with_app(|app| {
+        if let Some(loader) = app.plugins.borrow().as_ref() {
+            loader.set_package_enabled(name, enabled, req_id);
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if sent {
+        Ok(())
+    } else {
+        Err("Cannot determine plugins directory (check XDG_CONFIG_HOME or HOME).".into())
+    }
+}
+
+/// Trigger a live plugin reload initiated from native Preferences.
+/// Returns `Ok(true)` when queued, `Ok(false)` when global `features.plugins` is off,
+/// or `Err(reason)` if the plugin loader is unavailable.
+pub fn reload_plugins_live(ui_seq: u64) -> Result<bool, String> {
+    with_app(|app| {
+        if !app.shared.cfg.borrow().features.plugins {
+            return Ok(false);
+        }
+        if let Some(loader) = app.plugins.borrow().as_ref() {
+            loader.reload_for_ui(ui_seq);
+            Ok(true)
+        } else {
+            Err("Cannot determine plugins directory (check XDG_CONFIG_HOME or HOME).".into())
+        }
+    })
+    .unwrap_or_else(|| Err("Plugin loader is unavailable.".into()))
+}
+
+/// Dispatch a validated API 2 island activity click action without blocking GTK.
+pub fn dispatch_plugin_action(
+    plugin: String,
+    id: String,
+    action: crate::plugins::protocol::Action,
+) {
+    let url_to_open: Option<String> = with_app(|app| {
+        if !app.shared.cfg.borrow().features.plugins {
+            return None;
+        }
+        match action {
+            crate::plugins::protocol::Action::Url(url) => {
+                let Ok(valid) = crate::plugins::protocol::validate_action_url(&url) else {
+                    log::debug!("plugin {plugin}: rejected invalid action URL at dispatch");
+                    return None;
+                };
+                if !app
+                    .plugin_url_limiter
+                    .borrow_mut()
+                    .check_and_record(&plugin, std::time::Instant::now())
+                {
+                    log::debug!("plugin {plugin}: rate-limited URL click action");
+                    return None;
+                }
+                Some(valid)
+            }
+            crate::plugins::protocol::Action::Invoke { token } => {
+                if !crate::plugins::protocol::valid_id(&id)
+                    || crate::plugins::protocol::validate_invoke_token(&token).is_err()
+                {
+                    log::debug!("plugin {plugin}: rejected invalid invoke payload at dispatch");
+                    return None;
+                }
+                if let Some(loader) = app.plugins.borrow().as_ref() {
+                    loader.invoke(plugin, id, token);
+                }
+                None
+            }
+        }
+    })
+    .flatten();
+
+    if let Some(url) = url_to_open {
+        if crate::util::open_http_url(&url).is_err() {
+            notify_ui(
+                "Couldn't open link",
+                "Install xdg-utils or configure a default web browser.",
+            );
+        }
     }
 }
 
@@ -429,6 +550,10 @@ pub fn run(
         hyprland: RefCell::new(None),
         _config_watcher: RefCell::new(None),
         plugins: RefCell::new(None),
+        plugin_url_limiter: RefCell::new(crate::plugins::host::ActionRateLimiter::new(
+            2,
+            std::time::Duration::from_secs(1),
+        )),
         dnd_writer: RefCell::new(notices::DndWriter::default()),
         pills: RefCell::new(Vec::new()),
         panels: RefCell::new(Vec::new()),
@@ -806,6 +931,7 @@ fn handle_event(app: &Rc<App>, ev: Event) {
             }
             if !next_plugins {
                 app.shared.plugins.borrow_mut().clear_all();
+                app.plugin_url_limiter.borrow_mut().clear();
             }
             app.shared.restyle();
             sync_surfaces(app, true);
@@ -813,6 +939,8 @@ fn handle_event(app: &Rc<App>, ev: Event) {
                 p.tick();
             }
             restart_hyprland(app);
+            let inv = snapshot_plugin_inventory(app);
+            crate::ui::preferences::refresh_plugins(inv);
         }
         Event::CalendarReload => {
             if app.calendar_loading.replace(true) {
@@ -854,6 +982,25 @@ fn handle_event(app: &Rc<App>, ev: Event) {
             for p in app.pills.borrow().iter() {
                 p.tick();
             }
+        }
+        Event::PluginStatusChanged => {
+            let inv = snapshot_plugin_inventory(app);
+            crate::ui::preferences::refresh_plugins(inv);
+        }
+        Event::PluginReloaded(seq) => {
+            let inv = snapshot_plugin_inventory(app);
+            crate::ui::preferences::refresh_plugins(inv);
+            crate::ui::preferences::handle_reload_completed(seq);
+        }
+        Event::PluginToggleResult {
+            name,
+            enabled,
+            req_id,
+            result,
+        } => {
+            crate::ui::preferences::handle_toggle_result(&name, enabled, req_id, result);
+            let inv = snapshot_plugin_inventory(app);
+            crate::ui::preferences::refresh_plugins(inv);
         }
         Event::CalendarEnriched(enriched) => {
             if !app.shared.cfg.borrow().calendar.travel_times {
