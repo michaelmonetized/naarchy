@@ -890,6 +890,62 @@ fn run_foreground(name: &str, root: &Path) -> Result<(), String> {
     )
 }
 
+enum ForegroundEvent {
+    Update(host::Update),
+    Exited,
+}
+
+fn format_action_note(action: Option<&super::protocol::Action>) -> String {
+    match action {
+        Some(super::protocol::Action::Url(url)) => format!(", action url={url}"),
+        Some(super::protocol::Action::Invoke { token }) => format!(", action invoke={token}"),
+        None => String::new(),
+    }
+}
+
+fn format_foreground_summary(board: &super::Board, slot: manifest::Slot, now: u64) -> Vec<String> {
+    match slot {
+        manifest::Slot::LiveActivity => match board.headline(now) {
+            Some(h) => vec![format!(
+                "  island: {} {} (+{} more, priority {}{})",
+                h.icon,
+                h.text,
+                h.more,
+                h.priority,
+                format_action_note(h.action.as_ref())
+            )],
+            None => vec!["  island: (nothing from plugins)".into()],
+        },
+        manifest::Slot::HomeWidget => {
+            let widgets = board.sorted_widgets();
+            if widgets.is_empty() {
+                return vec!["  home-widget: (nothing from plugins)".into()];
+            }
+            let mut lines = Vec::new();
+            for entry in widgets {
+                let w = &entry.widget;
+                lines.push(format!(
+                    "  home-widget: {} [{}] (id {}, priority {}, {} row(s))",
+                    w.title,
+                    entry.plugin,
+                    w.id,
+                    w.priority,
+                    w.rows.len()
+                ));
+                for row in &w.rows {
+                    lines.push(format!(
+                        "    - {}: {}{}",
+                        row.key,
+                        row.value,
+                        format_action_note(row.action.as_ref())
+                    ));
+                }
+            }
+            lines
+        }
+    }
+}
+
 fn run_foreground_with(
     name: &str,
     root: &Path,
@@ -897,40 +953,59 @@ fn run_foreground_with(
     require_sandbox: bool,
     sandbox_probe: SandboxProbe,
 ) -> Result<(), String> {
+    run_foreground_stream(
+        name,
+        root,
+        data_root,
+        require_sandbox,
+        sandbox_probe,
+        |line| println!("{line}"),
+    )
+}
+
+fn run_foreground_stream(
+    name: &str,
+    root: &Path,
+    data_root: PathBuf,
+    require_sandbox: bool,
+    sandbox_probe: SandboxProbe,
+    mut emit: impl FnMut(String),
+) -> Result<(), String> {
     let mut package = manifest::load(&installed_dir(name, root)?)?;
     package.manifest.restart = manifest::Restart::Never;
+    let slot = package.manifest.slot;
     let (tx, rx) = std::sync::mpsc::channel();
-    let tx = std::sync::Mutex::new(tx);
+    let tx_update = std::sync::Mutex::new(tx.clone());
     let sink: host::Sink = std::sync::Arc::new(move |u| {
-        if let Ok(tx) = tx.lock() {
-            let _ = tx.send(u);
+        if let Ok(tx) = tx_update.lock() {
+            let _ = tx.send(ForegroundEvent::Update(u));
         }
     });
-    let _host =
-        host::Host::start_foreground(package, data_root, require_sandbox, sandbox_probe, sink)?;
-    let mut board = super::Board::default();
-    while let Ok(update) = rx.recv() {
-        let done = matches!(update, host::Update::Clear { id: None, .. });
-        println!("{update:?}");
-        board.apply(update);
-        match board.headline(crate::util::now_unix()) {
-            Some(h) => {
-                let action_note = match &h.action {
-                    Some(super::protocol::Action::Url(url)) => format!(", action url={url}"),
-                    Some(super::protocol::Action::Invoke { token }) => {
-                        format!(", action invoke={token}")
-                    }
-                    None => String::new(),
-                };
-                println!(
-                    "  island: {} {} (+{} more, priority {}{})",
-                    h.icon, h.text, h.more, h.priority, action_note
-                );
-            }
-            None => println!("  island: (nothing from plugins)"),
+    let tx_exit = std::sync::Mutex::new(tx);
+    let on_exit: host::ExitNotify = std::sync::Arc::new(move || {
+        if let Ok(tx) = tx_exit.lock() {
+            let _ = tx.send(ForegroundEvent::Exited);
         }
-        if done {
-            break;
+    });
+    let _host = host::Host::start_foreground_with_exit(
+        package,
+        data_root,
+        require_sandbox,
+        sandbox_probe,
+        sink,
+        Some(on_exit),
+    )?;
+    let mut board = super::Board::default();
+    while let Ok(event) = rx.recv() {
+        match event {
+            ForegroundEvent::Update(update) => {
+                emit(format!("{update:?}"));
+                board.apply(update);
+                for line in format_foreground_summary(&board, slot, crate::util::now_unix()) {
+                    emit(line);
+                }
+            }
+            ForegroundEvent::Exited => break,
         }
     }
     Ok(())
@@ -1239,5 +1314,64 @@ mod tests {
         assert!(err_none.contains("require_sandbox"), "{err_none}");
         let err_strict = run_foreground_with("strictnet", &root, data, false, unavail).unwrap_err();
         assert!(err_strict.contains("bwrap"), "{err_strict}");
+    }
+
+    #[test]
+    fn home_widget_cli_list_and_foreground_survives_mid_run_clear_until_exit() {
+        let base =
+            std::env::temp_dir().join(format!("naarchy-cli-hw-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(base.clone());
+        let src = base.join("src");
+        let root = base.join("plugins");
+        let data = base.join("data");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::write(
+            src.join("plugin.toml"),
+            "name = \"sys-card\"\nversion = \"0.2.0\"\ndescription = \"Compact stats\"\napi = 2\nslot = \"home-widget\"\nexec = \"bin/run\"\nrestart = \"never\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("bin/run"),
+            "#!/bin/sh\nread hello\nprintf '{\"type\":\"widget\",\"title\":\"Sys\",\"rows\":[{\"key\":\"CPU\",\"value\":\"10%%\"}]}\\n'\nprintf '{\"type\":\"clear\"}\\n'\nprintf '{\"type\":\"widget\",\"title\":\"Sys\",\"rows\":[{\"key\":\"CPU\",\"value\":\"22%%\",\"action\":{\"kind\":\"url\",\"url\":\"https://example.com\"}}]}\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(src.join("bin/run"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        install(&src, &root, false).unwrap();
+
+        let cfg = PluginsCliConfig {
+            plugins_enabled: true,
+            require_sandbox: false,
+            config_warning: None,
+        };
+        let lines = format_list(&root, &cfg, &SandboxProbe::unavailable("none")).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("sys-card") && l.contains("home-widget")),
+            "expected home-widget slot column: {lines:?}"
+        );
+
+        // Mid-run `{"type":"clear"}` must NOT abort foreground run prematurely; second widget prints too.
+        let mut out = Vec::new();
+        run_foreground_stream(
+            "sys-card",
+            &root,
+            data,
+            false,
+            SandboxProbe::unavailable("none"),
+            |line| out.push(line),
+        )
+        .unwrap();
+        let joined = out.join("\n");
+        assert!(joined.contains("CPU: 10%"), "{joined}");
+        assert!(
+            joined.contains("home-widget: (nothing from plugins)"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("CPU: 22%, action url=https://example.com"),
+            "must continue after mid-run clear: {joined}"
+        );
     }
 }

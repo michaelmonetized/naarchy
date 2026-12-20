@@ -4,6 +4,7 @@ use super::drawer::DrawerPage;
 use super::home::HomePage;
 use super::liquid::{self, DOCK_RESERVE};
 use super::motion::{self, Spring};
+use super::plugins_view::PluginsPage;
 use super::shelfview::ShelfPage;
 use super::{g, hbox, label, vbox, Shared, Tab};
 use gtk4::prelude::*;
@@ -30,6 +31,7 @@ pub struct PanelUi {
     clip_page: Rc<ClipPage>,
     drawer_page: Rc<DrawerPage>,
     cal_page: Rc<CalendarPage>,
+    plugins_page: Rc<PluginsPage>,
     drop_revealer: gtk4::Revealer,
 }
 
@@ -98,10 +100,12 @@ impl PanelUi {
         let clip_page = Rc::new(ClipPage::build(shared));
         let drawer_page = Rc::new(DrawerPage::build(shared));
         let cal_page = Rc::new(CalendarPage::new(shared));
+        let plugins_page = Rc::new(PluginsPage::build(app, shared));
 
         let stack = Stack::new();
         stack.set_transition_type(gtk4::StackTransitionType::Crossfade);
         stack.set_transition_duration(if motion::reduced() { 0 } else { 180 });
+        stack.set_vhomogeneous(false);
         stack.set_vexpand(true);
         let first = ToggleButton::new();
 
@@ -111,6 +115,11 @@ impl PanelUi {
         dock.set_halign(gtk4::Align::Center);
         dock.set_valign(gtk4::Align::Center);
         dock.set_opacity(0.0);
+        let dock_wrap = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        dock_wrap.set_halign(gtk4::Align::Center);
+        dock_wrap.set_margin_bottom(14);
+        dock_wrap.set_margin_top(4);
+        dock_wrap.set_opacity(0.0);
         {
             let tabs: Vec<Tab> = Tab::all()
                 .into_iter()
@@ -120,6 +129,7 @@ impl PanelUi {
                     Tab::Clipboard => shared.cfg.borrow().features.clipboard,
                     Tab::Widgets => true,
                     Tab::Calendar => shared.cfg.borrow().features.calendar,
+                    Tab::Plugins => shared.cfg.borrow().features.plugins,
                 })
                 .collect();
             let mut first_used = false;
@@ -145,12 +155,19 @@ impl PanelUi {
                         .features
                         .calendar
                         .then(|| ("cal", cal_page.root())),
+                    Tab::Plugins => shared
+                        .cfg
+                        .borrow()
+                        .features
+                        .plugins
+                        .then(|| ("plugins", plugins_page.root())),
                 };
                 if let Some((name, page_box)) = add {
                     stack.add_titled(page_box, Some(name), t.label());
                 }
             }
 
+            let mut plugins_dock_btn: Option<ToggleButton> = None;
             for t in &tabs {
                 let (glyph, tip) = match t {
                     Tab::Home => (g::HOME, "Home"),
@@ -158,6 +175,7 @@ impl PanelUi {
                     Tab::Clipboard => (g::CLIP, "Clipboard"),
                     Tab::Widgets => (g::GRID, "Widgets"),
                     Tab::Calendar => (g::CAL, "Calendar"),
+                    Tab::Plugins => (g::PUZZLE, "Live plugin activities"),
                 };
                 let b = if !first_used {
                     first_used = true;
@@ -169,16 +187,31 @@ impl PanelUi {
                 };
                 b.set_css_classes(&["na-dock-btn"]);
                 let l = label(&["na-dock-glyph"], glyph);
-                let dock_item = hbox(8);
-                dock_item.set_margin_start(12);
-                dock_item.set_margin_end(12);
+                let dock_item = hbox(6);
+                dock_item.set_margin_start(9);
+                dock_item.set_margin_end(9);
                 dock_item.append(&l);
                 dock_item.append(&label(&["na-dock-label"], t.label()));
                 b.set_child(Some(&dock_item));
                 super::describe(&b, tip);
+                if *t == Tab::Plugins {
+                    b.set_visible(false);
+                    plugins_dock_btn = Some(b.clone());
+                }
+                dock.append(&b);
+                dock_buttons.push((*t, b));
+            }
+
+            for (t, b) in &dock_buttons {
                 let sh = shared.clone();
                 let stack2 = stack.clone();
                 let clips = clip_page.clone();
+                let plugins_view = plugins_page.clone();
+                let plugins_btn_weak = plugins_dock_btn.as_ref().map(ToggleButton::downgrade);
+                let win_weak = win.downgrade();
+                let dock_wrap_weak = dock_wrap.downgrade();
+                let target_ref = target.clone();
+                let progress_ref = progress.clone();
                 let t2 = *t;
                 b.connect_toggled(move |btn| {
                     if btn.is_active() {
@@ -186,12 +219,27 @@ impl PanelUi {
                         stack2.set_visible_child_name(tab_name(t2));
                         if t2 == Tab::Clipboard {
                             clips.reload(None);
+                        } else if t2 == Tab::Plugins {
+                            plugins_view.reload(&sh);
+                        }
+                        if let Some(pbtn) =
+                            plugins_btn_weak.as_ref().and_then(glib::WeakRef::upgrade)
+                        {
+                            let want = sh.cfg.borrow().features.plugins
+                                && (sh.plugins.borrow().activity_count() > 0 || t2 == Tab::Plugins);
+                            if pbtn.is_visible() != want {
+                                pbtn.set_visible(want);
+                                schedule_input_region_refresh(
+                                    &win_weak,
+                                    &dock_wrap_weak,
+                                    &target_ref,
+                                    &progress_ref,
+                                );
+                            }
                         }
                         crate::app::poke_panels();
                     }
                 });
-                dock.append(&b);
-                dock_buttons.push((*t, b));
             }
 
             let outer_sc = gtk4::ScrolledWindow::builder()
@@ -205,11 +253,6 @@ impl PanelUi {
             content.append(&outer_sc);
         }
 
-        let dock_wrap = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        dock_wrap.set_halign(gtk4::Align::Center);
-        dock_wrap.set_margin_bottom(14);
-        dock_wrap.set_margin_top(4);
-        dock_wrap.set_opacity(0.0);
         dock_wrap.append(&dock);
         // Preferences stay available without leaving the desktop flow.
         {
@@ -278,6 +321,7 @@ impl PanelUi {
             attach_file_drop(clip_page.root());
             attach_file_drop(drawer_page.root());
             attach_file_drop(cal_page.root());
+            attach_file_drop(plugins_page.root());
             attach_file_drop(&drop_box);
         }
 
@@ -299,15 +343,10 @@ impl PanelUi {
                             return gtk4::glib::Propagation::Stop;
                         }
                     }
-                    let index = match keyval {
-                        gdk::Key::_1 => Some(0),
-                        gdk::Key::_2 => Some(1),
-                        gdk::Key::_3 => Some(2),
-                        gdk::Key::_4 => Some(3),
-                        gdk::Key::_5 => Some(4),
-                        _ => None,
-                    };
-                    if let Some((_, button)) = index.and_then(|i| buttons.get(i)) {
+                    let index = shortcut_tab_index(keyval);
+                    if let Some((_, button)) =
+                        index.and_then(|i| buttons.iter().filter(|(_, b)| b.is_visible()).nth(i))
+                    {
                         button.set_active(true);
                         button.grab_focus();
                         gtk4::glib::Propagation::Stop
@@ -352,12 +391,14 @@ impl PanelUi {
             clip_page,
             drawer_page,
             cal_page,
+            plugins_page,
             drop_revealer,
         };
         p.shelf_page.reload();
         p.clip_page.reload(None);
         p.cal_page.rebuild();
         p.media_update();
+        p.plugins_reload();
         // GTK 4.22's Wayland session cleanup assumes every application window
         // has a native surface, including a hidden panel removed on hotplug.
         // Realize while its monitor is valid; this does not map or show it.
@@ -518,6 +559,7 @@ impl PanelUi {
         } else {
             Tab::Home
         };
+        self.sync_plugin_dock_visibility(t);
         for (tab, b) in &self.dock_buttons {
             b.set_active(*tab == t);
         }
@@ -526,6 +568,9 @@ impl PanelUi {
             Tab::Home => self.home_page.tick(),
             Tab::Calendar => self.cal_page.tick(),
             Tab::Clipboard if previous.as_deref() == Some("clip") => self.clip_page.reload(None),
+            Tab::Plugins => {
+                super::with_shared(|sh| self.plugins_page.reload(sh));
+            }
             _ => {}
         }
     }
@@ -550,6 +595,42 @@ impl PanelUi {
         self.home_page.apply_store();
         self.drawer_page.rebuild();
     }
+    pub fn plugins_reload(&self) {
+        super::with_shared(|sh| {
+            self.home_page.plugins_reload(sh);
+            self.plugins_page.reload(sh);
+            self.sync_plugin_dock_visibility(sh.tab.get());
+        });
+    }
+
+    fn sync_plugin_dock_visibility(&self, active_tab: Tab) {
+        let Some((_, btn)) = self
+            .dock_buttons
+            .iter()
+            .find(|(tab, _)| *tab == Tab::Plugins)
+        else {
+            return;
+        };
+        let want = super::with_shared(|sh| {
+            sh.cfg.borrow().features.plugins
+                && (sh.plugins.borrow().activity_count() > 0 || active_tab == Tab::Plugins)
+        })
+        .unwrap_or(false);
+        if btn.is_visible() != want {
+            btn.set_visible(want);
+            if self.win.is_visible() && self.target.get() > 0.5 {
+                let win_weak = self.win.downgrade();
+                let dock_wrap_weak = self.dock_wrap.downgrade();
+                schedule_input_region_refresh(
+                    &win_weak,
+                    &dock_wrap_weak,
+                    &self.target,
+                    &self.progress,
+                );
+            }
+        }
+    }
+
     pub fn tick(&self) {
         if !self.win.is_visible() {
             return;
@@ -557,8 +638,53 @@ impl PanelUi {
         match self.stack.visible_child_name().as_deref() {
             Some("home") => self.home_page.tick(),
             Some("cal") => self.cal_page.tick(),
+            Some("plugins") => {
+                super::with_shared(|sh| self.plugins_page.tick(sh));
+            }
             _ => {}
         }
+    }
+}
+
+fn schedule_input_region_refresh(
+    win_weak: &glib::WeakRef<ApplicationWindow>,
+    dock_wrap_weak: &glib::WeakRef<gtk4::Box>,
+    target: &Rc<Cell<f64>>,
+    progress: &Rc<Cell<f64>>,
+) {
+    let win_weak = win_weak.clone();
+    let dock_wrap_weak = dock_wrap_weak.clone();
+    let target = target.clone();
+    let progress = progress.clone();
+    glib::idle_add_local_once(move || {
+        let (Some(win), Some(dock_wrap)) = (win_weak.upgrade(), dock_wrap_weak.upgrade()) else {
+            return;
+        };
+        if !win.is_visible() || target.get() <= 0.5 {
+            return;
+        }
+        let ww = win.width().max(1) as f64;
+        let wh = win.height().max(1) as f64;
+        let p = progress.get();
+        let cap = liquid::geom(ww, wh, p, DOCK_RESERVE);
+        let dock_hit = if motion::dock_opacity(p) > 0.05 {
+            liquid::widget_rect_in(&win, &dock_wrap)
+        } else {
+            None
+        };
+        liquid::apply_input_region(&win, cap, dock_hit);
+    });
+}
+
+fn shortcut_tab_index(keyval: gdk::Key) -> Option<usize> {
+    match keyval {
+        gdk::Key::_1 => Some(0),
+        gdk::Key::_2 => Some(1),
+        gdk::Key::_3 => Some(2),
+        gdk::Key::_4 => Some(3),
+        gdk::Key::_5 => Some(4),
+        gdk::Key::_6 => Some(5),
+        _ => None,
     }
 }
 
@@ -579,6 +705,7 @@ fn tab_name(t: Tab) -> &'static str {
         Tab::Clipboard => "clip",
         Tab::Widgets => "widgets",
         Tab::Calendar => "cal",
+        Tab::Plugins => "plugins",
     }
 }
 
@@ -732,5 +859,14 @@ mod payload_tests {
     fn mixed_prose_and_urls_stays_one_text_item() {
         let text = "Read this:\nhttps://example.com";
         assert_eq!(parse_payload(text), vec![PayloadKind::Text(text.into())]);
+    }
+
+    #[test]
+    fn shortcut_tab_index_covers_ctrl_1_through_6() {
+        use gtk4::gdk::Key;
+        assert_eq!(super::shortcut_tab_index(Key::_1), Some(0));
+        assert_eq!(super::shortcut_tab_index(Key::_5), Some(4));
+        assert_eq!(super::shortcut_tab_index(Key::_6), Some(5));
+        assert_eq!(super::shortcut_tab_index(Key::_7), None);
     }
 }

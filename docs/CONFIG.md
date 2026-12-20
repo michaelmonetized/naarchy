@@ -99,7 +99,9 @@ history already stored on disk.
 
 Use Widgets to add or remove Timer, Media, and Clock from Home. A deliberately
 empty Home stays empty after a restart. These layout choices live in
-`widgets.json`; the feature flags remain in `config.toml`.
+`widgets.json`; the feature flags remain in `config.toml`. Installed `api = 2`
+`slot = "home-widget"` plugins render native key/value cards on Home while
+`features.plugins = true` and omit the section cleanly when none are active.
 
 ## Clipboard retention
 

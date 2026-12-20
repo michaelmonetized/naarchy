@@ -1167,11 +1167,13 @@ mod tests {
 
     #[test]
     fn plugin_row_formatting_and_accessible_descriptions_cover_all_states_and_sanitize() {
+        use crate::plugins::manifest::Slot;
         let running = PluginSummary {
             name: "t3-live".into(),
             version: Some("0.2.0".into()),
             description: "Active T3 Code runs".into(),
             api: Some(2),
+            slot: Some(Slot::LiveActivity),
             sandbox: Some(SandboxMode::None),
             permissions: Vec::new(),
             enabled: true,
@@ -1196,6 +1198,7 @@ mod tests {
             version: Some("1.0.0".into()),
             description: "Strict plugin".into(),
             api: Some(2),
+            slot: Some(Slot::HomeWidget),
             sandbox: Some(SandboxMode::Strict),
             permissions: vec![Permission::Network],
             enabled: true,
@@ -1221,6 +1224,7 @@ mod tests {
             version: Some("1.0".into()),
             description: String::new(),
             api: Some(1),
+            slot: Some(Slot::LiveActivity),
             sandbox: Some(SandboxMode::Strict),
             permissions: Vec::new(),
             enabled: false,
@@ -1240,6 +1244,7 @@ mod tests {
             version: Some("1.0".into()),
             description: "Demo".into(),
             api: Some(2),
+            slot: Some(Slot::LiveActivity),
             sandbox: Some(SandboxMode::None),
             permissions: Vec::new(),
             enabled: true,
@@ -1259,6 +1264,7 @@ mod tests {
             version: None,
             description: String::new(),
             api: None,
+            slot: None,
             sandbox: None,
             permissions: Vec::new(),
             enabled: true,

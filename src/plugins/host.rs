@@ -30,12 +30,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// What the island needs to know, tagged with the plugin it came from.
+/// What the island and Home need to know, tagged with the plugin it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
     Upsert {
         plugin: String,
         activity: protocol::Activity,
+    },
+    UpsertWidget {
+        plugin: String,
+        widget: protocol::HomeWidget,
     },
     Clear {
         plugin: String,
@@ -45,6 +49,44 @@ pub enum Update {
 
 pub type Sink = Arc<dyn Fn(Update) + Send + Sync>;
 pub type StatusNotify = Arc<dyn Fn() + Send + Sync>;
+pub(crate) type ExitNotify = Arc<dyn Fn() + Send + Sync>;
+
+const STDOUT_BURST_LIMIT: f64 = 64.0;
+const STDOUT_REFILL_PER_SEC: f64 = 32.0;
+
+/// Per-plugin token bucket bounding stdout update delivery so a runaway loop
+/// cannot flood the unbounded event channel or starve the GTK main loop.
+#[derive(Debug)]
+pub(crate) struct StdoutRateLimiter {
+    burst: f64,
+    refill_per_sec: f64,
+    tokens: f64,
+    last: Instant,
+}
+
+impl StdoutRateLimiter {
+    pub(crate) fn new(burst: f64, refill_per_sec: f64, now: Instant) -> Self {
+        let burst = burst.max(1.0);
+        Self {
+            burst,
+            refill_per_sec: refill_per_sec.max(0.1),
+            tokens: burst,
+            last: now,
+        }
+    }
+
+    pub(crate) fn allow(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.burst);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// Live supervisor state tracked per active plugin inside [`FencedSink`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -669,11 +711,17 @@ fn write_atomic_nonblock(stdin: &mut ChildStdin, payload: &[u8]) -> Result<(), P
     }
 }
 
-struct FinishGuard(Arc<StopSignal>);
+struct FinishGuard {
+    stop: Arc<StopSignal>,
+    on_exit: Option<ExitNotify>,
+}
 
 impl Drop for FinishGuard {
     fn drop(&mut self) {
-        self.0.mark_finished();
+        self.stop.mark_finished();
+        if let Some(cb) = &self.on_exit {
+            cb();
+        }
     }
 }
 
@@ -765,6 +813,7 @@ pub struct Host {
     next_invoke_seq: u64,
     isolate_pgrp: bool,
     stop_grace: Duration,
+    on_exit: Option<ExitNotify>,
 }
 
 impl Host {
@@ -793,6 +842,7 @@ impl Host {
             next_invoke_seq: 0,
             isolate_pgrp: true,
             stop_grace: DEFAULT_STOP_GRACE,
+            on_exit: None,
         }
     }
 
@@ -822,12 +872,31 @@ impl Host {
     /// Start one plugin in the caller's process group (for `naarchy plugin run`
     /// so terminal Ctrl-C reaches the plugin directly). Enforces sandbox policy
     /// fail-closed before spawning so callers never deadlock waiting on stdout.
+    #[cfg(test)]
     pub fn start_foreground(
         package: Package,
         data_root: PathBuf,
         require_sandbox: bool,
         sandbox_probe: SandboxProbe,
         sink: Sink,
+    ) -> Result<Self, String> {
+        Self::start_foreground_with_exit(
+            package,
+            data_root,
+            require_sandbox,
+            sandbox_probe,
+            sink,
+            None,
+        )
+    }
+
+    pub(crate) fn start_foreground_with_exit(
+        package: Package,
+        data_root: PathBuf,
+        require_sandbox: bool,
+        sandbox_probe: SandboxProbe,
+        sink: Sink,
+        on_exit: Option<ExitNotify>,
     ) -> Result<Self, String> {
         let runtime = if package.manifest.sandbox == SandboxMode::Strict {
             sandbox_probe.probe()
@@ -853,6 +922,7 @@ impl Host {
             next_invoke_seq: 0,
             isolate_pgrp: false,
             stop_grace: DEFAULT_STOP_GRACE,
+            on_exit,
         };
         let report = host.reconcile_with_runtime(vec![package], false, Some(&runtime));
         if report.started.is_empty() {
@@ -1134,6 +1204,7 @@ impl Host {
             require_sandbox: self.require_sandbox.clone(),
             sandbox_probe: self.sandbox_probe.clone(),
             initial_plan,
+            on_exit: self.on_exit.clone(),
         };
         let thread_name = format!("naarchy-plugin-{name}");
         match std::thread::Builder::new()
@@ -1252,6 +1323,7 @@ struct Runner {
     require_sandbox: Arc<AtomicBool>,
     sandbox_probe: SandboxProbe,
     initial_plan: SandboxPlan,
+    on_exit: Option<ExitNotify>,
 }
 
 struct RunOutcome {
@@ -1272,7 +1344,10 @@ impl RunOutcome {
 
 impl Runner {
     fn supervise(self) {
-        let _finish = FinishGuard(self.stop.clone());
+        let _finish = FinishGuard {
+            stop: self.stop.clone(),
+            on_exit: self.on_exit.clone(),
+        };
         let name = self.package.manifest.name.clone();
         let mut backoff = FIRST_BACKOFF;
         let mut attempt = 0u64;
@@ -1591,6 +1666,12 @@ impl Runner {
                 .spawn(move || drain_stderr(stderr, &label));
         }
 
+        let slot = self.package.manifest.slot;
+        let allow_url_actions = self.package.manifest.sandbox != SandboxMode::Strict
+            || self
+                .package
+                .manifest
+                .has_permission(manifest::Permission::Network);
         let stdout_handle = child.stdout.take().and_then(|stdout| {
             let plugin = name.clone();
             let gate = self.gate.clone();
@@ -1598,25 +1679,76 @@ impl Runner {
             std::thread::Builder::new()
                 .name(format!("naarchy-plugin-{plugin}-stdout"))
                 .spawn(move || {
-                    read_messages(stdout, api, |message| match message {
-                        Message::Upsert(activity) => FencedSink::emit_if_current(
-                            &gate,
-                            &plugin,
-                            generation,
-                            Update::Upsert {
-                                plugin: plugin.clone(),
-                                activity,
-                            },
-                        ),
-                        Message::Clear(id) => FencedSink::emit_if_current(
-                            &gate,
-                            &plugin,
-                            generation,
-                            Update::Clear {
-                                plugin: plugin.clone(),
-                                id,
-                            },
-                        ),
+                    let mut limiter = StdoutRateLimiter::new(
+                        STDOUT_BURST_LIMIT,
+                        STDOUT_REFILL_PER_SEC,
+                        Instant::now(),
+                    );
+                    read_messages_for(stdout, api, slot, |message| match message {
+                        Message::Upsert(mut activity) => {
+                            if !allow_url_actions
+                                && matches!(activity.action, Some(protocol::Action::Url(_)))
+                            {
+                                log::debug!(
+                                    "plugin {plugin}: stripping URL action (sandbox = strict without network permission)"
+                                );
+                                activity.action = None;
+                            }
+                            if !limiter.allow(Instant::now()) {
+                                log::debug!("plugin {plugin}: stdout update rate-limited");
+                                return;
+                            }
+                            FencedSink::emit_if_current(
+                                &gate,
+                                &plugin,
+                                generation,
+                                Update::Upsert {
+                                    plugin: plugin.clone(),
+                                    activity,
+                                },
+                            );
+                        }
+                        Message::UpsertWidget(mut widget) => {
+                            if !allow_url_actions {
+                                for row in &mut widget.rows {
+                                    if matches!(row.action, Some(protocol::Action::Url(_))) {
+                                        log::debug!(
+                                            "plugin {plugin}: stripping widget URL action (sandbox = strict without network permission)"
+                                        );
+                                        row.action = None;
+                                    }
+                                }
+                            }
+                            if !limiter.allow(Instant::now()) {
+                                log::debug!("plugin {plugin}: stdout widget update rate-limited");
+                                return;
+                            }
+                            FencedSink::emit_if_current(
+                                &gate,
+                                &plugin,
+                                generation,
+                                Update::UpsertWidget {
+                                    plugin: plugin.clone(),
+                                    widget,
+                                },
+                            );
+                        }
+                        Message::Clear(id) => {
+                            // Plugin-wide clear (id == None) always bypasses the stdout bucket.
+                            if id.is_some() && !limiter.allow(Instant::now()) {
+                                log::debug!("plugin {plugin}: stdout clear rate-limited");
+                                return;
+                            }
+                            FencedSink::emit_if_current(
+                                &gate,
+                                &plugin,
+                                generation,
+                                Update::Clear {
+                                    plugin: plugin.clone(),
+                                    id,
+                                },
+                            );
+                        }
                         Message::Log { level, message } => {
                             log::log!(level, "plugin {plugin}: {message}");
                             if level != log::Level::Debug {
@@ -1758,9 +1890,15 @@ fn sanitize_log_line(line: &str) -> String {
     protocol::sanitize_status_line(line, 512)
 }
 
-/// Read newline-delimited messages with a hard per-line memory bound.
-/// Oversized lines are skipped up to their newline, never buffered whole.
-pub fn read_messages(reader: impl Read, api: u32, mut on_message: impl FnMut(Message)) {
+/// Read newline-delimited messages for a specific API version and slot with a
+/// hard per-line memory bound. Oversized lines are skipped up to their newline,
+/// never buffered whole.
+pub fn read_messages_for(
+    reader: impl Read,
+    api: u32,
+    slot: manifest::Slot,
+    mut on_message: impl FnMut(Message),
+) {
     let mut reader = BufReader::new(reader);
     let mut buf = Vec::with_capacity(1024);
     loop {
@@ -1784,11 +1922,18 @@ pub fn read_messages(reader: impl Read, api: u32, mut on_message: impl FnMut(Mes
             continue;
         }
         if let Ok(line) = std::str::from_utf8(&buf) {
-            if let Some(message) = protocol::parse_line_for_api(line.trim_end(), api) {
+            if let Some(message) = protocol::parse_line_for(line.trim_end(), api, slot) {
                 on_message(message);
             }
         }
     }
+}
+
+/// Read newline-delimited messages for a `live-activity` plugin with a hard
+/// per-line memory bound.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn read_messages(reader: impl Read, api: u32, on_message: impl FnMut(Message)) {
+    read_messages_for(reader, api, manifest::Slot::LiveActivity, on_message);
 }
 
 #[cfg(test)]
@@ -2941,5 +3086,311 @@ sys.stdout.flush()
         host.shutdown();
         stop_accept.store(true, Ordering::Relaxed);
         let _ = tcp_thread.join();
+    }
+
+    fn write_home_widget_pkg(
+        root: &Path,
+        name: &str,
+        sandbox: &str,
+        permissions: &[&str],
+        script: &str,
+    ) -> Package {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let perms = permissions
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let manifest_path = dir.join(manifest::MANIFEST_FILE);
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "name = \"{name}\"\nversion = \"0.1.0\"\napi = 2\nslot = \"home-widget\"\nexec = \"run\"\nrestart = \"never\"\nsandbox = \"{sandbox}\"\npermissions = [{perms}]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let run = dir.join("run");
+        std::fs::write(&run, script).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        manifest::load(&dir).unwrap()
+    }
+
+    #[test]
+    fn home_widget_lifecycle_slot_isolation_invoke_sandbox_and_rate_limit() {
+        let base =
+            std::env::temp_dir().join(format!("naarchy-host-hw-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(base.clone());
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1) Token bucket bounds stdout floods and refills deterministically.
+        let t0 = Instant::now();
+        let mut bucket = StdoutRateLimiter::new(4.0, 2.0, t0);
+        for _ in 0..4 {
+            assert!(bucket.allow(t0));
+        }
+        assert!(
+            !bucket.allow(t0),
+            "5th immediate burst must be rate-limited"
+        );
+        assert!(bucket.allow(t0 + Duration::from_millis(550)));
+        assert!(!bucket.allow(t0 + Duration::from_millis(550)));
+
+        // 2) Live home-widget script: emits ignored cross-slot activity, then valid widget,
+        //    then waits for API 2 invoke on stdin and emits updated widget.
+        let script = r#"#!/bin/sh
+read hello
+printf '{"type":"activity","id":"cross-slot","title":"must-ignore"}\n'
+printf '{"type":"widget","id":"hw-1","title":"System","rows":[{"key":"State","value":"initial","action":{"kind":"invoke","token":"ping"}}]}\n'
+if read inv; then
+  case "$inv" in
+    *'"type":"invoke"'*'"id":"hw-1"'*'"token":"ping"'*)
+      printf '{"type":"widget","id":"hw-1","title":"System","rows":[{"key":"State","value":"invoked"}]}\n'
+      ;;
+  esac
+fi
+sleep 30
+"#;
+        let pkg = write_home_widget_pkg(&base, "sys-hw", "none", &[], script);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let sink: Sink = Arc::new(move |u| {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send(u);
+            }
+        });
+        let mut host = Host::new_with_policy(
+            base.join("data"),
+            sink,
+            None,
+            false,
+            SandboxProbe::unavailable("bwrap absent"),
+        )
+        .with_stop_grace(Duration::from_millis(300));
+        host.reconcile(vec![pkg.clone()], false);
+
+        let mut board = crate::plugins::Board::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !board.has_widgets() {
+            if let Ok(u) = rx.recv_timeout(Duration::from_millis(50)) {
+                assert!(
+                    !matches!(u, Update::Upsert { .. }),
+                    "home-widget plugin must never emit live-activity Upsert: {u:?}"
+                );
+                board.apply(u);
+            }
+        }
+        assert!(board.has_widgets());
+        assert_eq!(board.activity_count(), 0);
+        assert_eq!(board.sorted_widgets()[0].widget.rows[0].value, "initial");
+
+        // API 2 invoke works cleanly on home-widget plugin stdin.
+        assert!(matches!(
+            host.invoke("sys-hw", "hw-1", "ping"),
+            InvokeOutcome::Sent { .. }
+        ));
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline2
+            && board.sorted_widgets()[0].widget.rows[0].value != "invoked"
+        {
+            if let Ok(u) = rx.recv_timeout(Duration::from_millis(50)) {
+                board.apply(u);
+            }
+        }
+        assert_eq!(board.sorted_widgets()[0].widget.rows[0].value, "invoked");
+
+        // 3) Flipping require_sandbox = true refuses unsandboxed home-widget and clears its rows.
+        host.set_require_sandbox(true);
+        let rep_block = host.reconcile(vec![pkg.clone()], false);
+        assert_eq!(rep_block.stopped, vec!["sys-hw"]);
+        assert_eq!(rep_block.blocked.len(), 1);
+        while let Ok(u) = rx.try_recv() {
+            board.apply(u);
+        }
+        assert!(
+            board.is_empty(),
+            "sandbox policy refusal must clear all Home widget rows"
+        );
+
+        // 4) Strict home-widget fails closed when bwrap is unavailable.
+        let strict_pkg = write_home_widget_pkg(
+            &base,
+            "strict-hw",
+            "strict",
+            &[],
+            "#!/bin/sh\nread h\nprintf '{\"type\":\"widget\",\"title\":\"No\",\"rows\":[{\"key\":\"k\",\"value\":\"v\"}]}\\n'\n",
+        );
+        let rep_strict = host.reconcile(vec![strict_pkg], false);
+        assert!(rep_strict.started.is_empty());
+        assert_eq!(rep_strict.blocked.len(), 1);
+
+        // 5) Crash/exit immediately emits Clear so zero stale widget rows remain.
+        host.set_require_sandbox(false);
+        let crash_pkg = write_home_widget_pkg(
+            &base,
+            "crash-hw",
+            "none",
+            &[],
+            "#!/bin/sh\nread h\nprintf '{\"type\":\"widget\",\"title\":\"Temp\",\"rows\":[{\"key\":\"k\",\"value\":\"v\"}]}\\n'\nexit 1\n",
+        );
+        host.reconcile(vec![crash_pkg], false);
+        assert!(host.wait_entry_finished("crash-hw", Duration::from_secs(5)));
+        let mut saw_widget = false;
+        while let Ok(u) = rx.try_recv() {
+            if matches!(u, Update::UpsertWidget { .. }) {
+                saw_widget = true;
+            }
+            board.apply(u);
+        }
+        assert!(saw_widget);
+        assert!(
+            board.is_empty(),
+            "crashed home-widget must clear its rows cleanly"
+        );
+
+        // 6) Changing slot in plugin.toml triggers reload and clears old Home widget rows.
+        let slot_dir = base.join("slot-swap");
+        let hw_pkg = write_home_widget_pkg(
+            &base,
+            "slot-swap",
+            "none",
+            &[],
+            "#!/bin/sh\nread h\nprintf '{\"type\":\"widget\",\"title\":\"Old\",\"rows\":[{\"key\":\"k\",\"value\":\"v\"}]}\\n'\nsleep 30\n",
+        );
+        host.reconcile(vec![hw_pkg], false);
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl && !board.has_widgets() {
+            if let Ok(u) = rx.recv_timeout(Duration::from_millis(50)) {
+                board.apply(u);
+            }
+        }
+        assert!(board.has_widgets());
+
+        std::fs::write(
+            slot_dir.join(manifest::MANIFEST_FILE),
+            "name = \"slot-swap\"\nversion = \"0.1.0\"\napi = 2\nslot = \"live-activity\"\nexec = \"run\"\nrestart = \"never\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            slot_dir.join(manifest::MANIFEST_FILE),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::fs::write(
+            slot_dir.join("run"),
+            "#!/bin/sh\nread h\nprintf '{\"type\":\"widget\",\"title\":\"Cross\",\"rows\":[{\"key\":\"k\",\"value\":\"v\"}]}\\n'\nprintf '{\"type\":\"activity\",\"id\":\"a1\",\"title\":\"NowLive\"}\\n'\nsleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(slot_dir.join("run"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        let swapped_pkg = manifest::load(&slot_dir).unwrap();
+        let rep_swap = host.reconcile(vec![swapped_pkg], false);
+        assert_eq!(rep_swap.reloaded, vec!["slot-swap"]);
+        let dl2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl2 && board.activity_count() == 0 {
+            if let Ok(u) = rx.recv_timeout(Duration::from_millis(50)) {
+                board.apply(u);
+            }
+        }
+        assert!(
+            !board.has_widgets(),
+            "slot swap must clear old Home widget and ignore cross-slot widget"
+        );
+        assert_eq!(board.activity_count(), 1);
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn home_widget_strict_bwrap_roundtrip_and_offline_url_action_boundary() {
+        if !sandbox::probe_system().is_available() {
+            eprintln!("skipping real bwrap home-widget test: bubblewrap unavailable");
+            return;
+        }
+        let base =
+            std::env::temp_dir().join(format!("naarchy-bwrap-hw-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(base.clone());
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let script = r#"#!/bin/sh
+read hello
+printf '{"type":"widget","id":"s1","title":"SandboxCard","rows":[{"key":"Link","value":"web","action":{"kind":"url","url":"https://example.com"}},{"key":"Cmd","value":"ready","action":{"kind":"invoke","token":"tok-1"}}]}\n'
+if read inv; then
+  case "$inv" in
+    *'"token":"tok-1"'*)
+      printf '{"type":"widget","id":"s1","title":"SandboxCard","rows":[{"key":"Cmd","value":"done"}]}\n'
+      ;;
+  esac
+fi
+"#;
+        let offline_pkg = write_home_widget_pkg(&base, "hw-offline", "strict", &[], script);
+        let net_pkg = write_home_widget_pkg(&base, "hw-net", "strict", &["network"], script);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let sink: Sink = Arc::new(move |u| {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send(u);
+            }
+        });
+        let mut host =
+            Host::new_with_policy(base.join("data"), sink, None, true, SandboxProbe::system());
+        host.reconcile(vec![offline_pkg, net_pkg], false);
+
+        let mut board = crate::plugins::Board::default();
+        let dl = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < dl && board.sorted_widgets().len() < 2 {
+            if let Ok(u) = rx.recv_timeout(Duration::from_millis(50)) {
+                board.apply(u);
+            }
+        }
+        let widgets = board.sorted_widgets();
+        assert_eq!(widgets.len(), 2);
+        let offline = widgets.iter().find(|w| w.plugin == "hw-offline").unwrap();
+        let online = widgets.iter().find(|w| w.plugin == "hw-net").unwrap();
+        // Offline strict sandbox MUST strip Action::Url while preserving Action::Invoke.
+        assert_eq!(offline.widget.rows[0].action, None);
+        assert_eq!(
+            offline.widget.rows[1].action,
+            Some(protocol::Action::Invoke {
+                token: "tok-1".into()
+            })
+        );
+        // Network-permitted strict sandbox preserves Action::Url cleanly.
+        assert_eq!(
+            online.widget.rows[0].action,
+            Some(protocol::Action::Url("https://example.com".into()))
+        );
+
+        // Invoke completes cleanly inside bwrap and clean exit clears widget.
+        assert!(matches!(
+            host.invoke("hw-offline", "s1", "tok-1"),
+            InvokeOutcome::Sent { .. }
+        ));
+        assert!(host.wait_entry_finished("hw-offline", Duration::from_secs(5)));
+        let mut saw_done = false;
+        while let Ok(u) = rx.try_recv() {
+            if let Update::UpsertWidget { plugin, widget } = &u {
+                if plugin == "hw-offline" && widget.rows[0].value == "done" {
+                    saw_done = true;
+                }
+            }
+            board.apply(u);
+        }
+        assert!(saw_done);
+        assert!(
+            board
+                .sorted_widgets()
+                .iter()
+                .all(|w| w.plugin != "hw-offline"),
+            "exited strict bwrap home-widget must clear its rows"
+        );
+
+        host.shutdown();
     }
 }

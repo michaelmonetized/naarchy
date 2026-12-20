@@ -17,20 +17,23 @@ pub fn is_supported_api(api: u32) -> bool {
     matches!(api, API_V1 | API_V2)
 }
 
-/// Where a plugin's output appears. API 1 has one slot: live activities on
-/// the island (the ears around the notch), the same place a running timer
-/// or the current track shows.
+/// Where a plugin's output appears.
+/// - `live-activity` (`api = 1` or `2`): live activities on the island ears and
+///   multi-activity drawer view.
+/// - `home-widget` (`api = 2` only): compact native key/value card on Home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum Slot {
     #[default]
     LiveActivity,
+    HomeWidget,
 }
 
 impl Slot {
     pub fn as_str(self) -> &'static str {
         match self {
             Slot::LiveActivity => "live-activity",
+            Slot::HomeWidget => "home-widget",
         }
     }
 }
@@ -138,6 +141,9 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
             "plugin speaks api {} but this Naarchy supports api {API_V1} or {API_V2}",
             manifest.api
         ));
+    }
+    if manifest.slot == Slot::HomeWidget && manifest.api < API_V2 {
+        return Err("slot = \"home-widget\" requires api = 2".into());
     }
     if manifest.version.trim().is_empty() || manifest.version.len() > 32 {
         return Err("version must be 1-32 characters".into());
@@ -389,6 +395,47 @@ exec = "bin/t3-live"
         ] {
             let err = parse(&bad).unwrap_err();
             assert!(!err.contains("sk-secret-value"), "leaked secret in: {err}");
+        }
+    }
+
+    #[test]
+    fn home_widget_slot_requires_api_v2_and_preserves_sandbox_and_redaction() {
+        // api = 2 + slot = "home-widget" succeeds (both unsandboxed and strict+network).
+        let base_v2 = GOOD.replace("api = 1", "api = 2");
+        let hw = parse(&format!("{base_v2}\nslot = \"home-widget\"\n")).unwrap();
+        assert_eq!(hw.slot, Slot::HomeWidget);
+        assert_eq!(hw.slot.as_str(), "home-widget");
+        assert_eq!(hw.api, API_V2);
+
+        let hw_strict = parse(&format!(
+            "{base_v2}\nslot = \"home-widget\"\nsandbox = \"strict\"\npermissions = [\"network\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(hw_strict.slot, Slot::HomeWidget);
+        assert_eq!(hw_strict.sandbox, SandboxMode::Strict);
+        assert!(hw_strict.has_permission(Permission::Network));
+
+        // api = 1 + slot = "home-widget" fails closed with clear static error.
+        let err_v1 = parse(&format!("{GOOD}\nslot = \"home-widget\"\n")).unwrap_err();
+        assert!(err_v1.contains("home-widget") && err_v1.contains("api = 2"));
+
+        // Unsupported API version still reports the API error before the slot check.
+        let err_api0 = parse(&format!(
+            "{}\nslot = \"home-widget\"\n",
+            GOOD.replace("api = 1", "api = 0")
+        ))
+        .unwrap_err();
+        assert!(err_api0.contains("supports api 1 or 2"), "got {err_api0}");
+
+        // Unknown / case-mismatched slots and unknown keys fail closed without leaking values.
+        for bad in [
+            format!("{base_v2}\nslot = \"HOME-WIDGET\"\n"),
+            format!("{base_v2}\nslot = \"home_widget\"\n"),
+            format!("{base_v2}\nslot = \"home-widget\"\ncss = \"secret-css-leak\"\n"),
+        ] {
+            let err = parse(&bad).unwrap_err();
+            assert_eq!(err, format!("invalid {MANIFEST_FILE}"));
+            assert!(!err.contains("secret-css-leak"));
         }
     }
 

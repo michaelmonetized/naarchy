@@ -388,4 +388,11 @@ mod tests {
         worker.join().unwrap();
         drop(server);
     }
+
+    #[test]
+    fn plugins_tab_verb_is_valid_over_ipc() {
+        assert!(valid_verb(&Verb::Tab("plugins".into())));
+        assert!(valid_verb(&Verb::Tab("activities".into())));
+        assert!(!valid_verb(&Verb::Tab("nosuch".into())));
+    }
 }

@@ -49,7 +49,7 @@ Aliases: `daemon` = `run`. `clip` = `clipboard`. `copy-last` = `paste-last`.
 
 ## Tabs
 
-Canonical: `home` · `inbox` · `clipboard` · `widgets` · `calendar`.
+Canonical: `home` · `inbox` · `clipboard` · `widgets` · `calendar` · `plugins`.
 
 | Token | Tab |
 |---|---|
@@ -58,6 +58,7 @@ Canonical: `home` · `inbox` · `clipboard` · `widgets` · `calendar`.
 | `clipboard`, `clip` | Clipboard |
 | `widgets`, `drawer`, `grid` | Widgets |
 | `calendar`, `cal` | Calendar |
+| `plugins`, `plugin`, `activities`, `activity` | Plugins (Live activities drawer) |
 
 Unknown names (including `media`, `settings`, `timer`) → stderr + **exit 2**.
 `naarchy tab` with no name is also exit 2.

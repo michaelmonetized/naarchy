@@ -141,7 +141,65 @@ pub fn reload_plugins_live(ui_seq: u64) -> Result<bool, String> {
     .unwrap_or_else(|| Err("Plugin loader is unavailable.".into()))
 }
 
-/// Dispatch a validated API 2 island activity click action without blocking GTK.
+fn sync_plugin_sandbox_cache(app: &App, inv: Option<&crate::plugins::loader::PluginInventory>) {
+    let next = inv
+        .map(crate::ui::plugins_view::sandbox_map_from_inventory)
+        .unwrap_or_default();
+    *app.shared.plugin_sandboxes.borrow_mut() = next;
+}
+
+fn refresh_plugin_surfaces(app: &App) {
+    for p in app.pills.borrow().iter() {
+        p.tick();
+    }
+    for p in app.panels.borrow().iter() {
+        p.plugins_reload();
+    }
+}
+
+/// Pure guard: late in-flight `Upsert` / `UpsertWidget` events arriving after
+/// `features.plugins = false` must be dropped, while `Clear` always applies.
+pub(crate) fn should_apply_plugin_update(
+    update: &crate::plugins::host::Update,
+    plugins_enabled: bool,
+) -> bool {
+    plugins_enabled
+        || !matches!(
+            update,
+            crate::plugins::host::Update::Upsert { .. }
+                | crate::plugins::host::Update::UpsertWidget { .. }
+        )
+}
+
+pub(crate) fn disabled_tab_notice(tab: crate::ui::Tab) -> &'static str {
+    match tab {
+        crate::ui::Tab::Inbox | crate::ui::Tab::Plugins => {
+            "Enable it in Preferences or config.toml."
+        }
+        _ => "Enable it in your Naarchy configuration and restart.",
+    }
+}
+
+/// Open the expanded panel directly on the multi-activity Plugins view
+/// (triggered by clicking the `+N` overflow button on the island pill).
+pub fn open_plugin_activities() {
+    with_app(|app| {
+        if !app.shared.cfg.borrow().features.plugins || app.shared.fullscreen_hide.get() {
+            return;
+        }
+        app.shared.tab.set(crate::ui::Tab::Plugins);
+        for p in app.panels.borrow().iter() {
+            p.plugins_reload();
+            p.show_tab(crate::ui::Tab::Plugins);
+        }
+        with_active_panel(app, |p| {
+            p.expand();
+            p.poke_collapse_timer();
+        });
+    });
+}
+
+/// Dispatch a validated API 2 activity or Home-widget click action without blocking GTK.
 pub fn dispatch_plugin_action(
     plugin: String,
     id: String,
@@ -149,6 +207,15 @@ pub fn dispatch_plugin_action(
 ) {
     let url_to_open: Option<String> = with_app(|app| {
         if !app.shared.cfg.borrow().features.plugins {
+            return None;
+        }
+        if !app
+            .shared
+            .plugins
+            .borrow()
+            .has_active_action(&plugin, &id, &action)
+        {
+            log::debug!("plugin {plugin}: ignoring stale or cleared action for {id}");
             return None;
         }
         match action {
@@ -524,8 +591,14 @@ pub fn pump_once() {
     });
     let saturated = events.len() == 128 || verbs.len() == 64;
     with_app(|app| {
+        let mut plugins_dirty = false;
         for ev in events {
-            handle_event(app, ev);
+            handle_event(app, ev, &mut plugins_dirty);
+        }
+        // Flush coalesced plugin UI refreshes ONCE per batch, before handling verbs
+        // (so `Verb::Expand` / `Verb::Tab` immediately see up-to-date views).
+        if plugins_dirty {
+            refresh_plugin_surfaces(app);
         }
         for v in verbs {
             handle_verb(app, v);
@@ -812,7 +885,7 @@ fn sync_surfaces(app: &Rc<App>, force: bool) {
     }
 }
 
-fn handle_event(app: &Rc<App>, ev: Event) {
+fn handle_event(app: &Rc<App>, ev: Event, plugins_dirty: &mut bool) {
     match ev {
         Event::MediaReady(sender) => *app.shared.media_cmd.borrow_mut() = Some(sender),
         Event::NotificationsReady(sender) => *app.shared.notif_cmd.borrow_mut() = Some(sender),
@@ -950,16 +1023,19 @@ fn handle_event(app: &Rc<App>, ev: Event) {
             }
             if !next_plugins {
                 app.shared.plugins.borrow_mut().clear_all();
+                app.shared.plugin_sandboxes.borrow_mut().clear();
                 app.plugin_url_limiter.borrow_mut().clear();
+                if app.shared.tab.get() == crate::ui::Tab::Plugins {
+                    app.shared.tab.set(crate::ui::Tab::Home);
+                }
             }
             app.shared.restyle();
             sync_surfaces(app, true);
-            for p in app.pills.borrow().iter() {
-                p.tick();
-            }
             restart_hyprland(app);
             let inv = snapshot_plugin_inventory(app);
+            sync_plugin_sandbox_cache(app, inv.as_ref());
             crate::ui::preferences::refresh_plugins(inv);
+            *plugins_dirty = true;
         }
         Event::CalendarReload => {
             if app.calendar_loading.replace(true) {
@@ -992,24 +1068,24 @@ fn handle_event(app: &Rc<App>, ev: Event) {
             }
         }
         Event::Plugin(update) => {
-            if matches!(update, crate::plugins::host::Update::Upsert { .. })
-                && !app.shared.cfg.borrow().features.plugins
-            {
+            if !should_apply_plugin_update(&update, app.shared.cfg.borrow().features.plugins) {
                 return;
             }
             app.shared.plugins.borrow_mut().apply(update);
-            for p in app.pills.borrow().iter() {
-                p.tick();
-            }
+            *plugins_dirty = true;
         }
         Event::PluginStatusChanged => {
             let inv = snapshot_plugin_inventory(app);
+            sync_plugin_sandbox_cache(app, inv.as_ref());
             crate::ui::preferences::refresh_plugins(inv);
+            *plugins_dirty = true;
         }
         Event::PluginReloaded(seq) => {
             let inv = snapshot_plugin_inventory(app);
+            sync_plugin_sandbox_cache(app, inv.as_ref());
             crate::ui::preferences::refresh_plugins(inv);
             crate::ui::preferences::handle_reload_completed(seq);
+            *plugins_dirty = true;
         }
         Event::PluginToggleResult {
             name,
@@ -1019,7 +1095,9 @@ fn handle_event(app: &Rc<App>, ev: Event) {
         } => {
             crate::ui::preferences::handle_toggle_result(&name, enabled, req_id, result);
             let inv = snapshot_plugin_inventory(app);
+            sync_plugin_sandbox_cache(app, inv.as_ref());
             crate::ui::preferences::refresh_plugins(inv);
+            *plugins_dirty = true;
         }
         Event::CalendarEnriched(enriched) => {
             if !app.shared.cfg.borrow().calendar.travel_times {
@@ -1071,14 +1149,12 @@ fn handle_verb(app: &Rc<App>, cmd: crate::ipc::IpcCommand) {
                         crate::ui::Tab::Inbox => cfg.features.shelf,
                         crate::ui::Tab::Clipboard => cfg.features.clipboard,
                         crate::ui::Tab::Calendar => cfg.features.calendar,
+                        crate::ui::Tab::Plugins => cfg.features.plugins,
                         _ => true,
                     }
                 };
                 if !enabled {
-                    notify_ui(
-                        "Feature is turned off",
-                        "Enable it in your Naarchy configuration and restart.",
-                    );
+                    notify_ui("Feature is turned off", disabled_tab_notice(tab.0));
                     return;
                 }
                 app.shared.tab.set(tab.0);
@@ -1201,5 +1277,56 @@ mod tests {
         assert!(TabStr::from_str("media").is_err());
         assert!(TabStr::from_str("nosuch").is_err());
         assert!(TabStr::from_str("settings").is_err());
+    }
+
+    #[test]
+    fn plugins_tab_aliases_and_late_widget_guard_and_live_notice() {
+        use crate::plugins::host::Update;
+        use crate::plugins::protocol::{Activity, HomeWidget, HomeWidgetRow};
+
+        for name in ["plugins", "plugin", "activities", "activity", "PLUGINS"] {
+            assert_eq!(TabStr::from_str(name).expect(name).0, Tab::Plugins);
+        }
+
+        let act_up = Update::Upsert {
+            plugin: "p".into(),
+            activity: Activity {
+                id: "1".into(),
+                icon: String::new(),
+                title: "t".into(),
+                detail: String::new(),
+                started_at: None,
+                priority: 40,
+                action: None,
+            },
+        };
+        let hw_up = Update::UpsertWidget {
+            plugin: "p".into(),
+            widget: HomeWidget {
+                id: "widget".into(),
+                icon: String::new(),
+                title: "t".into(),
+                priority: 40,
+                rows: vec![HomeWidgetRow {
+                    key: "k".into(),
+                    value: "v".into(),
+                    action: None,
+                }],
+            },
+        };
+        let clear = Update::Clear {
+            plugin: "p".into(),
+            id: None,
+        };
+
+        assert!(super::should_apply_plugin_update(&act_up, true));
+        assert!(super::should_apply_plugin_update(&hw_up, true));
+        assert!(super::should_apply_plugin_update(&clear, true));
+        assert!(!super::should_apply_plugin_update(&act_up, false));
+        assert!(!super::should_apply_plugin_update(&hw_up, false));
+        assert!(super::should_apply_plugin_update(&clear, false));
+
+        assert!(!super::disabled_tab_notice(Tab::Plugins).contains("restart"));
+        assert!(super::disabled_tab_notice(Tab::Calendar).contains("restart"));
     }
 }

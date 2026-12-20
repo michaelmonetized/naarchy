@@ -82,7 +82,7 @@ naarchy install-binds
 
 Copy the lines you want into your Hyprland config (`Super+N` toggle, `Super+Shift+N` Inbox, `Super+V` Clipboard, plus HUD and optional notification bindings — resolving any existing shortcuts on Omarchy 3.x with `o.rebind(...)`) and run `hyprctl reload && hyprctl configerrors`.
 
-Inside the open panel, use `Escape` to close, `Ctrl+1`–`Ctrl+5` to switch tabs, `Ctrl+F` to jump to Clipboard search, and `Tab` to move across controls.
+Inside the open panel, use `Escape` to close, `Ctrl+1`–`Ctrl+6` to switch tabs, `Ctrl+F` to jump to Clipboard search, and `Tab` to move across controls.
 
 ## Features
 
@@ -92,7 +92,7 @@ Inside the open panel, use `Escape` to close, `Ctrl+1`–`Ctrl+5` to switch tabs
 - **Music.** Displays active MPRIS track art and transport controls; offers Spotify and cliamp launchers when idle.
 - **Calendar.** Browse the month grid immediately and add iCalendar (ICS) feeds for your agenda, meeting links, directions, and opt-in travel estimates.
 - **Island notifications.** Optionally own `org.freedesktop.Notifications` (`features.notifications = true`) to show a bell counter, one brief peek card under the notch, and shared Omarchy 3.x Do Not Disturb state (`quiet.json` with legacy fallback). See [Notifications](docs/CONFIG.md#notifications).
-- **Live-activity plugins.** Extend the island with any-language stdio plugin packages (`api = 1` & `api = 2` click actions, opt-in fail-closed `bubblewrap` sandboxing via `sandbox = "strict"` and `plugins.require_sandbox`, `naarchy plugin install`, `naarchy plugin reload`, live hot reload), including the bundled `api = 2` `t3-live` plugin for active T3 Code runs. See [Plugins](docs/PLUGINS.md) and [Plugin system design](docs/PLUGIN-SYSTEM-DESIGN.md).
+- **Live-activity & Home-widget plugins.** Extend the island with any-language stdio plugin packages (`api = 1` & `api = 2` click actions, `slot = "home-widget"` native GTK4 Home key/value cards, clickable `+N` multi-activity drawer view, opt-in fail-closed `bubblewrap` sandboxing via `sandbox = "strict"` and `plugins.require_sandbox`, `naarchy plugin install`, `naarchy plugin reload`, live hot reload), including the bundled `api = 2` `t3-live` plugin for active T3 Code runs. See [Plugins](docs/PLUGINS.md) and [Plugin system design](docs/PLUGIN-SYSTEM-DESIGN.md).
 - **HUDs and theming.** Trigger volume, brightness, microphone, battery, or custom HUDs from your desktop bindings (`naarchy hud`). Automatically follows your active Omarchy 3.x theme (`colors.toml`, dark and light) and supports physical-notch sizing.
 
 ## Screenshots
@@ -136,8 +136,8 @@ Click the settings gear in the panel to open native Preferences (`Escape` closes
 - [Installation and troubleshooting](docs/INSTALL.md) — distro dependencies, autostart, notch sizing, updates, uninstall, and [Troubleshooting](docs/INSTALL.md#troubleshooting)
 - [Configuration](docs/CONFIG.md) — `config.toml` schema, notifications setup, file locations, and seasonal details
 - [CLI reference](docs/CLI.md) — every daemon and client verb, tab aliases, HUD syntax, and exit codes
-- [Plugins](docs/PLUGINS.md) — plugin package layout, JSON-lines API 1 & API 2 click actions, fail-closed `bubblewrap` sandboxing, Preferences status UI, hot reload, trust model, and `t3-live`
-- [Plugin system design](docs/PLUGIN-SYSTEM-DESIGN.md) — architecture, sandbox & lifecycle invariants, accessibility, and planned Home widget / Landlock roadmap
+- [Plugins](docs/PLUGINS.md) — plugin package layout, JSON-lines API 1 & API 2 click actions, `slot = "home-widget"`, `+N` multi-activity drawer, fail-closed `bubblewrap` sandboxing, Preferences status UI, hot reload, trust model, and `t3-live`
+- [Plugin system design](docs/PLUGIN-SYSTEM-DESIGN.md) — architecture, sandbox & lifecycle invariants, accessibility, Home widget / multi-activity drawer design, and planned Landlock / Git-URL roadmap
 - [Theming](docs/THEMING.md) — Omarchy 3.x palette sync (dark & light), manual hex overrides, and Hyprland 0.57+ Lua / `.conf` blur rules
 - [Product scope](docs/COMPARISON.md) — implemented capabilities and explicit boundaries
 - [Roadmap](ROADMAP.md) — current and planned work

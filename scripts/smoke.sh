@@ -55,7 +55,7 @@ done
 # help lists the real tabs and updated commands (grep specific usage lines)
 help_out="$("$BIN" --help)"
 tab_line="$(echo "$help_out" | grep -E '^  naarchy tab ')"
-echo "$tab_line" | grep -F 'home|inbox|clipboard|widgets|calendar'
+echo "$tab_line" | grep -F 'home|inbox|clipboard|widgets|calendar|plugins'
 if echo "$tab_line" | grep -Eq 'media|settings'; then
   echo "help tab line still advertises media/settings" >&2
   exit 1
@@ -77,6 +77,14 @@ ec=$?
 set -e
 [[ "$ec" -eq 1 ]]
 echo "$out" | grep -q 'daemon not running'
+
+# naarchy tab plugins with no daemon passes CLI validation and exits 1 (daemon not running)
+set +e
+tab_plug_out="$("$BIN" tab plugins 2>&1)"
+ec=$?
+set -e
+[[ "$ec" -eq 1 ]]
+echo "$tab_plug_out" | grep -Fq 'daemon not running'
 
 # unknown tab → exit 2
 set +e
@@ -368,6 +376,116 @@ doctor_api99="$("$BIN" doctor)"
 echo "$doctor_api99" | grep -E '^WARN[[:space:]]+Plugins - 0 enabled, 0 disabled, 1 invalid'
 echo "$doctor_api99" | grep -Fq 'supports api 1 or 2'
 rm -rf "$API99_DIR"
+"$BIN" plugin list | grep -F 'No plugins'
+
+# Plugin API 2 home-widget slot: install, list, doctor, run (surviving mid-run clear),
+# api=1 rejection, require_sandbox fail-closed refusal, and strict bwrap run.
+HW_SRC="$SMOKE_RT/hw-src"
+mkdir -p "$HW_SRC/bin"
+cat > "$HW_SRC/plugin.toml" <<'EOF'
+name = "hw-smoke"
+version = "0.2.0"
+description = "Headless Home widget fixture"
+api = 2
+slot = "home-widget"
+exec = "bin/run"
+restart = "never"
+EOF
+cat > "$HW_SRC/bin/run" <<'EOF'
+#!/bin/sh
+read hello
+printf '{"type":"widget","title":"System","rows":[{"key":"CPU","value":"12%%"}]}\n'
+printf '{"type":"clear"}\n'
+printf '{"type":"widget","title":"System","rows":[{"key":"CPU","value":"18%%","action":{"kind":"url","url":"https://example.com/metrics"}}]}\n'
+EOF
+chmod 700 "$HW_SRC/bin/run"
+"$BIN" plugin install "$HW_SRC" >/dev/null
+"$BIN" plugin list | grep -E '^hw-smoke +0\.2\.0 +enabled +home-widget +none'
+"$BIN" doctor | grep -E '^OK[[:space:]]+Plugins - 1 enabled'
+hw_run_out="$(timeout 15 "$BIN" plugin run hw-smoke)"
+echo "$hw_run_out" | grep -Fq 'CPU: 12%'
+echo "$hw_run_out" | grep -Fq 'CPU: 18%, action url=https://example.com/metrics'
+
+# plugins.require_sandbox = true refuses unsandboxed home-widget fail-closed.
+mkdir -p "$XDG_CONFIG_HOME/naarchy"
+cat > "$XDG_CONFIG_HOME/naarchy/config.toml" <<'EOF'
+[plugins]
+require_sandbox = true
+EOF
+"$BIN" plugin list | grep -E '^hw-smoke +0\.2\.0 +enabled +home-widget +none\(blocked\)'
+"$BIN" doctor | grep -E '^WARN[[:space:]]+Plugins - 0 enabled, 0 disabled, 1 sandbox-blocked'
+set +e
+hw_req_out="$(timeout 15 "$BIN" plugin run hw-smoke 2>&1)"
+ec=$?
+set -e
+[[ "$ec" -eq 2 ]]
+echo "$hw_req_out" | grep -Fq 'require_sandbox'
+rm -f "$XDG_CONFIG_HOME/naarchy/config.toml"
+"$BIN" plugin remove hw-smoke >/dev/null
+rm -rf "$HW_SRC"
+
+# api = 1 + slot = "home-widget" fails install (exit 2) without leaking secrets and warns in doctor.
+HW_V1_SRC="$SMOKE_RT/hw-v1-src"
+mkdir -p "$HW_V1_SRC/bin"
+cat > "$HW_V1_SRC/plugin.toml" <<'EOF'
+name = "hw-v1-bad"
+version = "0.1.0"
+api = 1
+slot = "home-widget"
+exec = "bin/run"
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$HW_V1_SRC/bin/run"
+chmod 700 "$HW_V1_SRC/bin/run"
+set +e
+hw_v1_err="$("$BIN" plugin install "$HW_V1_SRC" 2>&1)"
+ec=$?
+set -e
+[[ "$ec" -eq 2 ]]
+echo "$hw_v1_err" | grep -Fq 'api = 2'
+rm -rf "$HW_V1_SRC"
+
+HW_V1_DIR="$XDG_CONFIG_HOME/naarchy/plugins/hw-v1-bad"
+mkdir -p "$HW_V1_DIR/bin"
+chmod 700 "$HW_V1_DIR" "$HW_V1_DIR/bin"
+cat > "$HW_V1_DIR/plugin.toml" <<'EOF'
+name = "hw-v1-bad"
+version = "0.1.0"
+api = 1
+slot = "home-widget"
+exec = "bin/run"
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$HW_V1_DIR/bin/run"
+chmod 600 "$HW_V1_DIR/plugin.toml"
+chmod 700 "$HW_V1_DIR/bin/run"
+"$BIN" doctor | grep -E '^WARN[[:space:]]+Plugins - 0 enabled, 0 disabled, 1 invalid'
+rm -rf "$HW_V1_DIR"
+
+# Strict bubblewrap home-widget run when bwrap is available.
+if command -v bwrap >/dev/null; then
+  HW_STRICT_SRC="$SMOKE_RT/hw-strict-src"
+  mkdir -p "$HW_STRICT_SRC/bin"
+  cat > "$HW_STRICT_SRC/plugin.toml" <<'EOF'
+name = "hw-strict"
+version = "0.1.0"
+api = 2
+slot = "home-widget"
+exec = "bin/run"
+restart = "never"
+sandbox = "strict"
+EOF
+  cat > "$HW_STRICT_SRC/bin/run" <<'EOF'
+#!/bin/sh
+read hello
+printf '{"type":"widget","title":"Isolated","rows":[{"key":"Mode","value":"strict-ok"}]}\n'
+EOF
+  chmod 700 "$HW_STRICT_SRC/bin/run"
+  "$BIN" plugin install "$HW_STRICT_SRC" >/dev/null
+  "$BIN" plugin list | grep -E '^hw-strict +0\.1\.0 +enabled +home-widget +strict'
+  hw_strict_out="$(timeout 15 "$BIN" plugin run hw-strict)"
+  echo "$hw_strict_out" | grep -Fq 'Mode: strict-ok'
+  "$BIN" plugin remove hw-strict >/dev/null
+  rm -rf "$HW_STRICT_SRC"
+fi
 "$BIN" plugin list | grep -F 'No plugins'
 if command -v python3 >/dev/null; then
   PYTHONDONTWRITEBYTECODE=1 python3 contrib/plugins/t3-live/test_t3_live.py

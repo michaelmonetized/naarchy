@@ -10,6 +10,7 @@ pub mod motion;
 pub mod notices;
 pub mod panel;
 pub mod pill;
+pub mod plugins_view;
 pub mod preferences;
 pub mod shelfview;
 pub mod timer;
@@ -44,6 +45,7 @@ pub mod g {
     pub const TEXT: &str = "\u{f0f6}";
     pub const SETTINGS: &str = "\u{f013}";
     pub const PLUS: &str = "\u{f067}";
+    pub const PUZZLE: &str = "\u{f12e}";
 }
 
 use crate::clip_store::ClipStore;
@@ -64,6 +66,7 @@ pub enum Tab {
     Clipboard,
     Widgets,
     Calendar,
+    Plugins,
 }
 
 impl Tab {
@@ -74,22 +77,24 @@ impl Tab {
             Tab::Clipboard => "Clipboard",
             Tab::Widgets => "Widgets",
             Tab::Calendar => "Calendar",
+            Tab::Plugins => "Plugins",
         }
     }
-    pub fn all() -> [Tab; 5] {
+    pub fn all() -> [Tab; 6] {
         [
             Tab::Home,
             Tab::Inbox,
             Tab::Clipboard,
             Tab::Widgets,
             Tab::Calendar,
+            Tab::Plugins,
         ]
     }
 
     /// Parse a CLI tab name.
     ///
     /// Accepts the dock names and the cheap aliases (`shelf` → Inbox, `clip` →
-    /// Clipboard, etc.). Unknown names return `None`.
+    /// Clipboard, `activities` → Plugins, etc.). Unknown names return `None`.
     ///
     /// Arguments:
     /// - `s`: token after `naarchy tab`
@@ -102,6 +107,7 @@ impl Tab {
             "clipboard" | "clip" => Some(Tab::Clipboard),
             "widgets" | "drawer" | "grid" => Some(Tab::Widgets),
             "calendar" | "cal" => Some(Tab::Calendar),
+            "plugins" | "plugin" | "activities" | "activity" => Some(Tab::Plugins),
             _ => None,
         }
     }
@@ -158,8 +164,10 @@ pub struct Shared {
     pub widgets: RefCell<WidgetStore>,
     /// Meetings for today (refreshed from ICS feeds), sorted by start.
     pub cal_events: RefCell<Vec<crate::services::calendar::CalEvent>>,
-    /// Live activities published by plugin packages.
+    /// Live activities and Home widgets published by plugin packages.
     pub plugins: RefCell<crate::plugins::Board>,
+    /// Cached plain-text sandbox badge per plugin name (refreshed once per inventory update).
+    pub plugin_sandboxes: RefCell<std::collections::HashMap<String, String>>,
     /// Notifications waiting on the bell, plus do-not-disturb state.
     pub notices: RefCell<notices::Inbox>,
     /// Show a transient "Done" state in the pill after a timer finishes.
@@ -195,6 +203,7 @@ impl Shared {
             widgets: RefCell::new(WidgetStore::load()),
             cal_events: RefCell::new(Vec::new()),
             plugins: RefCell::new(crate::plugins::Board::default()),
+            plugin_sandboxes: RefCell::new(std::collections::HashMap::new()),
             notices: RefCell::new(notices::Inbox::default()),
             timer_done_until: Cell::new(0),
             media_cmd: RefCell::new(None),
@@ -270,11 +279,20 @@ pub(crate) fn hbox(spacing: i32) -> gtk4::Box {
 pub(crate) fn decorative_label(classes: &[&str], text: &str) -> gtk4::Label {
     let l = gtk4::Label::builder()
         .label(text)
+        .use_markup(false)
         .accessible_role(gtk4::AccessibleRole::Presentation)
         .build();
     if !classes.is_empty() {
         l.set_css_classes(classes);
     }
+    l
+}
+
+/// Plain-text GTK4 label with `use_markup = false` enforced explicitly.
+/// Required for all untrusted plugin-supplied strings (Section 4.2).
+pub(crate) fn plain_label(classes: &[&str], text: &str) -> gtk4::Label {
+    let l = label(classes, text);
+    l.set_use_markup(false);
     l
 }
 
@@ -434,5 +452,14 @@ mod tests {
         assert!(!t.running());
         assert!(t.just_finished(0));
         assert!(!t.just_finished(1));
+    }
+
+    #[test]
+    fn plugins_tab_parses_cli_aliases() {
+        for alias in ["plugins", "plugin", "activities", "activity", "Activities"] {
+            assert_eq!(super::Tab::from_cli(alias), Some(super::Tab::Plugins));
+        }
+        assert_eq!(super::Tab::Plugins.label(), "Plugins");
+        assert!(super::Tab::all().contains(&super::Tab::Plugins));
     }
 }

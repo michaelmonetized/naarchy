@@ -5,12 +5,12 @@ running timer or the current track already shows. A plugin is a small program
 in any language. Naarchy starts it, it prints JSON lines, the island shows the
 most important one.
 
-> Status: **API 1 & API 2 click actions + opt-in `bubblewrap` sandboxing + dynamic hot reload + Preferences status UI**.
-> One slot, `live-activity`. The `api` field in `plugin.toml` (`1` or `2`) lets
-> Naarchy negotiate capabilities cleanly and refuse plugins written for an
-> incompatible protocol revision. For architecture, sandbox invariants, and
-> the remaining Home-widget/Landlock roadmap, see
-> [Plugin system design](PLUGIN-SYSTEM-DESIGN.md).
+> Status: **API 1 & API 2 click actions + `slot = "home-widget"` + `+N` multi-activity drawer + opt-in `bubblewrap` sandboxing + dynamic hot reload + Preferences status UI**.
+> Two display slots: `live-activity` (`api = 1` or `2`) and `home-widget` (`api = 2`).
+> The `api` field in `plugin.toml` (`1` or `2`) lets Naarchy negotiate capabilities
+> cleanly and refuse plugins written for an incompatible protocol revision. For
+> architecture, sandbox invariants, and the remaining Landlock/Git-URL roadmap,
+> see [Plugin system design](PLUGIN-SYSTEM-DESIGN.md).
 
 ## Package layout
 
@@ -27,7 +27,7 @@ description = "Active T3 Code agent runs as island live activities"
 api = 2                          # protocol revision: 1 (read-only) or 2 (click actions)
 exec = "bin/t3-live"             # relative to the package; no shell, no ..
 args = []                        # optional, max 16
-slot = "live-activity"           # currently supported display slot
+slot = "live-activity"           # "live-activity" (default) | "home-widget" (requires api = 2)
 restart = "on-failure"           # never | on-failure | always
 sandbox = "none"                 # optional: "none" (default) | "strict" (bubblewrap)
 permissions = []                 # optional (requires sandbox = "strict"): ["network"]
@@ -112,12 +112,44 @@ Each plugin can show at most 8 activities; extras are ignored. When a plugin
 exits, everything it showed is cleared. Non-debug `log` lines also populate the
 last sanitized log line in Preferences → **Plugins** (stderr stays debug-log only).
 
-### What the island shows
+### Home widget slot (`slot = "home-widget"`, `api = 2`)
 
-One activity at a time, by priority: finished timer > running timer > plugin
-activity with priority 50+ > files in Inbox > playing music > other plugin
-activity. Among plugin activities the highest `priority` wins, then the
-longest-running one. `+N` means N more are waiting.
+Set `api = 2` and `slot = "home-widget"` in `plugin.toml` to render a compact
+native card of key/value rows directly on Naarchy's Home view (never raw Pango
+markup, HTML, or CSS). Each plugin owns one card, replaced atomically on every
+`widget` line and cleared on `{"type":"clear"}`, plugin exit, disable, crash,
+reload, or sandbox refusal:
+
+```json
+{"type":"widget","id":"sys","title":"System","priority":40,"rows":[{"key":"CPU","value":"18%"},{"key":"RAM","value":"2.1 / 5.8 GB"},{"key":"Deploy","value":"green","action":{"kind":"url","url":"https://github.com/michaelmonetized/naarchy"}}]}
+{"type":"clear"}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | Optional (`1–128` bytes, no control/bidi chars; defaults to `"widget"`). Explicit invalid `id` fails closed. |
+| `title` | Required card heading; trimmed to 48 characters (control chars and HTML/Pango tags stripped). |
+| `icon` | Optional Nerd Font glyph (up to 4 characters). |
+| `priority` | 0–100, default 40. Cards sort deterministically by highest `priority`, then plugin name. |
+| `rows` | Required array of **1 to 8** objects: `{"key": "...", "value": "...", "action": ...}`. `key` trims to 32 chars, `value` trims to 96 chars; empty/markup-only keys or values, > 8 rows, or unknown fields (`css`, `markup`, `html`, `color`) fail closed. |
+| `rows[].action` | Optional validated `api = 2` click action (`url` or `invoke`, identical rules to `activity`). Invalid actions degrade to `None`. Under `sandbox = "strict"` without `permissions = ["network"]`, `url` actions degrade to `None` while `invoke` still works. |
+
+Slots are strictly isolated: `home-widget` plugins ignore `activity` lines, and
+`live-activity` plugins ignore `widget` lines. When no `home-widget` cards are
+active, Home omits the plugin widget section completely.
+
+### What the island shows & multi-activity drawer
+
+One activity at a time on the collapsed island, by priority: finished timer >
+running timer > plugin activity with priority 50+ > files in Inbox > playing
+music > other plugin activity. Among plugin activities the highest `priority`
+wins, then the longest-running one, then plugin name and `id`.
+
+When multiple live activities are running, `+N` appears as a clickable button
+beside the headline. Click `+N` (or open the **Plugins** tab / run
+`naarchy tab plugins`) to view **all active plugin items across all running
+plugins** in the exact same deterministic priority order, complete with plugin
+attribution, sandbox badges, live elapsed timers, and `api = 2` click actions.
 
 ### Environment
 
@@ -145,9 +177,11 @@ unsandboxed packages (`sandbox = "none"`, the default) and fail-closed
 - Every plugin is executed directly, never through a shell, with a bounded
   argument list.
 - Through the plugin protocol itself, a plugin can only publish bounded plain
-  text to one display slot (plus allowlisted `http://`/`https://` URL or
-  `invoke` click actions under `api = 2`) — Naarchy never exposes GTK/internal
-  APIs or raw CSS.
+  text to its declared display slot (`live-activity` or `home-widget`), plus
+  allowlisted `http://`/`https://` URL or `invoke` click actions under `api = 2`
+  (with URL actions automatically stripped on offline `sandbox = "strict"`
+  plugins that do not declare `permissions = ["network"]`) — Naarchy never
+  exposes GTK/internal APIs, Pango markup, or raw CSS.
 - **Opt-in `bubblewrap` sandbox (`sandbox = "strict"`):** runs inside an
   isolated mount/PID/IPC/UTS/cgroup/network namespace (`--unshare-all`,
   `--unshare-user --disable-userns` when supported, `--cap-drop ALL`,

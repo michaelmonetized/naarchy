@@ -227,9 +227,17 @@ pub fn build_css_for(cfg: &Config, pal: &Palette) -> String {
     let fg = &pal.fg;
     let fg_rgb = hex_rgb(&pal.fg);
     let glass_triple = blend_rgb(fg_triple, bg_triple, 0.06);
+    let card_hover_bg = blend_rgb(fg_triple, glass_triple, 0.09);
     let row_bg = blend_rgb(fg_triple, bg2_triple, 0.06);
     let badge_dis_bg = blend_rgb(fg_triple, row_bg, 0.09);
-    let surfaces = [bg_triple, bg2_triple, glass_triple, row_bg, badge_dis_bg];
+    let surfaces = [
+        bg_triple,
+        bg2_triple,
+        glass_triple,
+        card_hover_bg,
+        row_bg,
+        badge_dis_bg,
+    ];
     let dim_alpha = alpha_for_contrast(fg_triple, &surfaces, 0.72, 4.5);
     let mute_alpha = alpha_for_contrast(fg_triple, &surfaces, 0.56, 4.5);
     let scroll_alpha = alpha_for_contrast(fg_triple, &surfaces, 0.36, 3.0);
@@ -268,10 +276,16 @@ pub fn build_css_for(cfg: &Config, pal: &Palette) -> String {
     };
     let accent_tint_bg = blend_rgb(pal.accent_rgb, bg_triple, 0.16);
     let accent_tint_bg2 = blend_rgb(pal.accent_rgb, bg2_triple, 0.16);
+    let accent_tint_glass = blend_rgb(pal.accent_rgb, glass_triple, 0.16);
     let accent_tint_row = blend_rgb(pal.accent_rgb, blend_rgb(fg_triple, bg2_triple, 0.06), 0.16);
-    let accent_tint_text = if [accent_tint_bg, accent_tint_bg2, accent_tint_row]
-        .iter()
-        .all(|&s| contrast_ratio(pal.accent_rgb, s) >= 4.5)
+    let accent_tint_text = if [
+        accent_tint_bg,
+        accent_tint_bg2,
+        accent_tint_glass,
+        accent_tint_row,
+    ]
+    .iter()
+    .all(|&s| contrast_ratio(pal.accent_rgb, s) >= 4.5)
     {
         pal.accent.as_str()
     } else {
@@ -368,6 +382,30 @@ button.na-plugin-action:focus-visible {{
   outline-offset: 2px;
   border-radius: 8px;
 }}
+.na-plugin-more {{
+  padding: 2px 8px;
+  min-width: 0;
+  min-height: 28px;
+  border-radius: 999px;
+  background-color: rgba(255,255,255,0.14);
+  color: #ffffff;
+  transition: background-color 140ms {ease};
+}}
+.na-plugin-more:hover {{
+  background-color: rgba(255,255,255,0.22);
+}}
+.na-plugin-more-text,
+.na-pill-live .na-plugin-more-text {{
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+}}
+button.na-plugin-more:focus-visible {{
+  outline: 2px solid {pill_focus_color};
+  outline-offset: 2px;
+  border-radius: 999px;
+}}
 
 .na-chip {{
   border-radius: 999px;
@@ -402,6 +440,7 @@ button.na-plugin-action:focus-visible {{
   background-color: rgba({accent_rgb},0.20);
 }}
 .na-dock-btn:checked .na-dock-glyph {{ color: {focus_color}; }}
+.na-dock-btn:checked .na-dock-label {{ color: {fg}; }}
 .na-dock-glyph {{
   font-family: "{icon_font}";
   font-size: 16px;
@@ -533,6 +572,96 @@ window.naarchy.na-preferences {{ background-color: {bg2}; }}
 .na-plugin-log {{
   font-size: 11px;
   color: {fg_dim};
+}}
+.na-widget.na-plugin-widget-card {{
+  padding: 14px;
+}}
+.na-plugin-source {{
+  font-size: 11px;
+  font-weight: 600;
+  color: {fg_dim};
+}}
+.na-plugin-kv-row {{
+  border-radius: 10px;
+  padding: 6px 8px;
+}}
+.na-plugin-kv-action {{
+  min-width: 0;
+  min-height: 28px;
+  transition: background-color 140ms {ease};
+}}
+.na-plugin-kv-action:hover {{
+  background-color: {glass_2};
+}}
+button.na-plugin-kv-action:focus-visible {{
+  outline: 2px solid {focus_color};
+  outline-offset: 2px;
+}}
+.na-plugin-kv-key {{
+  font-size: 12px;
+  font-weight: 600;
+  color: {fg_dim};
+}}
+.na-plugin-kv-val {{
+  font-size: 12px;
+  font-weight: 700;
+  color: {fg};
+  font-feature-settings: "tnum";
+}}
+.na-plugin-kv-cue {{
+  font-family: "{icon_font}";
+  font-size: 12px;
+  color: {fg_dim};
+}}
+.na-activity-row {{
+  border-radius: 14px;
+  padding: 10px 12px;
+  background-color: {glass};
+  border: 1px solid {border};
+  transition: background-color 140ms {ease}, border-color 140ms {ease};
+}}
+.na-activity-row.na-activity-actionable:hover {{
+  background-color: {glass_2};
+  border-color: rgba({accent_rgb}, 0.35);
+}}
+button.na-activity-actionable:focus-visible {{
+  outline: 2px solid {focus_color};
+  outline-offset: 2px;
+}}
+.na-activity-title {{
+  font-size: 13px;
+  font-weight: 700;
+  color: {fg};
+}}
+.na-activity-detail {{
+  font-size: 12px;
+  color: {fg_dim};
+}}
+.na-activity-elapsed {{
+  font-size: 11px;
+  font-weight: 600;
+  color: {fg_dim};
+  font-feature-settings: "tnum";
+}}
+.na-activity-urgent {{
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  background-color: rgba({accent_rgb},0.16);
+  color: {accent_tint_text};
+}}
+.na-activity-action-cue {{
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  background-color: {glass_2};
+  color: {fg};
+}}
+.na-activity-row.na-activity-actionable:hover .na-plugin-sandbox,
+.na-activity-row.na-activity-actionable:hover .na-activity-urgent {{
+  color: {fg};
 }}
 textview.na-entry text {{ color: {fg}; background-color: transparent; }}
 .na-page-title {{ font-size: 22px; font-weight: 800; letter-spacing: -0.6px; color: {fg}; }}
@@ -1082,13 +1211,22 @@ mod tests {
                     let bg = hex_triple(&pal.bg).unwrap();
                     let bg2 = hex_triple(&pal.bg2).unwrap();
                     let glass = blend_rgb(fg, bg, 0.06);
+                    let card_hover_bg = blend_rgb(fg, glass, 0.09);
                     let row_bg = blend_rgb(fg, bg2, 0.06);
                     let badge_dis_bg = blend_rgb(fg, row_bg, 0.09);
                     let badge_inv_bg = blend_rgb(fg, row_bg, 0.14);
-                    let surfaces = [bg, bg2, glass, row_bg, badge_dis_bg];
+                    let surfaces = [bg, bg2, glass, card_hover_bg, row_bg, badge_dis_bg];
                     let dim_a = alpha_for_contrast(fg, &surfaces, 0.72, 4.5);
                     let mute_a = alpha_for_contrast(fg, &surfaces, 0.56, 4.5);
                     let scroll_a = alpha_for_contrast(fg, &surfaces, 0.36, 3.0);
+                    let focus_rgb = if surfaces
+                        .iter()
+                        .all(|&s| contrast_ratio(pal.accent_rgb, s) >= 3.0)
+                    {
+                        pal.accent_rgb
+                    } else {
+                        fg
+                    };
                     for surf in surfaces {
                         assert!(
                             contrast_ratio(blend_rgb(fg, surf, dim_a), surf) >= 4.5,
@@ -1102,9 +1240,23 @@ mod tests {
                             contrast_ratio(blend_rgb(fg, surf, scroll_a), surf) >= 3.0,
                             "{name}: scrollbar slider contrast < 3.0"
                         );
+                        assert!(
+                            contrast_ratio(focus_rgb, surf) >= 3.0,
+                            "{name}: focus ring contrast < 3.0 on stacked surface"
+                        );
                     }
 
-                    // Pill focus ring must have >= 3.0:1 contrast on solid black capsule.
+                    // Pill +N chip text (>= 4.5:1) & focus ring (>= 3.0:1) on solid black capsule.
+                    let pill_more_bg = blend_rgb((0xff, 0xff, 0xff), (0, 0, 0), 0.14);
+                    let pill_more_hover = blend_rgb((0xff, 0xff, 0xff), (0, 0, 0), 0.22);
+                    assert!(
+                        contrast_ratio((0xff, 0xff, 0xff), pill_more_bg) >= 4.5,
+                        "{name}: pill +N chip contrast < 4.5"
+                    );
+                    assert!(
+                        contrast_ratio((0xff, 0xff, 0xff), pill_more_hover) >= 4.5,
+                        "{name}: pill +N hover contrast < 4.5"
+                    );
                     let pill_focus = if contrast_ratio(pal.accent_rgb, (0, 0, 0)) >= 3.0 {
                         pal.accent_rgb
                     } else {
@@ -1115,12 +1267,20 @@ mod tests {
                         "{name}: pill focus ring contrast < 3.0 on black"
                     );
 
-                    // Plugin status badges Running, Disabled/Stopped (stacked glass_2 over row glass),
-                    // and Invalid (stacked glass_3 over row glass) all meet >= 4.5:1 WCAG AA.
+                    // Checked dock button label uses full `fg` over rgba(accent, 0.20) on bg2 (>= 4.5:1, incl. catppuccin-latte).
+                    let checked_dock_bg = blend_rgb(pal.accent_rgb, bg2, 0.20);
+                    assert!(
+                        contrast_ratio(fg, checked_dock_bg) >= 4.5,
+                        "{name}: checked dock label contrast < 4.5"
+                    );
+
+                    // Plugin status badges, Home widget KV rows, and Activity drawer urgent/action cues all meet >= 4.5:1 WCAG AA.
                     let running_bg = blend_rgb(pal.accent_rgb, row_bg, 0.16);
+                    let urgent_bg = blend_rgb(pal.accent_rgb, glass, 0.16);
                     let running_fg = if [
                         blend_rgb(pal.accent_rgb, bg, 0.16),
                         blend_rgb(pal.accent_rgb, bg2, 0.16),
+                        urgent_bg,
                         running_bg,
                     ]
                     .iter()
@@ -1133,6 +1293,26 @@ mod tests {
                     assert!(
                         contrast_ratio(running_fg, running_bg) >= 4.5,
                         "{name}: running badge contrast < 4.5"
+                    );
+                    assert!(
+                        contrast_ratio(running_fg, urgent_bg) >= 4.5,
+                        "{name}: activity urgent badge contrast < 4.5"
+                    );
+                    assert!(
+                        contrast_ratio(fg, card_hover_bg) >= 4.5,
+                        "{name}: Home widget / activity action cue text contrast < 4.5"
+                    );
+                    // Hovered actionable activity rows brighten to glass_2; nested badges switch to `fg`.
+                    let hovered_row_bg = blend_rgb(fg, bg, 0.09);
+                    let hovered_sandbox_bg = blend_rgb(fg, hovered_row_bg, 0.09);
+                    let hovered_urgent_bg = blend_rgb(pal.accent_rgb, hovered_row_bg, 0.16);
+                    assert!(
+                        contrast_ratio(fg, hovered_sandbox_bg) >= 4.5,
+                        "{name}: hovered activity sandbox badge contrast < 4.5"
+                    );
+                    assert!(
+                        contrast_ratio(fg, hovered_urgent_bg) >= 4.5,
+                        "{name}: hovered activity urgent badge contrast < 4.5"
                     );
                     assert!(
                         contrast_ratio(blend_rgb(fg, badge_dis_bg, dim_a), badge_dis_bg) >= 4.5,
@@ -1148,6 +1328,20 @@ mod tests {
                     assert!(css.contains(".na-preferences switch:disabled { opacity: 0.42; }"));
                     assert!(css.contains(".na-plugin-action"));
                     assert!(css.contains("button.na-plugin-action:focus-visible"));
+                    assert!(css.contains(".na-plugin-more"));
+                    assert!(css.contains("button.na-plugin-more:focus-visible"));
+                    assert!(css.contains(".na-dock-btn:checked .na-dock-label"));
+                    assert!(css.contains(".na-plugin-widget-card"));
+                    assert!(css.contains(".na-plugin-kv-key"));
+                    assert!(css.contains(".na-plugin-kv-val"));
+                    assert!(css.contains("button.na-plugin-kv-action:focus-visible"));
+                    assert!(css.contains(".na-activity-row"));
+                    assert!(css.contains(".na-activity-urgent"));
+                    assert!(css.contains(".na-activity-action-cue"));
+                    assert!(css.contains(
+                        ".na-activity-row.na-activity-actionable:hover .na-plugin-sandbox,\n.na-activity-row.na-activity-actionable:hover .na-activity-urgent"
+                    ));
+                    assert!(css.contains("button.na-activity-actionable:focus-visible"));
                     assert!(css.contains(".na-plugin-row"));
                     assert!(css.contains(".na-plugin-status.na-plugin-running"));
                     assert!(css.contains(".na-plugin-status.na-plugin-blocked"));
@@ -1174,6 +1368,18 @@ mod tests {
                         )));
                         assert!(css.contains(&format!(
                             ".na-pin {{ color: {}; font-weight: 800; }}",
+                            pal.fg
+                        )));
+                        assert!(css.contains(&format!(
+                            ".na-activity-urgent {{\n  border-radius: 999px;\n  padding: 1px 8px;\n  font-size: 11px;\n  font-weight: 700;\n  background-color: rgba({},0.16);\n  color: {};",
+                            hex_rgb(&pal.accent),
+                            pal.fg
+                        )));
+                    }
+                    if name == "miasma" {
+                        // miasma accent drops below 3.0 on card_hover_bg so focus_color falls back to pal.fg.
+                        assert!(css.contains(&format!(
+                            "button.na-plugin-kv-action:focus-visible {{\n  outline: 2px solid {};",
                             pal.fg
                         )));
                     }

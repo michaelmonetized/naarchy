@@ -4,11 +4,13 @@ Direction, not promises. Each item links to its tracking issue when one exists.
 
 ## Now
 
-- **Plugin package system (API 1 & API 2 click actions + opt-in `bubblewrap` sandboxing + dynamic hot reload + Preferences UI)** —
+- **Plugin package system (API 1 & API 2 click actions + `slot = "home-widget"` + `+N` multi-activity drawer + opt-in `bubblewrap` sandboxing + dynamic hot reload + Preferences UI)** —
   plugins as packages in `~/.config/naarchy/plugins/<name>/` with a `plugin.toml`
-  manifest, any-language programs speaking JSON lines over stdio, a live-activity
-  slot on the island, API 2 click actions (allowlisted `http://`/`https://` URL
-  open or non-blocking rate-limited `invoke` events on stdin), fail-closed opt-in
+  manifest, any-language programs speaking JSON lines over stdio, a `live-activity`
+  slot on the island with clickable `+N` overflow opening the full multi-activity
+  drawer (`Plugins` tab), native GTK4 `slot = "home-widget"` key/value cards on
+  Home (no raw markup or CSS), API 2 click actions (allowlisted `http://`/`https://`
+  URL open or non-blocking rate-limited `invoke` events on stdin), fail-closed opt-in
   `bubblewrap` sandboxing (`sandbox = "strict"`, `permissions = ["network"]`,
   `plugins.require_sandbox`), native Preferences per-plugin status/sandbox/toggle/reload UI,
   dynamic hot reload (2 s watcher + `naarchy plugin reload` with synchronous IPC ack +
@@ -22,7 +24,6 @@ Direction, not promises. Each item links to its tracking issue when one exists.
 
 ## Next (plugin system)
 
-- A Home widget slot and a plugin page listing every activity, not just the headline.
 - Optional Linux Landlock defense-in-depth / filesystem-only sandbox tier.
 
 ## Later

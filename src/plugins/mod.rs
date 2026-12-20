@@ -17,7 +17,8 @@ pub mod manifest;
 pub mod protocol;
 pub mod sandbox;
 
-use protocol::Activity;
+use protocol::{Activity, HomeWidget};
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
 /// A package directory containing this file is skipped at startup and hot reload.
@@ -198,10 +199,11 @@ pub fn runnable(root: &Path) -> Vec<manifest::Package> {
     packages
 }
 
-/// Live activities from every plugin. Main-thread state behind `Shared`.
+/// Live activities and Home widgets from every plugin. Main-thread state behind `Shared`.
 #[derive(Debug, Default)]
 pub struct Board {
     items: Vec<(String, Activity)>,
+    widgets: Vec<(String, HomeWidget)>,
 }
 
 /// What the island shows for plugins right now.
@@ -214,9 +216,86 @@ pub struct Headline {
     /// Stable display summary without the 1 Hz elapsed ticker (for tooltips & screen readers).
     pub stable_label: String,
     pub priority: u8,
-    /// Other activities not shown.
+    /// Other live activities not shown (never includes Home widgets).
     pub more: usize,
     pub action: Option<protocol::Action>,
+}
+
+/// One live activity formatted for the multi-activity drawer view at a timestamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityEntry {
+    pub plugin: String,
+    pub id: String,
+    pub icon: String,
+    pub title: String,
+    pub detail: String,
+    pub elapsed: Option<String>,
+    /// Stable plain-text summary without the 1 Hz elapsed ticker.
+    pub stable_label: String,
+    pub priority: u8,
+    pub urgent: bool,
+    pub action: Option<protocol::Action>,
+}
+
+/// One Home widget card paired with its host-validated source plugin name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeWidgetEntry {
+    pub plugin: String,
+    pub widget: HomeWidget,
+}
+
+/// Shared deterministic comparator for live plugin activities used by BOTH the
+/// island pill headline (`min_by`) and the multi-activity drawer (`sort_by`) so
+/// the two views can never drift.
+///
+/// Most important activity sorts first (`Ordering::Less`):
+/// 1. Higher `priority` (0..=100)
+/// 2. Earlier `started_at` (longest-running first; `None` sorts after `Some`)
+/// 3. Lexicographically smaller `plugin` name
+/// 4. Lexicographically smaller activity `id`
+pub fn cmp_activity_priority((pa, a): (&str, &Activity), (pb, b): (&str, &Activity)) -> Ordering {
+    b.priority
+        .cmp(&a.priority)
+        .then_with(|| {
+            a.started_at
+                .unwrap_or(u64::MAX)
+                .cmp(&b.started_at.unwrap_or(u64::MAX))
+        })
+        .then_with(|| pa.cmp(pb))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+/// Strict total order for `slot = "home-widget"` cards on Home:
+/// higher `priority` first, then lexicographically smaller `plugin` name.
+pub fn cmp_widget_priority((pa, a): (&str, &HomeWidget), (pb, b): (&str, &HomeWidget)) -> Ordering {
+    b.priority.cmp(&a.priority).then_with(|| pa.cmp(pb))
+}
+
+fn format_activity_entry(plugin: &str, a: &Activity, now: u64) -> ActivityEntry {
+    let mut stable_parts = vec![a.title.clone()];
+    if !a.detail.is_empty() {
+        stable_parts.push(a.detail.clone());
+    }
+    let stable_label = stable_parts.join(" · ");
+    let elapsed = a
+        .started_at
+        .map(|start| protocol::elapsed_label(start, now));
+    ActivityEntry {
+        plugin: plugin.to_string(),
+        id: a.id.clone(),
+        icon: if a.icon.is_empty() {
+            "\u{f12e}".into() // nf-fa-puzzle_piece
+        } else {
+            a.icon.clone()
+        },
+        title: a.title.clone(),
+        detail: a.detail.clone(),
+        elapsed,
+        stable_label,
+        priority: a.priority,
+        urgent: a.priority >= 50,
+        action: a.action.clone(),
+    }
 }
 
 impl Board {
@@ -235,60 +314,111 @@ impl Board {
                     self.items.push((plugin, activity));
                 }
             }
-            host::Update::Clear { plugin, id: None } => self.items.retain(|(p, _)| *p != plugin),
+            host::Update::UpsertWidget { plugin, widget } => {
+                // Match by plugin name ONLY so rotating widget.id replaces in place
+                // and updates succeed even at MAX_ACTIVE_PLUGINS.
+                if let Some(slot) = self.widgets.iter_mut().find(|(p, _)| *p == plugin) {
+                    slot.1 = widget;
+                } else if self.widgets.len() < MAX_ACTIVE_PLUGINS {
+                    self.widgets.push((plugin, widget));
+                }
+            }
+            host::Update::Clear { plugin, id: None } => {
+                self.items.retain(|(p, _)| *p != plugin);
+                self.widgets.retain(|(p, _)| *p != plugin);
+            }
             host::Update::Clear {
                 plugin,
                 id: Some(id),
-            } => self.items.retain(|(p, a)| !(*p == plugin && a.id == id)),
+            } => {
+                self.items.retain(|(p, a)| !(*p == plugin && a.id == id));
+                self.widgets.retain(|(p, w)| !(*p == plugin && w.id == id));
+            }
         }
     }
 
     pub fn clear_all(&mut self) {
         self.items.clear();
+        self.widgets.clear();
     }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.items.is_empty() && self.widgets.is_empty()
+    }
+
+    pub fn activity_count(&self) -> usize {
+        self.items.len()
+    }
+
+    #[cfg(test)]
+    pub fn has_widgets(&self) -> bool {
+        !self.widgets.is_empty()
+    }
+
+    /// True if `(plugin, id, action)` currently exists in either an active live
+    /// activity or an active Home widget row. Used to block stale/racing clicks
+    /// after plugin clear, removal, slot reload, or sandbox policy refusal.
+    pub fn has_active_action(&self, plugin: &str, id: &str, action: &protocol::Action) -> bool {
+        let in_items = self
+            .items
+            .iter()
+            .any(|(p, a)| p == plugin && a.id == id && a.action.as_ref() == Some(action));
+        if in_items {
+            return true;
+        }
+        self.widgets.iter().any(|(p, w)| {
+            p == plugin
+                && w.id == id
+                && w.rows.iter().any(|row| row.action.as_ref() == Some(action))
+        })
+    }
+
+    /// All active live activities across all running plugins, sorted by
+    /// [`cmp_activity_priority`] (identical to [`Board::headline`]).
+    pub fn sorted_activities(&self, now: u64) -> Vec<ActivityEntry> {
+        let mut refs: Vec<(&str, &Activity)> =
+            self.items.iter().map(|(p, a)| (p.as_str(), a)).collect();
+        refs.sort_by(|a, b| cmp_activity_priority(*a, *b));
+        refs.into_iter()
+            .map(|(plugin, activity)| format_activity_entry(plugin, activity, now))
+            .collect()
+    }
+
+    /// All active Home widget cards sorted deterministically by [`cmp_widget_priority`].
+    pub fn sorted_widgets(&self) -> Vec<HomeWidgetEntry> {
+        let mut refs: Vec<(&str, &HomeWidget)> =
+            self.widgets.iter().map(|(p, w)| (p.as_str(), w)).collect();
+        refs.sort_by(|a, b| cmp_widget_priority(*a, *b));
+        refs.into_iter()
+            .map(|(plugin, widget)| HomeWidgetEntry {
+                plugin: plugin.to_string(),
+                widget: widget.clone(),
+            })
+            .collect()
     }
 
     /// Highest priority wins; ties go to the longest-running activity, then
     /// a stable plugin/id order so the island does not flicker between them.
     pub fn headline(&self, now: u64) -> Option<Headline> {
-        let best = self.items.iter().max_by(|(pa, a), (pb, b)| {
-            a.priority
-                .cmp(&b.priority)
-                .then_with(|| {
-                    b.started_at
-                        .unwrap_or(u64::MAX)
-                        .cmp(&a.started_at.unwrap_or(u64::MAX))
-                })
-                .then_with(|| pb.cmp(pa))
-                .then_with(|| b.id.cmp(&a.id))
-        })?;
-        let a = &best.1;
-        let mut stable_parts = vec![a.title.clone()];
-        if !a.detail.is_empty() {
-            stable_parts.push(a.detail.clone());
-        }
-        let stable_label = stable_parts.join(" · ");
-        let mut parts = stable_parts;
-        if let Some(start) = a.started_at {
-            parts.push(protocol::elapsed_label(start, now));
-        }
+        let (plugin, a) = self
+            .items
+            .iter()
+            .min_by(|(pa, a), (pb, b)| cmp_activity_priority((pa, a), (pb, b)))?;
+        let entry = format_activity_entry(plugin, a, now);
+        let text = match &entry.elapsed {
+            Some(elapsed) => format!("{} · {}", entry.stable_label, elapsed),
+            None => entry.stable_label.clone(),
+        };
         Some(Headline {
-            plugin: best.0.clone(),
-            id: a.id.clone(),
-            icon: if a.icon.is_empty() {
-                "\u{f12e}".into() // nf-fa-puzzle_piece
-            } else {
-                a.icon.clone()
-            },
-            text: parts.join(" · "),
-            stable_label,
-            priority: a.priority,
-            more: self.items.len() - 1,
-            action: a.action.clone(),
+            plugin: entry.plugin,
+            id: entry.id,
+            icon: entry.icon,
+            text,
+            stable_label: entry.stable_label,
+            priority: entry.priority,
+            more: self.items.len().saturating_sub(1),
+            action: entry.action,
         })
     }
 }
@@ -375,6 +505,121 @@ mod tests {
             id: None,
         });
         assert!(board.is_empty());
+    }
+
+    #[test]
+    fn board_home_widgets_isolation_replacement_cleanup_and_sorting_parity() {
+        let widget =
+            |id: &str, title: &str, prio: u8, act: Option<protocol::Action>| protocol::HomeWidget {
+                id: id.into(),
+                icon: String::new(),
+                title: title.into(),
+                priority: prio,
+                rows: vec![protocol::HomeWidgetRow {
+                    key: "Status".into(),
+                    value: "ok".into(),
+                    action: act,
+                }],
+            };
+
+        let mut board = Board::default();
+        // Multi-plugin activities with priority, started_at, plugin, and id ties.
+        board.apply(up("beta", act("b2", 40, Some(200))));
+        board.apply(up("alpha", act("a2", 40, Some(200))));
+        board.apply(up("alpha", act("a1", 40, Some(200))));
+        board.apply(up("beta", act("b1", 40, Some(100))));
+        board.apply(up("zeta", act("z1", 80, None)));
+        board.apply(up("gamma", act("g1", 80, Some(500))));
+
+        // Adding Home widgets MUST NOT affect headline() or +N overflow count.
+        let url_act = protocol::Action::Url("https://example.com/sys".into());
+        board.apply(Update::UpsertWidget {
+            plugin: "sys".into(),
+            widget: widget("w1", "System", 40, Some(url_act.clone())),
+        });
+        board.apply(Update::UpsertWidget {
+            plugin: "deploy".into(),
+            widget: widget("w2", "Deploy", 70, None),
+        });
+        assert!(board.has_widgets());
+        assert!(board.has_active_action("sys", "w1", &url_act));
+        assert!(!board.has_active_action("sys", "wrong-id", &url_act));
+
+        // Exact parity between island headline() and drawer sorted_activities().
+        let now = 1000;
+        let all = board.sorted_activities(now);
+        let head = board.headline(now).unwrap();
+        assert_eq!(all.len(), 6);
+        assert_eq!(head.more, all.len() - 1);
+        assert_eq!(head.plugin, all[0].plugin);
+        assert_eq!(head.id, all[0].id);
+        assert_eq!(head.priority, all[0].priority);
+        let order: Vec<(&str, &str)> = all
+            .iter()
+            .map(|e| (e.plugin.as_str(), e.id.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("gamma", "g1"), // prio 80, Some(500)
+                ("zeta", "z1"),  // prio 80, None
+                ("beta", "b1"),  // prio 40, Some(100)
+                ("alpha", "a1"), // prio 40, Some(200), alpha < beta, a1 < a2
+                ("alpha", "a2"),
+                ("beta", "b2"),
+            ]
+        );
+
+        // Home widgets sort deterministically: priority DESC, then plugin ASC.
+        let widgets = board.sorted_widgets();
+        assert_eq!(widgets.len(), 2);
+        assert_eq!(widgets[0].plugin, "deploy");
+        assert_eq!(widgets[1].plugin, "sys");
+
+        // Rotating widget.id for the same plugin replaces in place (never creates a 2nd card),
+        // even when at MAX_ACTIVE_PLUGINS.
+        board.apply(Update::UpsertWidget {
+            plugin: "sys".into(),
+            widget: widget("w1-rotated", "System v2", 40, None),
+        });
+        assert_eq!(board.sorted_widgets().len(), 2);
+        assert_eq!(board.sorted_widgets()[1].widget.title, "System v2");
+        assert!(!board.has_active_action("sys", "w1", &url_act));
+
+        // Clear with non-matching id keeps widget; matching id clears only that plugin's widget.
+        board.apply(Update::Clear {
+            plugin: "sys".into(),
+            id: Some("other".into()),
+        });
+        assert_eq!(board.sorted_widgets().len(), 2);
+        board.apply(Update::Clear {
+            plugin: "sys".into(),
+            id: Some("w1-rotated".into()),
+        });
+        assert_eq!(board.sorted_widgets().len(), 1);
+        assert_eq!(board.sorted_widgets()[0].plugin, "deploy");
+
+        // Fill up to MAX_ACTIVE_PLUGINS and verify in-place replacement still works while extra is capped.
+        for i in 0..MAX_ACTIVE_PLUGINS + 5 {
+            board.apply(Update::UpsertWidget {
+                plugin: format!("p{i:02}"),
+                widget: widget("w", "Card", 40, None),
+            });
+        }
+        assert_eq!(board.sorted_widgets().len(), MAX_ACTIVE_PLUGINS);
+        board.apply(Update::UpsertWidget {
+            plugin: "deploy".into(),
+            widget: widget("w2-new", "Deploy Updated", 90, None),
+        });
+        assert_eq!(board.sorted_widgets()[0].widget.title, "Deploy Updated");
+
+        // clear_all() clears BOTH activities and Home widgets.
+        board.clear_all();
+        assert!(board.is_empty());
+        assert!(!board.has_widgets());
+        assert_eq!(board.headline(now), None);
+        assert!(board.sorted_activities(now).is_empty());
+        assert!(board.sorted_widgets().is_empty());
     }
 
     #[test]

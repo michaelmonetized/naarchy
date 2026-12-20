@@ -13,7 +13,7 @@
 //!   toggles, and cached live status inventory for native Preferences.
 
 use super::host::{FileStamp, Host, InvokeOutcome, RuntimeStatus, Sink, StatusNotify};
-use super::manifest::{self, Permission, SandboxMode};
+use super::manifest::{self, Permission, SandboxMode, Slot};
 use super::protocol::{sanitize_status_line, MAX_STATUS_LOG_CHARS};
 use super::sandbox::{self, SandboxDecision, SandboxProbe, SandboxRuntime};
 use std::collections::HashMap;
@@ -56,6 +56,7 @@ pub struct PluginSummary {
     pub version: Option<String>,
     pub description: String,
     pub api: Option<u32>,
+    pub slot: Option<Slot>,
     pub sandbox: Option<SandboxMode>,
     pub permissions: Vec<Permission>,
     pub enabled: bool,
@@ -80,6 +81,7 @@ struct DiscoveredEntry {
     version: Option<String>,
     description: String,
     api: Option<u32>,
+    slot: Option<Slot>,
     sandbox: Option<SandboxMode>,
     permissions: Vec<Permission>,
     enabled: bool,
@@ -155,6 +157,7 @@ fn build_inventory(
                         version: entry.version.clone(),
                         description: entry.description.clone(),
                         api: entry.api,
+                        slot: entry.slot,
                         sandbox: entry.sandbox,
                         permissions: entry.permissions.clone(),
                         enabled: entry.enabled,
@@ -242,6 +245,7 @@ fn discover_entries(
                 let description =
                     sanitize_status_line(&p.manifest.description, MAX_STATUS_LOG_CHARS);
                 let api = Some(p.manifest.api);
+                let slot = Some(p.manifest.slot);
                 let sandbox_mode = p.manifest.sandbox;
                 let permissions = p.manifest.permissions.clone();
                 let mut blocked_error = None;
@@ -287,6 +291,7 @@ fn discover_entries(
                     version,
                     description,
                     api,
+                    slot,
                     sandbox: Some(sandbox_mode),
                     permissions,
                     enabled: f.enabled,
@@ -308,6 +313,7 @@ fn discover_entries(
                     version: None,
                     description: String::new(),
                     api: None,
+                    slot: None,
                     sandbox: None,
                     permissions: Vec::new(),
                     enabled: f.enabled,
@@ -1712,6 +1718,126 @@ done
             PluginRunState::Running
         );
 
+        loader.shutdown();
+    }
+
+    #[test]
+    fn home_widget_loader_reports_slot_clears_on_disable_and_enforces_sandbox_policy() {
+        let base =
+            std::env::temp_dir().join(format!("naarchy-ldr-hw-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(base.clone());
+        let plugins_dir = base.join("plugins");
+        let data_root = base.join("data");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&plugins_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let pkg_dir = plugins_dir.join("hw-card");
+        std::fs::create_dir_all(pkg_dir.join("bin")).unwrap();
+        std::fs::set_permissions(&pkg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(pkg_dir.join("bin"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::write(
+            pkg_dir.join("plugin.toml"),
+            "name = \"hw-card\"\nversion = \"0.1.0\"\napi = 2\nslot = \"home-widget\"\nexec = \"bin/run\"\nrestart = \"never\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            pkg_dir.join("plugin.toml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_dir.join("bin/run"),
+            "#!/bin/sh\nread hello\nprintf '{\"type\":\"widget\",\"title\":\"Host\",\"rows\":[{\"key\":\"CPU\",\"value\":\"9%%\"}]}\\n'\nsleep 30\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            pkg_dir.join("bin/run"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        let (up_tx, up_rx) = mpsc::channel();
+        let up_tx = Mutex::new(up_tx);
+        let sink: Sink = Arc::new(move |u| {
+            if let Ok(tx) = up_tx.lock() {
+                let _ = tx.send(u);
+            }
+        });
+        let (ev_tx, ev_rx) = crate::services::EventTx::pair();
+        let loader = PluginLoader::start_with_events_and_policy(
+            plugins_dir,
+            data_root,
+            true,
+            false,
+            SandboxProbe::unavailable("bwrap absent"),
+            sink,
+            Some(ev_tx),
+            Duration::from_secs(60),
+            Duration::from_millis(20),
+        )
+        .unwrap();
+
+        let mut board = crate::plugins::Board::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !board.has_widgets() {
+            if let Ok(u) = up_rx.recv_timeout(Duration::from_millis(50)) {
+                board.apply(u);
+            }
+        }
+        assert!(board.has_widgets());
+        let inv = loader.inventory();
+        let summary = inv.plugins.iter().find(|p| p.name == "hw-card").unwrap();
+        assert_eq!(summary.slot, Some(Slot::HomeWidget));
+        assert_eq!(summary.state, PluginRunState::Running);
+
+        // Live toggle require_sandbox = true blocks hw-card and clears its widget rows cleanly.
+        loader.set_policy(true, true);
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline2 && board.has_widgets() {
+            let _ = ev_rx.try_recv();
+            if let Ok(u) = up_rx.recv_timeout(Duration::from_millis(50)) {
+                board.apply(u);
+            }
+        }
+        assert!(
+            !board.has_widgets(),
+            "require_sandbox=true must clear stale Home widget rows"
+        );
+        let inv_blocked = loader.inventory();
+        assert_eq!(
+            inv_blocked
+                .plugins
+                .iter()
+                .find(|p| p.name == "hw-card")
+                .unwrap()
+                .state,
+            PluginRunState::Blocked
+        );
+
+        // Toggle back require_sandbox = false -> widget recovers cleanly.
+        loader.set_policy(true, false);
+        let deadline3 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline3 && !board.has_widgets() {
+            if let Ok(u) = up_rx.recv_timeout(Duration::from_millis(50)) {
+                board.apply(u);
+            }
+        }
+        assert!(board.has_widgets());
+
+        // Disabling package live clears its widget rows cleanly.
+        loader.set_package_enabled("hw-card".into(), false, 1);
+        let deadline4 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline4 && board.has_widgets() {
+            if let Ok(u) = up_rx.recv_timeout(Duration::from_millis(50)) {
+                board.apply(u);
+            }
+        }
+        assert!(
+            !board.has_widgets(),
+            "disabling home-widget must clear its rows"
+        );
         loader.shutdown();
     }
 }

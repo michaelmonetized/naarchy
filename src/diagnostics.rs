@@ -893,4 +893,84 @@ mod tests {
         s.cli_on_path = false;
         assert_eq!(summary_line(&evaluate(&s)), "Summary: 1 failed, 1 warnings");
     }
+
+    #[test]
+    fn doctor_reports_home_widget_enabled_sandbox_blocked_and_api1_invalid() {
+        let sandbox = Sandbox::new("naarchy-doctor-hw");
+        let plug_root = sandbox.0.join("plugins");
+        std::fs::create_dir_all(&plug_root).unwrap();
+        std::fs::set_permissions(&plug_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1) Valid api=2 home-widget plugin
+        let ok_dir = plug_root.join("ok-hw");
+        std::fs::create_dir_all(ok_dir.join("bin")).unwrap();
+        std::fs::set_permissions(&ok_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(ok_dir.join("bin"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::write(
+            ok_dir.join("plugin.toml"),
+            "name = \"ok-hw\"\nversion = \"0.1.0\"\napi = 2\nslot = \"home-widget\"\nexec = \"bin/run\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            ok_dir.join("plugin.toml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::fs::write(ok_dir.join("bin/run"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(
+            ok_dir.join("bin/run"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        // 2) Invalid api=1 home-widget plugin
+        let bad_dir = plug_root.join("bad-hw");
+        std::fs::create_dir_all(bad_dir.join("bin")).unwrap();
+        std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(bad_dir.join("bin"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::write(
+            bad_dir.join("plugin.toml"),
+            "name = \"bad-hw\"\nversion = \"0.1.0\"\napi = 1\nslot = \"home-widget\"\nexec = \"bin/run\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            bad_dir.join("plugin.toml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        std::fs::write(bad_dir.join("bin/run"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(
+            bad_dir.join("bin/run"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        let inspected = inspect_plugins(&plug_root).unwrap();
+        let mut snap = base_snapshot();
+        snap.plugins = inspected;
+        let checks = evaluate(&snap);
+        let summary = checks.iter().find(|c| c.label == "Plugins").unwrap();
+        assert_eq!(summary.status, Status::Warn);
+        assert_eq!(
+            summary.detail.as_deref(),
+            Some("1 enabled, 0 disabled, 1 invalid")
+        );
+        assert!(checks.iter().any(|c| c.label == "Plugin bad-hw"
+            && c.detail.as_deref().is_some_and(|d| d.contains("api = 2"))));
+
+        // Under require_sandbox = true, ok-hw (sandbox = none) is sandbox-blocked.
+        snap.config_state = ConfigState::Valid {
+            plugins_enabled: true,
+            require_sandbox: true,
+            notifications_enabled: false,
+        };
+        let req_checks = evaluate(&snap);
+        let req_summary = req_checks.iter().find(|c| c.label == "Plugins").unwrap();
+        assert_eq!(
+            req_summary.detail.as_deref(),
+            Some("0 enabled, 0 disabled, 1 sandbox-blocked, 1 invalid")
+        );
+    }
 }

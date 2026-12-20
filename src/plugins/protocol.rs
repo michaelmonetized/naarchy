@@ -8,6 +8,7 @@
 //!
 //! Plugin → host (stdout), one object per line:
 //!
+//! For `slot = "live-activity"` (`api = 1` or `2`):
 //! ```json
 //! {"type":"activity","id":"run-1","icon":"","title":"naarchy","detail":"running","started_at":1790000000,"priority":40}
 //! {"type":"activity","id":"pr-12","title":"CI failed","detail":"naarchy #12","action":{"kind":"url","url":"https://github.com/..."}}
@@ -17,10 +18,18 @@
 //! {"type":"log","level":"warn","message":"token expired"}
 //! ```
 //!
-//! `activity` inserts or replaces one live activity by `id`. Naarchy renders
-//! the elapsed time from `started_at` itself, so a plugin only writes when
-//! something changes. Lines over 16 KiB, unknown types, and malformed JSON
-//! are dropped; text is sanitized and trimmed to what fits on the island.
+//! For `slot = "home-widget"` (`api = 2` only):
+//! ```json
+//! {"type":"widget","id":"sys","title":"System","priority":40,"rows":[{"key":"CPU","value":"18%"},{"key":"Deploy","value":"green","action":{"kind":"url","url":"https://example.com"}}]}
+//! {"type":"clear"}
+//! {"type":"log","level":"info","message":"refreshed"}
+//! ```
+//!
+//! `activity` inserts or replaces one live activity by `id`. `widget` replaces
+//! the plugin's compact Home card (up to 8 bounded plain-text key/value rows).
+//! Naarchy renders the elapsed time from `started_at` itself, so a plugin only
+//! writes when something changes. Lines over 16 KiB, unknown types, cross-slot
+//! messages, and malformed JSON are dropped; text is sanitized and trimmed.
 
 use super::manifest;
 use serde::{Deserialize, Serialize};
@@ -30,13 +39,19 @@ pub const MAX_LINE_BYTES: usize = 16 * 1024;
 /// Activities beyond this per plugin are ignored, so one plugin cannot
 /// grow the host's memory or crowd out everything else.
 pub const MAX_ACTIVITIES_PER_PLUGIN: usize = 8;
+/// Hard cap on key/value rows emitted by one `slot = "home-widget"` plugin.
+pub const MAX_WIDGET_ROWS: usize = 8;
 pub const MAX_ID_BYTES: usize = 128;
 pub const MAX_INVOKE_TOKEN_BYTES: usize = 128;
 pub const MAX_ACTION_URL_BYTES: usize = 2048;
 pub const MAX_STATUS_LOG_CHARS: usize = 160;
+pub const MAX_WIDGET_KEY: usize = 32;
+pub const MAX_WIDGET_VALUE: usize = 96;
 const MAX_ICON: usize = 4;
 const MAX_TITLE: usize = 48;
 const MAX_DETAIL: usize = 96;
+const MAX_TAG_STRIP_PASSES: usize = 8;
+pub const DEFAULT_WIDGET_ID: &str = "widget";
 
 #[derive(Debug, Serialize)]
 pub struct Hello<'a> {
@@ -93,6 +108,28 @@ enum WireAction {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireWidgetRow {
+    key: String,
+    value: String,
+    #[serde(default)]
+    action: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireWidget {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    icon: String,
+    title: String,
+    #[serde(default)]
+    priority: Option<u8>,
+    rows: Vec<WireWidgetRow>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Wire {
     Activity {
@@ -109,6 +146,7 @@ enum Wire {
         #[serde(default)]
         action: Option<serde_json::Value>,
     },
+    Widget(WireWidget),
     Clear {
         #[serde(default)]
         id: Option<String>,
@@ -134,9 +172,30 @@ pub struct Activity {
     pub action: Option<Action>,
 }
 
+/// One bounded plain-text key/value row inside a `slot = "home-widget"` card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeWidgetRow {
+    pub key: String,
+    pub value: String,
+    /// Optional validated API 2 click action (`url` or `invoke`).
+    pub action: Option<Action>,
+}
+
+/// One compact Home widget card emitted by a `slot = "home-widget"` (`api = 2`) plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeWidget {
+    pub id: String,
+    pub icon: String,
+    pub title: String,
+    /// 0-100, default 40. Higher priority sorts earlier on Home.
+    pub priority: u8,
+    pub rows: Vec<HomeWidgetRow>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     Upsert(Activity),
+    UpsertWidget(HomeWidget),
     Clear(Option<String>),
     Log { level: log::Level, message: String },
 }
@@ -251,6 +310,162 @@ fn truncate_chars(clean: &str, max_chars: usize) -> String {
 fn clip(s: &str, max_chars: usize) -> String {
     let stripped = strip_ansi_and_controls(s);
     truncate_chars(stripped.trim(), max_chars)
+}
+
+/// Strip well-formed HTML/Pango tags (`<tag ...>`, `</tag>`, `<b/attr=...>`),
+/// comments (`<!-- ... -->`), and processing instructions (`<? ... ?>`) in one
+/// strict O(n) pass.
+///
+/// Tracks single/double quotes inside attributes so `>` inside a quoted value
+/// does not terminate the tag early, while aborting unquoted scans on nested
+/// `<` so every byte is visited at most 3 times (unquoted + at most one
+/// unclosed `'` + at most one unclosed `"`). Non-tag literals such as `< 5ms`,
+/// `<3`, `x <= 10`, and unclosed malformed tags stay literal and are rendered
+/// safely with GTK4 `use_markup = false`. HTML entities are never decoded.
+fn strip_markup_tags_once(s: &str) -> (String, bool) {
+    let bytes = s.as_bytes();
+    let Some(last_gt) = bytes.iter().rposition(|&b| b == b'>') else {
+        return (s.to_string(), false);
+    };
+
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut emit_from = 0usize;
+    let mut removed = false;
+    let mut no_comment_end = false;
+    let mut no_pi_end = false;
+
+    while i <= last_gt {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+
+        // HTML comment: <!-- ... -->
+        if !no_comment_end && bytes[i..].starts_with(b"<!--") {
+            if let Some(rel) = s[i + 4..].find("-->") {
+                out.push_str(&s[emit_from..i]);
+                i = i + 4 + rel + 3;
+                emit_from = i;
+                removed = true;
+                continue;
+            }
+            no_comment_end = true;
+            i += 1;
+            continue;
+        }
+
+        // XML/Pango processing instruction: <? ... ?>
+        if !no_pi_end && bytes[i..].starts_with(b"<?") {
+            if let Some(rel) = s[i + 2..].find("?>") {
+                out.push_str(&s[emit_from..i]);
+                i = i + 2 + rel + 2;
+                emit_from = i;
+                removed = true;
+                continue;
+            }
+            no_pi_end = true;
+            i += 1;
+            continue;
+        }
+
+        // Tag: </?[A-Za-z][A-Za-z0-9:_-]*([\s/][^<>]*)?>
+        let mut j = i + 1;
+        if j <= last_gt && bytes[j] == b'/' {
+            j += 1;
+        }
+        if j <= last_gt && bytes[j].is_ascii_alphabetic() {
+            j += 1;
+            while j <= last_gt
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b':' | b'_' | b'-'))
+            {
+                j += 1;
+            }
+            if j <= last_gt && bytes[j] == b'>' {
+                out.push_str(&s[emit_from..i]);
+                i = j + 1;
+                emit_from = i;
+                removed = true;
+                continue;
+            }
+            if j <= last_gt && (bytes[j].is_ascii_whitespace() || bytes[j] == b'/') {
+                let mut k = j + 1;
+                let mut quote: Option<u8> = None;
+                let mut closed_at = None;
+                while k <= last_gt {
+                    let b = bytes[k];
+                    match quote {
+                        Some(q) if b == q => quote = None,
+                        Some(_) => {}
+                        None if b == b'"' || b == b'\'' => quote = Some(b),
+                        None if b == b'>' => {
+                            closed_at = Some(k);
+                            break;
+                        }
+                        None if b == b'<' => break,
+                        None => {}
+                    }
+                    k += 1;
+                }
+                if let Some(end) = closed_at {
+                    out.push_str(&s[emit_from..i]);
+                    i = end + 1;
+                    emit_from = i;
+                    removed = true;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if !removed {
+        return (s.to_string(), false);
+    }
+    out.push_str(&s[emit_from..]);
+    (out, true)
+}
+
+/// Iteratively strip markup tags up to [`MAX_TAG_STRIP_PASSES`].
+/// Returns `None` (fail closed) if matched tags still remain after the pass cap
+/// (defeating deeply nested `<sc<script>ript>` smuggling without quadratic CPU).
+pub(crate) fn strip_markup_tags_bounded(s: &str) -> Option<String> {
+    let mut cur = s.to_string();
+    for _ in 0..MAX_TAG_STRIP_PASSES {
+        let (next, removed) = strip_markup_tags_once(&cur);
+        if !removed {
+            return Some(next);
+        }
+        cur = next;
+    }
+    let (_, still_has_tags) = strip_markup_tags_once(&cur);
+    if still_has_tags {
+        None
+    } else {
+        Some(cur)
+    }
+}
+
+/// Sanitize plain text for `slot = "home-widget"` fields: strip ANSI/OSC/C1-CSI,
+/// bidi/zero-width/control chars, strip bounded HTML/Pango tags (failing closed
+/// if adversarial nesting exceeds [`MAX_TAG_STRIP_PASSES`]), collapse whitespace,
+/// and truncate safely on char boundaries.
+pub(crate) fn sanitize_widget_text(s: &str, max_chars: usize) -> Option<String> {
+    let pre = strip_ansi_and_controls(s);
+    let untagged = strip_markup_tags_bounded(&pre)?;
+    Some(sanitize_status_line(&untagged, max_chars))
+}
+
+/// Extract a compact host[:port] display label from a validated HTTP(S) action URL
+/// for transparent plain-text tooltips and screen-reader descriptions.
+pub fn url_display_host(url: &str) -> Option<String> {
+    let valid = validate_action_url(url).ok()?;
+    let rest = valid
+        .strip_prefix("https://")
+        .or_else(|| valid.strip_prefix("http://"))?;
+    let split_at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..split_at];
+    (!authority.is_empty()).then(|| truncate_chars(authority, 64))
 }
 
 /// Sanitize a UI status/log/metadata string: strip ANSI/OSC/C1-CSI escapes,
@@ -432,9 +647,13 @@ fn parse_action_value(value: serde_json::Value) -> Option<Action> {
     }
 }
 
-/// Decode one stdout line for a specific negotiated plugin API version.
-/// `None` means the line is ignored. Under `api = 1`, `action` payloads are ignored.
-pub fn parse_line_for_api(line: &str, api: u32) -> Option<Message> {
+/// Decode one stdout line for a specific negotiated plugin API version and slot.
+/// `None` means the line is ignored.
+/// - `slot = "live-activity"` accepts `activity`, `clear`, and `log` (ignores `widget`).
+///   Under `api = 1`, `action` payloads are ignored.
+/// - `slot = "home-widget"` (`api = 2` only) accepts `widget`, `clear`, and `log`
+///   (ignores `activity`).
+pub fn parse_line_for(line: &str, api: u32, slot: manifest::Slot) -> Option<Message> {
     if line.len() > MAX_LINE_BYTES || line.trim().is_empty() {
         return None;
     }
@@ -448,6 +667,9 @@ pub fn parse_line_for_api(line: &str, api: u32) -> Option<Message> {
             priority,
             action,
         } => {
+            if slot != manifest::Slot::LiveActivity {
+                return None;
+            }
             if !valid_id(&id) {
                 return None;
             }
@@ -470,6 +692,42 @@ pub fn parse_line_for_api(line: &str, api: u32) -> Option<Message> {
                 action,
             }))
         }
+        Wire::Widget(widget) => {
+            if slot != manifest::Slot::HomeWidget || api < manifest::API_V2 {
+                return None;
+            }
+            // Enforce row count bounds BEFORE sanitizing any strings.
+            if widget.rows.is_empty() || widget.rows.len() > MAX_WIDGET_ROWS {
+                return None;
+            }
+            let id = match widget.id {
+                Some(raw) if valid_id(&raw) => raw,
+                Some(_) => return None,
+                None => DEFAULT_WIDGET_ID.to_string(),
+            };
+            let title = sanitize_widget_text(&widget.title, MAX_TITLE)?;
+            if title.is_empty() {
+                return None;
+            }
+            let icon = sanitize_widget_text(&widget.icon, MAX_ICON)?;
+            let mut rows = Vec::with_capacity(widget.rows.len());
+            for raw_row in widget.rows {
+                let key = sanitize_widget_text(&raw_row.key, MAX_WIDGET_KEY)?;
+                let value = sanitize_widget_text(&raw_row.value, MAX_WIDGET_VALUE)?;
+                if key.is_empty() || value.is_empty() {
+                    return None;
+                }
+                let action = raw_row.action.and_then(parse_action_value);
+                rows.push(HomeWidgetRow { key, value, action });
+            }
+            Some(Message::UpsertWidget(HomeWidget {
+                id,
+                icon,
+                title,
+                priority: widget.priority.unwrap_or(40).min(100),
+                rows,
+            }))
+        }
         Wire::Clear { id } => {
             let id = match id {
                 Some(raw) if valid_id(&raw) => Some(raw),
@@ -488,6 +746,13 @@ pub fn parse_line_for_api(line: &str, api: u32) -> Option<Message> {
             message: clip(&message, 512),
         }),
     }
+}
+
+/// Decode one stdout line for a live-activity plugin at `api`.
+/// `None` means the line is ignored. Under `api = 1`, `action` payloads are ignored.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_line_for_api(line: &str, api: u32) -> Option<Message> {
+    parse_line_for(line, api, manifest::Slot::LiveActivity)
 }
 
 /// Decode one stdout line using the highest supported API revision.
@@ -798,5 +1063,225 @@ mod tests {
         assert_eq!(elapsed_label(0, 3600 + 4 * 60), "1h04m");
         assert_eq!(elapsed_label(0, 3 * 86_400 + 5), "3d");
         assert_eq!(elapsed_label(500, 100), "0s");
+    }
+
+    #[test]
+    fn home_widget_protocol_validates_bounds_markup_slot_isolation_and_actions() {
+        use manifest::Slot;
+
+        // Valid API 2 home-widget payload with defaults, priority clamp, and mixed actions.
+        let valid_line = r#"{"type":"widget","title":"System","priority":250,"rows":[{"key":"CPU","value":"18%"},{"key":"Deploy","value":"green","action":{"kind":"url","url":"https://github.com/michaelmonetized/naarchy"}},{"key":"Sync","value":"idle","action":{"kind":"invoke","token":"sync-now"}},{"key":"BadAct","value":"ok","action":{"kind":"exec","cmd":"sh"}}]}"#;
+        let Some(Message::UpsertWidget(w)) =
+            parse_line_for(valid_line, manifest::API_V2, Slot::HomeWidget)
+        else {
+            panic!("expected valid home widget");
+        };
+        assert_eq!(w.id, DEFAULT_WIDGET_ID);
+        assert_eq!(w.title, "System");
+        assert_eq!(w.priority, 100);
+        assert_eq!(w.rows.len(), 4);
+        assert_eq!(w.rows[0].action, None);
+        assert_eq!(
+            w.rows[1].action,
+            Some(Action::Url(
+                "https://github.com/michaelmonetized/naarchy".into()
+            ))
+        );
+        assert_eq!(
+            w.rows[2].action,
+            Some(Action::Invoke {
+                token: "sync-now".into()
+            })
+        );
+        // Invalid row action degrades safely to None without dropping valid row.
+        assert_eq!(w.rows[3].action, None);
+
+        // Slot isolation: live-activity ignores widget; home-widget ignores activity; api = 1 rejects widget.
+        assert_eq!(
+            parse_line_for(valid_line, manifest::API_V2, Slot::LiveActivity),
+            None
+        );
+        assert_eq!(
+            parse_line_for(valid_line, manifest::API_V1, Slot::HomeWidget),
+            None
+        );
+        assert_eq!(
+            parse_line_for(
+                r#"{"type":"activity","id":"a","title":"nope"}"#,
+                manifest::API_V2,
+                Slot::HomeWidget
+            ),
+            None
+        );
+
+        // Clear (with/without id) and Log remain accepted under home-widget.
+        assert_eq!(
+            parse_line_for(r#"{"type":"clear"}"#, manifest::API_V2, Slot::HomeWidget),
+            Some(Message::Clear(None))
+        );
+        assert_eq!(
+            parse_line_for(
+                r#"{"type":"clear","id":"sys"}"#,
+                manifest::API_V2,
+                Slot::HomeWidget
+            ),
+            Some(Message::Clear(Some("sys".into())))
+        );
+        assert!(matches!(
+            parse_line_for(
+                r#"{"type":"log","level":"warn","message":"retrying"}"#,
+                manifest::API_V2,
+                Slot::HomeWidget
+            ),
+            Some(Message::Log {
+                level: log::Level::Warn,
+                ..
+            })
+        ));
+
+        // Explicit valid id preserved; explicit invalid id fails closed (no silent fallback).
+        let Some(Message::UpsertWidget(with_id)) = parse_line_for(
+            r#"{"type":"widget","id":"sys-1","icon":"abcdefgh","title":"Sys","rows":[{"key":"k","value":"v"}]}"#,
+            manifest::API_V2,
+            Slot::HomeWidget,
+        ) else {
+            panic!("expected widget with custom id");
+        };
+        assert_eq!(with_id.id, "sys-1");
+        assert_eq!(with_id.icon.chars().count(), MAX_ICON);
+        assert_eq!(with_id.priority, 40);
+        for bad_id in ["", "   ", "bad\nid", "bad\u{202e}id"] {
+            let line = serde_json::json!({
+                "type": "widget",
+                "id": bad_id,
+                "title": "Sys",
+                "rows": [{"key": "k", "value": "v"}]
+            })
+            .to_string();
+            assert_eq!(
+                parse_line_for(&line, manifest::API_V2, Slot::HomeWidget),
+                None,
+                "must fail closed for explicit invalid id {bad_id:?}"
+            );
+        }
+
+        // Row bounds: 0 rows and > MAX_WIDGET_ROWS fail closed; exact MAX_WIDGET_ROWS passes.
+        assert_eq!(
+            parse_line_for(
+                r#"{"type":"widget","title":"Empty","rows":[]}"#,
+                manifest::API_V2,
+                Slot::HomeWidget
+            ),
+            None
+        );
+        let rows_exact: Vec<_> = (0..MAX_WIDGET_ROWS)
+            .map(|i| serde_json::json!({"key": format!("k{i}"), "value": format!("v{i}")}))
+            .collect();
+        let line_exact =
+            serde_json::json!({"type": "widget", "title": "Exact", "rows": rows_exact}).to_string();
+        assert!(parse_line_for(&line_exact, manifest::API_V2, Slot::HomeWidget).is_some());
+
+        let rows_over: Vec<_> = (0..=MAX_WIDGET_ROWS)
+            .map(|i| serde_json::json!({"key": format!("k{i}"), "value": format!("v{i}")}))
+            .collect();
+        let line_over =
+            serde_json::json!({"type": "widget", "title": "Over", "rows": rows_over}).to_string();
+        assert_eq!(
+            parse_line_for(&line_over, manifest::API_V2, Slot::HomeWidget),
+            None
+        );
+
+        // Unknown fields on widget or rows (css/markup/html/color) fail closed via deny_unknown_fields.
+        for bad_extra in [
+            r#"{"type":"widget","title":"Sys","css":"*{color:red}","rows":[{"key":"k","value":"v"}]}"#,
+            r#"{"type":"widget","title":"Sys","markup":true,"rows":[{"key":"k","value":"v"}]}"#,
+            r#"{"type":"widget","title":"Sys","rows":[{"key":"k","value":"v","html":"<b>1</b>"}]}"#,
+            r##"{"type":"widget","title":"Sys","rows":[{"key":"k","value":"v","color":"#ff0000"}]}"##,
+        ] {
+            assert_eq!(
+                parse_line_for(bad_extra, manifest::API_V2, Slot::HomeWidget),
+                None,
+                "must reject unknown field: {bad_extra}"
+            );
+        }
+
+        // Line > MAX_LINE_BYTES fails closed.
+        let huge = format!(
+            r#"{{"type":"widget","title":"Sys","rows":[{{"key":"k","value":"{}"}}]}}"#,
+            "x".repeat(MAX_LINE_BYTES)
+        );
+        assert_eq!(
+            parse_line_for(&huge, manifest::API_V2, Slot::HomeWidget),
+            None
+        );
+    }
+
+    #[test]
+    fn home_widget_markup_and_control_sanitization_and_utf8_bounds() {
+        use manifest::Slot;
+
+        // Pango/HTML tags (including quoted `>`, slash-attrs, comments, PIs, nested tags) are stripped,
+        // ANSI/bidi/controls are stripped, entities stay literal, and safe non-tag `<` literals survive.
+        let payload = serde_json::json!({
+            "type": "widget",
+            "title": "\x1b[31m<b>System</b>\x1b[0m <!--hidden--> <?xml x?>",
+            "rows": [
+                {"key": "<span title=\"a > b\" foreground='red'>CPU</span>", "value": "<b/style=\"color:red\">18%</b> &lt;ok&gt;"},
+                {"key": "Latency", "value": "< 5ms · x <= 10 · <3"},
+                {"key": "Nested", "value": "<sc<script>ript>safe</script>"},
+                {"key": "Unclosed", "value": "<span color='red' stays literal\u{202E}"},
+                {"key": "é".repeat(50), "value": "🚀".repeat(120)}
+            ]
+        })
+        .to_string();
+        let Some(Message::UpsertWidget(w)) =
+            parse_line_for(&payload, manifest::API_V2, Slot::HomeWidget)
+        else {
+            panic!("expected sanitized widget");
+        };
+        assert_eq!(w.title, "System");
+        assert_eq!(w.rows[0].key, "CPU");
+        assert_eq!(w.rows[0].value, "18% &lt;ok&gt;");
+        assert_eq!(w.rows[1].value, "< 5ms · x <= 10 · <3");
+        assert_eq!(w.rows[2].value, "safe");
+        assert_eq!(w.rows[3].value, "<span color='red' stays literal");
+        assert_eq!(w.rows[4].key.chars().count(), MAX_WIDGET_KEY);
+        assert!(w.rows[4].key.ends_with('…'));
+        assert_eq!(w.rows[4].value.chars().count(), MAX_WIDGET_VALUE);
+        assert!(w.rows[4].value.ends_with('…'));
+
+        // Markup-only title/key/value becomes empty and fails closed.
+        for empty_case in [
+            r#"{"type":"widget","title":"<b>  </b>","rows":[{"key":"k","value":"v"}]}"#,
+            r#"{"type":"widget","title":"Ok","rows":[{"key":"<i></i>","value":"v"}]}"#,
+            r#"{"type":"widget","title":"Ok","rows":[{"key":"k","value":"<img src=x onerror=alert(1)>"}]}"#,
+        ] {
+            assert_eq!(
+                parse_line_for(empty_case, manifest::API_V2, Slot::HomeWidget),
+                None,
+                "must reject markup-only empty field: {empty_case}"
+            );
+        }
+
+        // Adversarial deeply nested tags (> MAX_TAG_STRIP_PASSES) fail closed in bounded time.
+        let deep_nest = format!("{}x{}", "<a".repeat(20), ">".repeat(20));
+        assert_eq!(strip_markup_tags_bounded(&deep_nest), None);
+        // Repeated unclosed quotes (no `>`) finish instantly and stay literal.
+        let unclosed_quotes = "<a \"".repeat(2000);
+        assert_eq!(
+            strip_markup_tags_bounded(&unclosed_quotes).as_deref(),
+            Some(unclosed_quotes.as_str())
+        );
+
+        // URL display host helper extracts host[:port] cleanly.
+        assert_eq!(
+            url_display_host("https://github.com/michaelmonetized/naarchy").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(
+            url_display_host("http://127.0.0.1:3773/thread/1").as_deref(),
+            Some("127.0.0.1:3773")
+        );
+        assert_eq!(url_display_host("file:///etc/passwd"), None);
     }
 }

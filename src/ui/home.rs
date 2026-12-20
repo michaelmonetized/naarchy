@@ -26,9 +26,16 @@ pub struct HomePage {
     root: gtk4::Box,
     notices: super::notices::ListSection,
     grid: gtk4::Grid,
+    plugin_widgets: super::plugins_view::HomeWidgetsSection,
     slots: Vec<Slot>,
     empty: gtk4::Box,
     active: RefCell<Vec<WidgetKind>>,
+}
+
+/// Pure visibility rule for the Home empty-state placeholder: show it ONLY when
+/// both built-in Home widgets and plugin `home-widget` cards are empty.
+pub(crate) fn home_empty_visible(builtin_empty: bool, plugin_widgets_empty: bool) -> bool {
+    builtin_empty && plugin_widgets_empty
 }
 
 impl HomePage {
@@ -64,6 +71,8 @@ impl HomePage {
         grid.set_hexpand(true);
         grid.set_vexpand(true);
         root.append(&grid);
+        let plugin_widgets = super::plugins_view::HomeWidgetsSection::build(shared);
+        root.append(plugin_widgets.root());
         let empty = super::empty_state(super::g::GRID, "A space that's yours", "Choose Customize to add a timer, your music or a clock. Keep the things you use close.");
         root.append(&empty);
 
@@ -154,17 +163,31 @@ impl HomePage {
             root,
             notices,
             grid,
+            plugin_widgets,
             slots,
             empty,
             active: RefCell::new(Vec::new()),
         };
         p.apply_store();
         p.notices.reload(shared);
+        p.plugins_reload(shared);
         p
     }
 
     pub fn notices_reload(&self, shared: &Rc<Shared>) {
         self.notices.reload(shared);
+    }
+
+    pub fn plugins_reload(&self, shared: &Rc<Shared>) {
+        self.plugin_widgets.reload(shared);
+        self.sync_empty();
+    }
+
+    fn sync_empty(&self) {
+        let builtin_empty = self.active.borrow().is_empty();
+        let plugin_empty = !self.plugin_widgets.has_widgets();
+        self.empty
+            .set_visible(home_empty_visible(builtin_empty, plugin_empty));
     }
 
     /// Reorder + show children to match the current widget store.
@@ -183,12 +206,13 @@ impl HomePage {
                 .collect()
         })
         .unwrap_or_default();
-        self.empty.set_visible(kinds.is_empty());
         self.grid.set_visible(!kinds.is_empty());
         if *self.active.borrow() == kinds {
+            self.sync_empty();
             return;
         }
         *self.active.borrow_mut() = kinds.clone();
+        self.sync_empty();
         while let Some(c) = self.grid.first_child() {
             self.grid.remove(&c);
         }
@@ -249,4 +273,17 @@ fn fmt_clock(now: u64, fmt: &str) -> String {
 pub fn drag_content(kind: WidgetKind) -> gdk::ContentProvider {
     let bytes = glib::Bytes::from(kind.name().as_bytes());
     gdk::ContentProvider::for_bytes(WIDGET_MIME, &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::home_empty_visible;
+
+    #[test]
+    fn home_empty_state_shows_only_when_both_builtin_and_plugin_widgets_are_empty() {
+        assert!(home_empty_visible(true, true));
+        assert!(!home_empty_visible(true, false));
+        assert!(!home_empty_visible(false, true));
+        assert!(!home_empty_visible(false, false));
+    }
 }

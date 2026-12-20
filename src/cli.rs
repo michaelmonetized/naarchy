@@ -11,9 +11,10 @@ USAGE:
   naarchy run                     launch (foreground)
   naarchy toggle                  expand/collapse
   naarchy expand | collapse
-  naarchy tab <home|inbox|clipboard|widgets|calendar>
+  naarchy tab <home|inbox|clipboard|widgets|calendar|plugins>
                                   aliases: start=home, shelf|files|drops=inbox,
-                                  clip=clipboard, drawer|grid=widgets, cal=calendar
+                                  clip=clipboard, drawer|grid=widgets, cal=calendar,
+                                  plugin|activities|activity=plugins
   naarchy hud <volume|brightness|mic|battery|caps|custom> [value|+N|-N]
                                   [--icon GLYPH] [--label TEXT]
   naarchy notify SUMMARY [BODY]   banner (does not need notifd)
@@ -95,11 +96,12 @@ fn verb_from_args(verb: &str, rest: &[String]) -> Result<Verb, String> {
         "collapse" => Ok(Verb::Collapse),
         "tab" => {
             let name = rest.first().ok_or_else(|| {
-                "tab requires a name: home, inbox, clipboard, widgets, or calendar".to_string()
+                "tab requires a name: home, inbox, clipboard, widgets, calendar, or plugins"
+                    .to_string()
             })?;
             if crate::ui::Tab::from_cli(name).is_none() {
                 return Err(format!(
-                    "unknown tab '{name}'; expected one of: home, inbox, clipboard, widgets, calendar"
+                    "unknown tab '{name}'; expected one of: home, inbox, clipboard, widgets, calendar, plugins"
                 ));
             }
             Ok(Verb::Tab(name.clone()))
@@ -583,6 +585,8 @@ mod tests {
         assert!(verb_from_args("tab", &["media".into()]).is_err());
         assert!(verb_from_args("tab", &["nosuch".into()]).is_err());
         assert!(verb_from_args("tab", &["inbox".into()]).is_ok());
+        assert!(verb_from_args("tab", &["plugins".into()]).is_ok());
+        assert!(verb_from_args("tab", &["activities".into()]).is_ok());
     }
 
     #[test]

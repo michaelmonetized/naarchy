@@ -18,7 +18,7 @@ and wire examples (`api = 1` and `api = 2`), see [Plugins](PLUGINS.md) and the
 | CLI & diagnostics (`naarchy plugin`, `naarchy doctor`) | **Shipped** | Staged atomic-swap install/reinstall, `.disabled` preservation, `remove` stop-before-data-delete, control-char/ANSI/bidi sanitization, root permission checks, sandbox runtime & policy diagnostics |
 | Opt-in process sandboxing (`bubblewrap`) | **Shipped** | Fail-closed `sandbox = "strict"` + `permissions = ["network"]` + `plugins.require_sandbox`, namespace/mount/FD/env isolation via `bwrap` |
 | Bundled `t3-live` example | **Shipped** | Stdlib Python `api = 2` plugin (`sandbox = "none"`) with read-only `cycle`/`refresh`/`dismiss` click actions in the repository / source archive (`contrib/plugins/t3-live`) |
-| Home widget slot & full activity list view (`api = 2`) | **Planned** | Dedicated Home card and multi-activity drawer beyond the single island headline |
+| Home widget slot & full activity list view (`api = 2`) | **Shipped** | `slot = "home-widget"` native GTK4 key/value cards on Home (<= 8 bounded plain-text rows, `use_markup = false`, no plugin CSS, optional API 2 actions) + island `+N` / `Plugins` multi-activity drawer sharing `cmp_activity_priority` |
 | Landlock filesystem-only / defense-in-depth tier | **Planned** | Optional kernel Landlock rulesets layered inside `bwrap` or as a separate non-strict filesystem tier |
 | Pinned Git-URL installs (`naarchy plugin install <url>`) | **Planned** | Commit-pinned, SHA-256 verified fetches with pre-checksum Git RCE hardening |
 | Optional D-Bus plugin surface | **Planned** | Alternative transport for long-running desktop services |
@@ -318,12 +318,57 @@ API 2 activities gain an optional structured `action` field:
   on the black capsule and a plain-text accessible description; hovering the action
   button keeps the pill open even when `behavior.hover_open = true`.
 
-### 4.2 Home Widget Slot & Activity Drawer (**Planned**)
+### 4.2 Home Widget Slot & Activity Drawer (**Shipped**)
 
-- `slot = "home-widget"` allows a plugin to emit compact read-only key/value rows
-  rendered with Naarchy's native GTK widgets inside Home (never raw markup or CSS).
-- Clicking `+N` on the island or opening the Plugins view lists all active items
-  across all running plugins, sorted by the same deterministic priority rules.
+- **`slot = "home-widget"` (`api = 2` only):** allows a plugin package to publish
+  one compact native card on Home carrying up to **8** bounded key/value rows:
+
+  ```json
+  {"type":"widget","id":"sys","title":"System","priority":40,"rows":[{"key":"CPU","value":"18%"},{"key":"Deploy","value":"green","action":{"kind":"url","url":"https://example.com"}}]}
+  {"type":"clear"}
+  ```
+
+  - `slot = "home-widget"` requires `api = 2` (rejected at `manifest::parse`
+    under `api = 1`), enforces strict slot isolation (`home-widget` ignores
+    `activity` messages; `live-activity` ignores `widget` messages), and applies
+    `#[serde(deny_unknown_fields)]` on both the `widget` payload and each row
+    (rejecting any `css`, `markup`, `html`, or `color` keys fail-closed).
+  - Row counts (`1..=8`), `id` (optional, defaults to `"widget"`, explicit
+    invalid `id` fails closed), `title` (`<= 48` chars), `icon` (`<= 4` chars),
+    `key` (`<= 32` chars), and `value` (`<= 96` chars) are bounded and sanitized
+    (stripping ANSI/OSC/C1-CSI escapes, bidi/zero-width/control characters, and
+    bounded HTML/Pango tags while preserving safe non-tag literals like
+    `"< 5ms"` and rejecting deeply nested tag-smuggling payloads fail-closed).
+  - **Native GTK4 rendering invariant:** Home widget cards and rows render
+    exclusively through Naarchy's native GTK4 widgets (`gtk4::Label` with
+    explicit `use_markup = false`, native containers, and theme tokens) — never
+    raw Pango markup, HTML, or plugin CSS. Cards always display host-validated
+    plugin attribution (`manifest.name`), sort deterministically by
+    `(priority DESC, plugin ASC)`, and omit the entire section cleanly when no
+    cards are active (zero empty chrome).
+  - **Optional API 2 row actions & sandbox parity:** rows may attach an optional
+    validated `api = 2` `url` or `invoke` action sharing the exact same
+    `xdg-open` allowlist, rate limiters, active-`Board` membership verification,
+    and `O_NONBLOCK` stdin delivery as live activities. Under `sandbox = "strict"`
+    without `permissions = ["network"]`, `Action::Url` degrades to `None` on
+    both slots to prevent click-mediated exfiltration while keeping `invoke`
+    functional. `sandbox = "strict"`, `plugins.require_sandbox = true`,
+    generation fencing, and lifecycle cleanup on stop/disable/crash/reload
+    clear Home widget rows immediately (zero stale rows).
+- **Multi-activity drawer view (`+N` overflow & `Plugins` tab):**
+  - Clicking `+N` on the island pill (or opening the `Plugins` tab / running
+    `naarchy tab plugins`) opens the **Live activities** drawer view listing
+    **all active plugin items across all running plugins**, sorted by the exact
+    same shared pure comparator (`cmp_activity_priority`: `priority DESC`,
+    `started_at ASC`, `plugin ASC`, `id ASC`) used by the island headline.
+  - Every row displays plugin source attribution, cached sandbox badge
+    (`Sandbox: strict`, `Sandbox: strict (network)`, or `Unsandboxed`),
+    plain-text `"Urgent"` badge when `priority >= 50`, live 1 Hz elapsed time
+    updated in-place without dropping keyboard focus, and clickable `api = 2`
+    `url`/`invoke` actions with transparent destination-host tooltips.
+  - A per-plugin stdout token bucket (64-message burst, 32/s refill; plugin-wide
+    `clear` always passes through) and per-batch UI coalescing prevent noisy
+    plugins from wedging GTK or growing event queues unboundedly.
 
 ### 4.3 Per-Plugin Preferences UI (**Shipped**)
 
@@ -401,8 +446,12 @@ Every shipped and planned plugin surface must uphold these invariants:
      (including a black-surface focus ring on the collapsed pill), focus
      preservation across live status updates, and plain-text accessible labels
      (never relying solely on Nerd Font glyphs or color to convey state).
-   - Planned Home widget cards must uphold the same keyboard and screen-reader
-     invariants.
+   - Shipped Home widget cards (`slot = "home-widget"`) and the multi-activity
+     drawer view (`+N` / `Plugins`) uphold the same keyboard activation, visible
+     WCAG 2.1 AA focus rings across all 9 stock palettes, collision-free focus
+     preservation across live updates, and plain-text WCAG 2.4.4 accessible
+     labels (including destination hosts for URL actions and excluding 1 Hz
+     elapsed tickers).
 
 ---
 
