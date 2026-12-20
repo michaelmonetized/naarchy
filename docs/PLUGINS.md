@@ -5,11 +5,11 @@ running timer or the current track already shows. A plugin is a small program
 in any language. Naarchy starts it, it prints JSON lines, the island shows the
 most important one.
 
-> Status: **API 1 & API 2 click actions + dynamic hot reload + Preferences status UI**.
+> Status: **API 1 & API 2 click actions + opt-in `bubblewrap` sandboxing + dynamic hot reload + Preferences status UI**.
 > One slot, `live-activity`. The `api` field in `plugin.toml` (`1` or `2`) lets
 > Naarchy negotiate capabilities cleanly and refuse plugins written for an
-> incompatible protocol revision. For architecture, supervision invariants, and
-> the remaining sandbox/Home-widget roadmap, see
+> incompatible protocol revision. For architecture, sandbox invariants, and
+> the remaining Home-widget/Landlock roadmap, see
 > [Plugin system design](PLUGIN-SYSTEM-DESIGN.md).
 
 ## Package layout
@@ -22,13 +22,15 @@ most important one.
 
 ```toml
 name = "t3-live"                 # a-z 0-9 - _, max 64, must match the directory
-version = "0.1.0"
+version = "0.2.0"
 description = "Active T3 Code agent runs as island live activities"
 api = 2                          # protocol revision: 1 (read-only) or 2 (click actions)
 exec = "bin/t3-live"             # relative to the package; no shell, no ..
 args = []                        # optional, max 16
 slot = "live-activity"           # currently supported display slot
 restart = "on-failure"           # never | on-failure | always
+sandbox = "none"                 # optional: "none" (default) | "strict" (bubblewrap)
+permissions = []                 # optional (requires sandbox = "strict"): ["network"]
 ```
 
 Unknown manifest keys are errors, so a typo never silently changes behavior.
@@ -119,20 +121,19 @@ longest-running one. `+N` means N more are waiting.
 
 ### Environment
 
-| Variable | Value |
-|---|---|
-| `NAARCHY_API` | `1` or `2` (matching `api` in `plugin.toml`) |
-| `NAARCHY_PLUGIN` | the plugin name |
-| `NAARCHY_PLUGIN_DIR` | the package directory (also the working directory) |
-| `NAARCHY_PLUGIN_DATA` | `~/.local/share/naarchy/plugins/<name>/`, owner-only, for tokens and caches |
-
-The rest of your session environment is inherited.
+| Variable | Unsandboxed (`sandbox = "none"`) | Sandboxed (`sandbox = "strict"`) |
+|---|---|---|
+| `NAARCHY_API` | `1` or `2` (matching `api` in `plugin.toml`) | `1` or `2` |
+| `NAARCHY_PLUGIN` | the plugin name | the plugin name |
+| `NAARCHY_PLUGIN_DIR` | package directory (also `cwd`) | `/plugin` (read-only mount, also `cwd`) |
+| `NAARCHY_PLUGIN_DATA` | `~/.local/share/naarchy/plugins/<name>/` (`0700`) | `/data` (writable mount; also `HOME`) |
+| Other env vars | session environment inherited | cleared (`--clearenv`), allowlist only: `PATH=/usr/bin:/bin`, `HOME=/data`, `TMPDIR=/tmp`, sanitized `LANG`/`TZ` |
 
 ## Trust and safety
 
-Installing a plugin is the trust decision: it runs as you, like any program
-you start. Naarchy's part is to keep that decision honest and the blast radius
-small:
+Installing a plugin is a real trust decision. Naarchy supports both honest
+unsandboxed packages (`sandbox = "none"`, the default) and fail-closed
+`bubblewrap` (`bwrap`) sandboxing (`sandbox = "strict"`):
 
 - The `plugins/` root directory, package directory, intermediate directories,
   manifest, and executable must all be owned by you and not group- or
@@ -141,15 +142,30 @@ small:
   `chmod go-w` if `naarchy doctor` or `naarchy plugin list` reports a
   group-writable file or directory (fixing permissions recovers automatically on
   the next rescan).
-- It is executed directly, never through a shell, with a bounded argument list.
-- Through the plugin protocol itself, it can only publish bounded plain text to
-  one display slot (plus allowlisted `http://`/`https://` URL or `invoke` click
-  actions under `api = 2`) — Naarchy never exposes GTK/internal APIs or raw CSS.
-  Because unsandboxed `api = 1`/`api = 2` plugins run as your user with your
-  inherited session environment, they are **not** OS-sandboxed from local files
-  or `$XDG_RUNTIME_DIR/naarchy.sock`; only install plugins you trust. See
-  [Plugin system design](PLUGIN-SYSTEM-DESIGN.md#3-security-model--planned-sandbox)
-  for the planned fail-closed `bubblewrap` / Landlock sandbox.
+- Every plugin is executed directly, never through a shell, with a bounded
+  argument list.
+- Through the plugin protocol itself, a plugin can only publish bounded plain
+  text to one display slot (plus allowlisted `http://`/`https://` URL or
+  `invoke` click actions under `api = 2`) — Naarchy never exposes GTK/internal
+  APIs or raw CSS.
+- **Opt-in `bubblewrap` sandbox (`sandbox = "strict"`):** runs inside an
+  isolated mount/PID/IPC/UTS/cgroup/network namespace (`--unshare-all`,
+  `--unshare-user --disable-userns` when supported, `--cap-drop ALL`,
+  `--die-with-parent`, `--new-session`, `--clearenv`, FD hygiene via
+  `close_range`), seeing only system runtime libraries, read-only `/plugin`,
+  writable `/data`, and a 64 MiB private `/tmp`. Host `~/.ssh`, `~/.gnupg`,
+  `~/.config/naarchy/`, `clipboard.json`, `shelf.json`, and
+  `$XDG_RUNTIME_DIR/naarchy.sock` are never mounted. Add
+  `permissions = ["network"]` to opt into `--share-net` plus read-only DNS/TLS
+  roots (never `/etc/ssl/private`).
+- **Fail closed, never silently downgrade:** if `bwrap` is absent or user
+  namespaces are disabled, Naarchy refuses to start `sandbox = "strict"`
+  packages and surfaces the failure in `naarchy doctor`, `naarchy plugin list`,
+  and Preferences → **Plugins**. Set `[plugins] require_sandbox = true` in
+  [config.toml](CONFIG.md) (or enable **Require plugin sandbox** in Preferences)
+  to refuse all `sandbox = "none"` packages fail-closed. See
+  [Plugin system design](PLUGIN-SYSTEM-DESIGN.md#3-security-model--opt-in-sandbox)
+  for full details and the planned Landlock tier.
 - Crashes restart with backoff (2 s doubling to 5 minutes; a run longer than a
   minute resets it). `restart = "never"` turns that off.
 
@@ -175,8 +191,7 @@ Test it without the daemon: `naarchy plugin install ./my-plugin && naarchy plugi
 
 ## Bundled example: T3 Code live activities
 
-[`contrib/plugins/t3-live`](https://github.com/michaelmonetized/naarchy/blob/main/contrib/plugins/t3-live/README.md) ships in the git repository and release source archive (`naarchy-*-src.tar.gz`, not inside the binary tarballs) and shows active
-T3 Code agent threads (project, status, elapsed) from T3 Code's MCP server.
+[`contrib/plugins/t3-live`](https://github.com/michaelmonetized/naarchy/blob/main/contrib/plugins/t3-live/README.md) ships in the git repository and release source archive (`naarchy-*-src.tar.gz`, not inside the binary tarballs). It speaks Plugin API 2 (`api = 2`, `sandbox = "none"`) and shows active T3 Code agent threads (project, status, elapsed) from T3 Code's MCP server with read-only click actions (`cycle` across active threads or `refresh` on click).
 
 From a git checkout or unpacked source archive:
 

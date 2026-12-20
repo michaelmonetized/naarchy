@@ -1,9 +1,11 @@
 //! `naarchy plugin …`: manage packages locally and signal live daemon reload.
 
 use super::{
-    check_parent_dir, check_root, discover_checked, host, manifest, plugins_dir_checked,
+    check_parent_dir, check_root, discover_checked, host, manifest, plugins_dir_checked, sandbox,
     DISABLED_MARKER,
 };
+use manifest::{Permission, SandboxMode};
+use sandbox::{SandboxDecision, SandboxProbe, SandboxRuntime};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -40,15 +42,66 @@ fn sanitize_cli_text(input: &str) -> String {
     super::protocol::sanitize_status_line(input, 512)
 }
 
-fn plugins_feature_disabled() -> bool {
+fn read_config_fail_closed_at(path: &Path) -> Result<Option<crate::config::Config>, String> {
+    match crate::util::read_file_limited(path, MAX_CONFIG_READ_BYTES, true) {
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes)
+                .map_err(|_| "config.toml must be valid UTF-8".to_string())?;
+            let cfg = crate::config::Config::from_toml(&text)
+                .ok_or_else(|| "invalid config.toml; fix it before running plugins".to_string())?;
+            Ok(Some(cfg))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            Err("config.toml must be a regular file under 64 KiB".into())
+        }
+        Err(error) => Err(format!("cannot read config.toml ({})", error.kind())),
+    }
+}
+
+fn read_require_sandbox_fail_closed() -> Result<bool, String> {
+    let cfg_home = crate::util::config_home().ok_or_else(|| {
+        "cannot determine configuration directory (set XDG_CONFIG_HOME or HOME)".to_string()
+    })?;
+    let path = cfg_home.join("naarchy/config.toml");
+    Ok(read_config_fail_closed_at(&path)?.is_some_and(|cfg| cfg.plugins.require_sandbox))
+}
+
+struct PluginsCliConfig {
+    plugins_enabled: bool,
+    require_sandbox: bool,
+    config_warning: Option<String>,
+}
+
+fn read_plugins_cli_config() -> PluginsCliConfig {
     let Some(path) = crate::util::config_home().map(|d| d.join("naarchy/config.toml")) else {
-        return false;
+        return PluginsCliConfig {
+            plugins_enabled: true,
+            require_sandbox: false,
+            config_warning: None,
+        };
     };
-    crate::util::read_file_limited(&path, MAX_CONFIG_READ_BYTES, true)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| crate::config::Config::from_toml(&text))
-        .is_some_and(|cfg| !cfg.features.plugins)
+    match read_config_fail_closed_at(&path) {
+        Ok(Some(cfg)) => PluginsCliConfig {
+            plugins_enabled: cfg.features.plugins,
+            require_sandbox: cfg.plugins.require_sandbox,
+            config_warning: None,
+        },
+        Ok(None) => PluginsCliConfig {
+            plugins_enabled: true,
+            require_sandbox: false,
+            config_warning: None,
+        },
+        Err(reason) => PluginsCliConfig {
+            plugins_enabled: true,
+            require_sandbox: false,
+            config_warning: Some(reason),
+        },
+    }
+}
+
+fn plugins_feature_disabled() -> bool {
+    !read_plugins_cli_config().plugins_enabled
 }
 
 fn print_plugin_help() {
@@ -290,34 +343,110 @@ fn dispatch_with_root(args: &[String], root: &Path) -> Result<(), String> {
     }
 }
 
-fn list(root: &Path) -> Result<(), String> {
+fn sandbox_column_label(manifest: &manifest::Manifest, blocked: bool) -> &'static str {
+    match manifest.sandbox {
+        SandboxMode::Strict if blocked => "strict(blocked)",
+        SandboxMode::Strict if manifest.has_permission(Permission::Network) => "strict(network)",
+        SandboxMode::Strict => "strict",
+        SandboxMode::None if blocked => "none(blocked)",
+        SandboxMode::None => "none",
+    }
+}
+
+fn format_list(
+    root: &Path,
+    cfg: &PluginsCliConfig,
+    probe: &SandboxProbe,
+) -> Result<Vec<String>, String> {
     let found = discover_checked(root)?;
+    let mut lines = Vec::new();
+    let has_enabled_strict = found.iter().any(|f| {
+        f.enabled
+            && f.package
+                .as_ref()
+                .is_ok_and(|p| p.manifest.sandbox == SandboxMode::Strict)
+    });
+    let probed_runtime = if cfg.plugins_enabled && (cfg.require_sandbox || has_enabled_strict) {
+        Some(probe.probe())
+    } else {
+        None
+    };
+
     if found.is_empty() {
-        println!("No plugins in {}", root.display());
+        lines.push(format!("No plugins in {}", root.display()));
     } else {
         for f in found {
             match f.package {
-                Ok(p) => println!(
-                    "{:<20} {:<10} {:<9} {:<14} {}",
-                    sanitize_cli_text(&p.manifest.name),
-                    sanitize_cli_text(&p.manifest.version),
-                    if f.enabled { "enabled" } else { "disabled" },
-                    p.manifest.slot.as_str(),
-                    sanitize_cli_text(&p.manifest.description)
-                ),
-                Err(error) => println!(
-                    "{:<20} {:<10} {:<9} {:<14} {}",
+                Ok(p) => {
+                    let blocked_reason = if f.enabled && cfg.plugins_enabled {
+                        let fallback = SandboxRuntime::Unavailable {
+                            reason: String::new(),
+                        };
+                        let rt = probed_runtime.as_ref().unwrap_or(&fallback);
+                        match sandbox::evaluate_policy(p.manifest.sandbox, cfg.require_sandbox, rt)
+                        {
+                            SandboxDecision::Refused(reason) => Some(sanitize_cli_text(&reason)),
+                            SandboxDecision::Unsandboxed | SandboxDecision::Sandboxed { .. } => {
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let sandbox_col = sandbox_column_label(&p.manifest, blocked_reason.is_some());
+                    let desc = sanitize_cli_text(&p.manifest.description);
+                    let detail = match blocked_reason {
+                        Some(reason) if desc.is_empty() => format!("blocked: {reason}"),
+                        Some(reason) => format!("blocked: {reason} ({desc})"),
+                        None => desc,
+                    };
+                    lines.push(format!(
+                        "{:<20} {:<10} {:<9} {:<14} {:<15} {}",
+                        sanitize_cli_text(&p.manifest.name),
+                        sanitize_cli_text(&p.manifest.version),
+                        if f.enabled { "enabled" } else { "disabled" },
+                        p.manifest.slot.as_str(),
+                        sandbox_col,
+                        detail
+                    ));
+                }
+                Err(error) => lines.push(format!(
+                    "{:<20} {:<10} {:<9} {:<14} {:<15} {}",
                     sanitize_cli_text(&f.dir_name),
                     "?",
                     "invalid",
                     "-",
+                    "-",
                     sanitize_cli_text(&error)
-                ),
+                )),
             }
         }
     }
-    if plugins_feature_disabled() {
-        println!("Note: plugins are disabled in config.toml (features.plugins = false).");
+    if let Some(warn) = &cfg.config_warning {
+        lines.push(format!("Warning: {}.", sanitize_cli_text(warn)));
+    }
+    if !cfg.plugins_enabled {
+        lines.push("Note: plugins are disabled in config.toml (features.plugins = false).".into());
+    }
+    if cfg.require_sandbox {
+        lines.push(
+            "Note: plugins.require_sandbox = true (only sandbox = \"strict\" plugins will run)."
+                .into(),
+        );
+    }
+    if let Some(SandboxRuntime::Unavailable { reason }) = &probed_runtime {
+        lines.push(format!(
+            "Note: bubblewrap sandbox unavailable ({}).",
+            sanitize_cli_text(reason)
+        ));
+    }
+    Ok(lines)
+}
+
+fn list(root: &Path) -> Result<(), String> {
+    let cfg = read_plugins_cli_config();
+    for line in format_list(root, &cfg, &SandboxProbe::system())? {
+        println!("{line}");
     }
     Ok(())
 }
@@ -746,12 +875,30 @@ pub(crate) fn set_enabled(name: &str, root: &Path, enabled: bool) -> Result<(), 
 }
 
 /// Run one plugin in the foreground and print what the island would show.
-/// For plugin authors; Ctrl-C to stop.
+/// For plugin authors; Ctrl-C to stop. Enforces `plugins.require_sandbox`
+/// and `sandbox = "strict"` fail-closed before spawning.
 fn run_foreground(name: &str, root: &Path) -> Result<(), String> {
-    let mut package = manifest::load(&installed_dir(name, root)?)?;
-    package.manifest.restart = manifest::Restart::Never;
+    let require_sandbox = read_require_sandbox_fail_closed()?;
     let data_root = host::data_root_checked()
         .ok_or_else(|| "cannot determine data directory (set XDG_DATA_HOME or HOME)".to_string())?;
+    run_foreground_with(
+        name,
+        root,
+        data_root,
+        require_sandbox,
+        SandboxProbe::system(),
+    )
+}
+
+fn run_foreground_with(
+    name: &str,
+    root: &Path,
+    data_root: PathBuf,
+    require_sandbox: bool,
+    sandbox_probe: SandboxProbe,
+) -> Result<(), String> {
+    let mut package = manifest::load(&installed_dir(name, root)?)?;
+    package.manifest.restart = manifest::Restart::Never;
     let (tx, rx) = std::sync::mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     let sink: host::Sink = std::sync::Arc::new(move |u| {
@@ -759,7 +906,8 @@ fn run_foreground(name: &str, root: &Path) -> Result<(), String> {
             let _ = tx.send(u);
         }
     });
-    let _host = host::Host::start_foreground(package, data_root, sink);
+    let _host =
+        host::Host::start_foreground(package, data_root, require_sandbox, sandbox_probe, sink)?;
     let mut board = super::Board::default();
     while let Ok(update) = rx.recv() {
         let done = matches!(update, host::Update::Clear { id: None, .. });
@@ -1005,5 +1153,91 @@ mod tests {
         std::fs::remove_file(pkg_dir.join("plugin.toml")).unwrap();
         std::os::unix::fs::symlink(&real_manifest, pkg_dir.join("plugin.toml")).unwrap();
         assert!(set_enabled("safe", &root, false).is_err());
+    }
+
+    #[test]
+    fn cli_list_and_foreground_enforce_sandbox_fail_closed_and_redact_config_errors() {
+        let base =
+            std::env::temp_dir().join(format!("naarchy-cli-sbx-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(base.clone());
+        let root = base.join("plugins");
+        let data = base.join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Fail-closed config reader: missing = Ok(None), invalid TOML = redacted Err (zero secret leak).
+        let cfg_path = base.join("config.toml");
+        assert!(read_config_fail_closed_at(&cfg_path).unwrap().is_none());
+        std::fs::write(
+            &cfg_path,
+            "[calendar]\nfeeds = [\"https://secret.example/tok-777\"]\n[broken",
+        )
+        .unwrap();
+        let cfg_err = read_config_fail_closed_at(&cfg_path).unwrap_err();
+        assert!(cfg_err.contains("invalid config.toml"), "{cfg_err}");
+        assert!(!cfg_err.contains("tok-777"), "leaked secret: {cfg_err}");
+
+        // Install one unsandboxed and one strict-with-network plugin.
+        for (name, extra) in [
+            ("plain", "sandbox = \"none\"\n"),
+            (
+                "strictnet",
+                "sandbox = \"strict\"\npermissions = [\"network\"]\n",
+            ),
+        ] {
+            let src = base.join(format!("src-{name}"));
+            std::fs::create_dir_all(src.join("bin")).unwrap();
+            std::fs::write(
+                src.join("plugin.toml"),
+                format!(
+                    "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"Desc {name}\"\napi = 2\nexec = \"bin/run\"\n{extra}"
+                ),
+            )
+            .unwrap();
+            std::fs::write(src.join("bin/run"), "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(src.join("bin/run"), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            install(&src, &root, false).unwrap();
+        }
+
+        // With bwrap unavailable + require_sandbox = true: both enabled plugins show blocked.
+        let cfg_req = PluginsCliConfig {
+            plugins_enabled: true,
+            require_sandbox: true,
+            config_warning: None,
+        };
+        let unavail = SandboxProbe::unavailable("bubblewrap (bwrap) not found");
+        let lines = format_list(&root, &cfg_req, &unavail).unwrap();
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("plain") && l.contains("none(blocked)")));
+        assert!(lines
+            .iter()
+            .any(|l| l.starts_with("strictnet") && l.contains("strict(blocked)")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("plugins.require_sandbox = true")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("bubblewrap sandbox unavailable")));
+
+        // Disabling strictnet removes "(blocked)" from its row (disabled packages never warn/block).
+        set_enabled("strictnet", &root, false).unwrap();
+        let lines_dis = format_list(&root, &cfg_req, &unavail).unwrap();
+        assert!(lines_dis.iter().any(|l| l.starts_with("strictnet")
+            && l.contains("disabled")
+            && l.contains("strict(network)")));
+        assert!(!lines_dis
+            .iter()
+            .any(|l| l.starts_with("strictnet") && l.contains("blocked")));
+        set_enabled("strictnet", &root, true).unwrap();
+
+        // run_foreground_with refuses fail-closed without deadlocking.
+        let err_none =
+            run_foreground_with("plain", &root, data.clone(), true, unavail.clone()).unwrap_err();
+        assert!(err_none.contains("require_sandbox"), "{err_none}");
+        let err_strict = run_foreground_with("strictnet", &root, data, false, unavail).unwrap_err();
+        assert!(err_strict.contains("bwrap"), "{err_strict}");
     }
 }

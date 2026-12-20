@@ -511,13 +511,22 @@ window.naarchy.na-preferences {{ background-color: {bg2}; }}
   background-color: rgba({accent_rgb},0.16);
   color: {accent_tint_text};
 }}
-.na-plugin-status.na-plugin-invalid {{
+.na-plugin-status.na-plugin-invalid,
+.na-plugin-status.na-plugin-blocked {{
   background-color: {glass_3};
   color: {fg};
   border: 1px solid {focus_color};
 }}
 .na-plugin-status.na-plugin-disabled,
 .na-plugin-status.na-plugin-stopped {{
+  background-color: {glass_2};
+  color: {fg_dim};
+}}
+.na-plugin-sandbox {{
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 600;
   background-color: {glass_2};
   color: {fg_dim};
 }}
@@ -1127,11 +1136,11 @@ mod tests {
                     );
                     assert!(
                         contrast_ratio(blend_rgb(fg, badge_dis_bg, dim_a), badge_dis_bg) >= 4.5,
-                        "{name}: disabled/stopped badge contrast < 4.5"
+                        "{name}: disabled/stopped/sandbox badge contrast < 4.5"
                     );
                     assert!(
                         contrast_ratio(fg, badge_inv_bg) >= 4.5,
-                        "{name}: invalid badge text contrast < 4.5"
+                        "{name}: invalid/blocked badge text contrast < 4.5"
                     );
 
                     let css = build_css_for(&cfg, &pal);
@@ -1141,6 +1150,8 @@ mod tests {
                     assert!(css.contains("button.na-plugin-action:focus-visible"));
                     assert!(css.contains(".na-plugin-row"));
                     assert!(css.contains(".na-plugin-status.na-plugin-running"));
+                    assert!(css.contains(".na-plugin-status.na-plugin-blocked"));
+                    assert!(css.contains(".na-plugin-sandbox"));
                     assert!(css.contains(".na-scroll:focus-within > scrollbar"));
                     assert!(!css.contains("background-color: #ffffff;\n}"));
                     // Hover on timer-start uses opaque pal.bg even at 50% opacity.

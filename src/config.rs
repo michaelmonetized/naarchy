@@ -212,12 +212,20 @@ impl Default for CalendarCfg {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct PluginsCfg {
+    /// Require every running plugin to declare `sandbox = "strict"` and run inside `bubblewrap`.
+    pub require_sandbox: bool,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
     pub appearance: Appearance,
     pub behavior: Behavior,
     pub features: Features,
+    pub plugins: PluginsCfg,
     pub clipboard: ClipboardCfg,
     pub hud: HudCfg,
     pub notifications: NotificationsCfg,
@@ -343,6 +351,9 @@ calendar = true
 timer = true
 notifications = false   # own org.freedesktop.Notifications (leave false to keep mako/dunst)
 plugins = true          # run installed packages from ~/.config/naarchy/plugins (see naarchy plugin list)
+
+[plugins]
+require_sandbox = false # true: only run plugins with sandbox = "strict" (requires bubblewrap)
 
 [clipboard]
 max_entries = 80
@@ -550,6 +561,11 @@ accent = "#7aa2f7"
             defaults.features.notifications
         );
         assert_eq!(parsed.features.plugins, defaults.features.plugins);
+        assert_eq!(
+            parsed.plugins.require_sandbox,
+            defaults.plugins.require_sandbox
+        );
+        assert!(!defaults.plugins.require_sandbox);
         assert_eq!(parsed.notifications.peek, defaults.notifications.peek);
         assert!(!Config::DEFAULT_CONFIG.contains("rgba("));
 
@@ -565,15 +581,22 @@ accent = "#7aa2f7"
             0o600
         );
 
-        // Existing files are preserved, and save_patch updates features.plugins cleanly.
+        // Existing files are preserved, and save_patch updates features.plugins and plugins.require_sandbox cleanly.
         Config::save_patch_at(
             &cfg_path,
-            &[("features", "plugins", toml::Value::Boolean(false))],
+            &[
+                ("features", "plugins", toml::Value::Boolean(false)),
+                ("plugins", "require_sandbox", toml::Value::Boolean(true)),
+            ],
         )
         .unwrap();
-        assert!(!Config::load(&cfg_path).unwrap().features.plugins);
+        let reloaded = Config::load(&cfg_path).unwrap();
+        assert!(!reloaded.features.plugins);
+        assert!(reloaded.plugins.require_sandbox);
         Config::save_default_if_missing(&cfg_path);
-        assert!(!Config::load(&cfg_path).unwrap().features.plugins);
+        let after_default = Config::load(&cfg_path).unwrap();
+        assert!(!after_default.features.plugins);
+        assert!(after_default.plugins.require_sandbox);
 
         // Dangling dotfiles symlink must never be overwritten.
         let broken = root.join("broken.toml");

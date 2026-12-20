@@ -7,8 +7,9 @@ changed, preserving other settings. Saving through Preferences removes TOML
 comments; use the editor when you want to preserve comments.
 
 Naarchy writes defaults on first run. Valid appearance changes, `features.shelf`,
-`features.timer`, and `features.plugins` apply while it is running, including
-resizing the surfaces and starting or stopping plugin packages. Invalid edits
+`features.timer`, `features.plugins`, and `plugins.require_sandbox` apply while
+it is running, including resizing the surfaces and starting, stopping, or
+enforcing sandboxing on plugin packages. Invalid edits
 leave the last working configuration active. Restart after changing service
 feature flags (`media`, `clipboard`, `calendar`, `notifications`) or calendar
 feeds: `systemctl --user restart naarchy.service`.
@@ -54,6 +55,9 @@ timer = true              # timer controls and live activity
 notifications = false     # own org.freedesktop.Notifications (leave false for mako)
 plugins = true            # start installed plugin packages (docs/PLUGINS.md)
 
+[plugins]
+require_sandbox = false   # true: refuse plugins without sandbox = "strict" (requires bubblewrap)
+
 [clipboard]
 max_entries = 80
 max_image_bytes = 8388608
@@ -87,7 +91,8 @@ them. Its shape follows the island geometry and active theme.
 ## Features and Home widgets
 
 The feature flags control the relevant service or page. `features.shelf`,
-`features.timer`, and `features.plugins` apply immediately after saving; restart
+`features.timer`, `features.plugins`, and `plugins.require_sandbox` apply
+immediately after saving; restart
 after changing `media`, `clipboard`, `calendar`, or `notifications`. Disabling
 Clipboard also stops capture; hiding its page is not a substitute for clearing
 history already stored on disk.

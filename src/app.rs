@@ -65,17 +65,26 @@ pub fn shutdown_plugins() {
 }
 
 fn snapshot_plugin_inventory(app: &App) -> Option<crate::plugins::loader::PluginInventory> {
-    let features_enabled = app.shared.cfg.borrow().features.plugins;
+    let (features_enabled, require_sandbox) = {
+        let cfg = app.shared.cfg.borrow();
+        (cfg.features.plugins, cfg.plugins.require_sandbox)
+    };
     let mut inv = app
         .plugins
         .borrow()
         .as_ref()
         .map(|loader| loader.inventory())?;
+    inv.require_sandbox = require_sandbox;
     if !features_enabled {
         inv.plugins_enabled = false;
         for plugin in &mut inv.plugins {
-            if plugin.state == crate::plugins::loader::PluginRunState::Running {
+            if matches!(
+                plugin.state,
+                crate::plugins::loader::PluginRunState::Running
+                    | crate::plugins::loader::PluginRunState::Blocked
+            ) {
                 plugin.state = crate::plugins::loader::PluginRunState::Stopped;
+                plugin.last_log = None;
             }
         }
     }
@@ -582,9 +591,15 @@ pub fn run(
 
     build_surfaces(&a, app);
     restart_hyprland(&a);
-    let plugins_enabled = a.shared.cfg.borrow().features.plugins;
-    *a.plugins.borrow_mut() =
-        crate::plugins::loader::PluginLoader::start(plugins_enabled, event_tx.clone());
+    let (plugins_enabled, require_sandbox) = {
+        let cfg = a.shared.cfg.borrow();
+        (cfg.features.plugins, cfg.plugins.require_sandbox)
+    };
+    *a.plugins.borrow_mut() = crate::plugins::loader::PluginLoader::start(
+        plugins_enabled,
+        require_sandbox,
+        event_tx.clone(),
+    );
     pump_once();
     tick_seasonal(&a);
 
@@ -918,15 +933,19 @@ fn handle_event(app: &Rc<App>, ev: Event) {
             );
         }
         Event::ConfigChanged(cfg) => {
-            let prev_plugins = app.shared.cfg.borrow().features.plugins;
+            let (prev_plugins, prev_require_sandbox) = {
+                let cur = app.shared.cfg.borrow();
+                (cur.features.plugins, cur.plugins.require_sandbox)
+            };
             let next_plugins = cfg.features.plugins;
+            let next_require_sandbox = cfg.plugins.require_sandbox;
             if !cfg.behavior.hide_fullscreen {
                 app.shared.fullscreen_hide.set(false);
             }
             *app.shared.cfg.borrow_mut() = *cfg;
-            if prev_plugins != next_plugins {
+            if prev_plugins != next_plugins || prev_require_sandbox != next_require_sandbox {
                 if let Some(loader) = app.plugins.borrow().as_ref() {
-                    loader.set_enabled(next_plugins);
+                    loader.set_policy(next_plugins, next_require_sandbox);
                 }
             }
             if !next_plugins {

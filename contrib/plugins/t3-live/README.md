@@ -1,7 +1,8 @@
 # t3-live: T3 Code live activities
 
 Shows active [T3 Code](https://github.com/pingdotgg/t3code) agent threads on the
-Naarchy island: **project · status · thread title · elapsed**.
+Naarchy island: **project · status · thread title · elapsed**, with interactive
+Plugin API 2 click actions.
 
 ```
  naarchy · running · Fix pill width on notch displays · 12m  +2
@@ -14,6 +15,33 @@ Naarchy island: **project · status · thread title · elapsed**.
 | `waiting` (turn over, background work draining) | `finishing` | 30 |
 
 Threads leave the island when they complete, fail, are interrupted, or are settled.
+
+## API 2 click actions
+
+`t3-live` speaks Plugin API 2 (`api = 2`, backwards-compatible with `api = 1`
+when a host negotiates `api = 1`) and attaches safe, read-only `invoke` click
+actions to active island items:
+
+- **2+ active threads (`token = "cycle"`):** clicking the island activity cycles
+  focus immediately through the active threads in island headline order (boosting
+  the focused thread to priority 85 so you can inspect every running agent without
+  waiting for the next poll, then wrapping back to automatic priority order).
+- **1 active thread (`token = "refresh"`):** clicking triggers a rate-limited
+  immediate refresh against the local T3 Code MCP server.
+- **Protocol `dismiss` (`token = "dismiss"`):** also supported on stdin `invoke`
+  to locally hide an activity until its run/status changes or `refresh` runs.
+
+All click actions are strictly local and read-only: `t3-live` never modifies T3
+Code threads or server state and never leaks credentials or tokens in actions.
+
+## Sandbox policy (`sandbox = "none"`)
+
+`plugin.toml` explicitly declares `sandbox = "none"` because `t3-live` reads
+`~/.t3/userdata/server-runtime.json` and may invoke your local `t3` CLI to mint
+a read-only `orchestration:read` MCP token — host paths outside a
+`sandbox = "strict"` `bubblewrap` mount namespace. If you enable
+`plugins.require_sandbox = true` in `~/.config/naarchy/config.toml`, Naarchy
+will intentionally refuse to run `t3-live` fail-closed.
 
 ## Install
 
@@ -60,8 +88,8 @@ island is cleared and the plugin keeps retrying quietly.
 ## Debug
 
 ```bash
-T3_LIVE_ONCE=1 contrib/plugins/t3-live/bin/t3-live     # one JSON snapshot
-python3 contrib/plugins/t3-live/test_t3_live.py        # offline test against a fake MCP server
+T3_LIVE_ONCE=1 contrib/plugins/t3-live/bin/t3-live                         # one JSON snapshot
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest contrib/plugins/t3-live/test_t3_live.py
 ```
 
 ## Limits

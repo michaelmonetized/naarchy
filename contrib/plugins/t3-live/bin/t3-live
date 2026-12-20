@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""T3 Code live activities for Naarchy.
+"""T3 Code live activities for Naarchy (Plugin API 2, backwards-compatible with API 1).
 
 Polls the local T3 Code server's MCP endpoint (streamable HTTP at /mcp,
 protocol 2025-06-18) and publishes one island activity per active agent
-thread: project, status, elapsed time. Read-only: it only calls
+thread: project, status, elapsed time, and safe read-only API 2 click
+actions (`cycle` across active threads, `refresh` for an immediate poll,
+or local-only `dismiss` via protocol invoke). Read-only: it only calls
 t3_project_list, t3_thread_list and t3_thread_read with an
-orchestration:read credential.
+orchestration:read credential and never mutates T3 Code state.
 
 Environment (all optional):
   T3_URL               server origin; default from <T3 home>/userdata/server-runtime.json
@@ -21,21 +23,32 @@ Environment (all optional):
 Python 3.8+ standard library only.
 """
 
+import errno
 import json
 import os
+import selectors
 import shutil
 import subprocess
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
 from datetime import datetime
 
+VERSION = "0.2.0"
 PROTOCOL = "2025-06-18"
 ACTIVE = ["preparing", "queued", "starting", "running", "waiting"]
 ICON = "\uf544"  # nf-fa-robot
 MAX_THREADS = 8  # the island host keeps at most 8 activities per plugin
+MAX_STDIN_LINE = 16 * 1024
+MAX_READ_PER_TICK = 64 * 1024
+FOCUSED_PRIORITY = 85
+REFRESH_COOLDOWN_SECS = 0.5
+ALLOWED_INVOKE_TOKENS = frozenset(("cycle", "refresh", "dismiss"))
+
+
+class HostClosed(Exception):
+    """Raised when Naarchy closes stdin or stdout."""
 
 
 def t3_home():
@@ -96,9 +109,9 @@ class Credentials:
         """Issue a read-only MCP client session with the local t3 CLI."""
         if os.environ.get("T3_MCP_TOKEN") or os.environ.get("T3_LIVE_AUTO_TOKEN") == "0":
             return None
-        if time.time() - self.last_mint < 600:
+        if time.monotonic() - self.last_mint < 600 and self.last_mint > 0:
             return None  # never hammer the auth store
-        self.last_mint = time.time()
+        self.last_mint = time.monotonic()
         t3 = find_t3()
         if not t3:
             log("warn", "t3 CLI not found; set T3_MCP_TOKEN or T3_BIN")
@@ -189,7 +202,7 @@ class Mcp:
         if self.session:
             return
         self._rpc("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
-                                 "clientInfo": {"name": "naarchy-t3-live", "version": "0.1.0"}})
+                                 "clientInfo": {"name": "naarchy-t3-live", "version": VERSION}})
         self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def call(self, tool, arguments):
@@ -212,8 +225,31 @@ def epoch(iso):
         return None
 
 
-def snapshot(mcp, cache):
-    """Active threads across every project: list of activity dicts."""
+def parse_api_int(val):
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+        return val
+    return None
+
+
+def env_api_version(default):
+    raw = os.environ.get("NAARCHY_API")
+    if raw is None:
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        return default
+    return parsed if parsed >= 1 else default
+
+
+def headline_sort_key(item):
+    """Exact match for Naarchy Board::headline order: priority desc, oldest started_at first, id asc."""
+    started = item["started_at"]
+    return (-item["base_priority"], started is None, started or 0, item["id"])
+
+
+def fetch_threads(mcp, cache):
+    """Fetch up to MAX_THREADS active threads as raw thread records (without click state)."""
     projects, cursor = [], None
     while True:
         args = {"limit": 100}
@@ -233,7 +269,7 @@ def snapshot(mcp, cache):
         for thread in listing.get("threads", []):
             found.append((project, thread))
     found.sort(key=lambda pt: pt[1].get("updatedAt", ""), reverse=True)
-    activities = []
+    records = []
     for project, thread in found[:MAX_THREADS]:
         key = (thread["threadId"], thread.get("latestRunId"), thread["status"], thread.get("updatedAt"))
         detail = cache.get(key)
@@ -259,25 +295,61 @@ def snapshot(mcp, cache):
         else:
             word, priority = status, 40
         title = (thread.get("title") or "").strip()
-        activities.append({
-            "type": "activity",
+        records.append({
             "id": thread["threadId"],
-            "icon": ICON,
             "title": project.get("title") or os.path.basename(project.get("workspaceRoot", "")) or "T3",
             "detail": word + (" · " + title if title else ""),
             "started_at": detail["started"],
-            "priority": priority,
+            "base_priority": priority,
+            "state_key": (thread.get("latestRunId"), status, pending),
         })
-    live = {k for k in cache if any(k[0] == a["id"] for a in activities)}
+    live_ids = {r["id"] for r in records}
     for k in list(cache):
-        if k not in live:
+        if k[0] not in live_ids:
             del cache[k]
-    return activities
+    return records
+
+
+def build_activities(records, api, focused_id, dismissed):
+    """Build Naarchy activity payloads from cached thread records, applying focus/dismiss state."""
+    # Prune dismissed entries that disappeared or changed run/status.
+    by_id = {r["id"]: r for r in records}
+    for tid in list(dismissed):
+        rec = by_id.get(tid)
+        if rec is None or rec["state_key"] != dismissed[tid]:
+            del dismissed[tid]
+
+    visible = [r for r in records if r["id"] not in dismissed]
+    visible.sort(key=headline_sort_key)
+    visible_ids = [r["id"] for r in visible]
+    if focused_id not in visible_ids:
+        focused_id = None
+
+    action_token = "cycle" if len(visible) >= 2 else "refresh"
+    activities = []
+    for rec in visible:
+        prio = FOCUSED_PRIORITY if rec["id"] == focused_id else rec["base_priority"]
+        act = {
+            "type": "activity",
+            "id": rec["id"],
+            "icon": ICON,
+            "title": rec["title"],
+            "detail": rec["detail"],
+            "started_at": rec["started_at"],
+            "priority": prio,
+        }
+        if api >= 2:
+            act["action"] = {"kind": "invoke", "token": action_token}
+        activities.append(act)
+    return activities, focused_id, visible_ids
 
 
 def emit(obj):
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        raise HostClosed()
 
 
 def log(level, message):
@@ -287,72 +359,263 @@ def log(level, message):
         print("t3-live %s: %s" % (level, message), file=sys.stderr)
 
 
-def exit_on_stdin_eof():
-    """Protocol rule: Naarchy closing stdin means it is gone."""
-    def watch():
+def publish_diff(activities, shown):
+    current = {a["id"]: a for a in activities}
+    for aid in list(shown):
+        if aid not in current:
+            emit({"type": "clear", "id": aid})
+            del shown[aid]
+    for aid, a in current.items():
+        if shown.get(aid) != a:
+            emit(a)
+            shown[aid] = a
+
+
+class StdinReader:
+    """Non-blocking, bounded-line NDJSON reader using PollSelector (Linux /dev/null safe)."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        self._buf = bytearray()
+        self._discarding = False
+        self.eof = False
+        selector_cls = getattr(selectors, "PollSelector", selectors.SelectSelector)
+        self._sel = selector_cls()
+        os.set_blocking(self.fd, False)
+        self._sel.register(self.fd, selectors.EVENT_READ)
+
+    def close(self):
         try:
-            while sys.stdin.readline():
-                pass
+            self._sel.close()
         except Exception:
             pass
-        os._exit(0)
-    threading.Thread(target=watch, daemon=True).start()
+
+    def _consume_chunk(self, chunk, messages):
+        pos = 0
+        n = len(chunk)
+        while pos < n:
+            nl = chunk.find(b"\n", pos)
+            if self._discarding:
+                if nl == -1:
+                    return
+                self._discarding = False
+                pos = nl + 1
+                continue
+            if nl == -1:
+                piece = chunk[pos:]
+                if len(self._buf) + len(piece) > MAX_STDIN_LINE:
+                    self._buf.clear()
+                    self._discarding = True
+                else:
+                    self._buf.extend(piece)
+                return
+            piece = chunk[pos:nl]
+            pos = nl + 1
+            if len(self._buf) + len(piece) > MAX_STDIN_LINE:
+                self._buf.clear()
+                continue
+            self._buf.extend(piece)
+            raw = bytes(self._buf).strip()
+            self._buf.clear()
+            if not raw:
+                continue
+            try:
+                msg = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            if isinstance(msg, dict):
+                messages.append(msg)
+
+    def drain(self, timeout=0.0):
+        """Wait up to `timeout` seconds for readable stdin, then parse available NDJSON lines."""
+        messages = []
+        if self.eof:
+            return messages
+        wait = max(0.0, timeout)
+        try:
+            events = self._sel.select(wait)
+        except OSError:
+            self.eof = True
+            return messages
+        if not events:
+            return messages
+
+        read_total = 0
+        while read_total < MAX_READ_PER_TICK:
+            try:
+                chunk = os.read(self.fd, 4096)
+            except BlockingIOError:
+                break
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    break
+                if e.errno == errno.EINTR:
+                    continue
+                self.eof = True
+                break
+            if not chunk:
+                self.eof = True
+                break
+            read_total += len(chunk)
+            self._consume_chunk(chunk, messages)
+        return messages
+
+
+def make_stdin_reader(once):
+    if once or not os.environ.get("NAARCHY_PLUGIN"):
+        return None
+    try:
+        fd = sys.stdin.fileno()
+        if os.isatty(fd):
+            return None
+        return StdinReader(fd)
+    except (OSError, ValueError):
+        return None
 
 
 def main():
     interval = max(1.0, float(os.environ.get("T3_LIVE_INTERVAL", "4")))
     once = os.environ.get("T3_LIVE_ONCE") == "1"
-    if not once and os.environ.get("NAARCHY_PLUGIN"):
-        exit_on_stdin_eof()
+    api = env_api_version(2 if once else 1)
+
+    reader = make_stdin_reader(once)
     creds = Credentials()
     mcp, cache, shown = None, {}, {}
+    records = []
+    focused_id = None
+    dismissed = {}
     last_error = None
-    while True:
-        try:
-            if mcp is None:
-                token = creds.get()
-                if not token:
-                    raise RuntimeError("no T3 MCP credential")
-                mcp = Mcp(server_origin(), token)
-            activities = snapshot(mcp, cache)
-            if once:
-                print(json.dumps(activities, indent=2, ensure_ascii=False))
+    last_poll_at = 0.0
+
+    def handle_messages(messages, now):
+        nonlocal api, focused_id
+        reemit_now = False
+        refresh_requested = False
+        for msg in messages:
+            kind = msg.get("type")
+            if kind == "hello":
+                negotiated = parse_api_int(msg.get("api"))
+                if negotiated is not None and negotiated != api:
+                    api = negotiated
+                    reemit_now = True
+            elif kind == "invoke" and api >= 2:
+                token = msg.get("token")
+                if not isinstance(token, str) or token not in ALLOWED_INVOKE_TOKENS:
+                    continue
+                if token == "cycle":
+                    _, focused_id, visible_ids = build_activities(records, api, focused_id, dismissed)
+                    if len(visible_ids) >= 2:
+                        if focused_id in visible_ids:
+                            idx = visible_ids.index(focused_id)
+                            focused_id = visible_ids[idx + 1] if idx + 1 < len(visible_ids) else None
+                        else:
+                            inv_id = msg.get("id")
+                            idx = visible_ids.index(inv_id) if isinstance(inv_id, str) and inv_id in visible_ids else 0
+                            focused_id = visible_ids[(idx + 1) % len(visible_ids)]
+                        reemit_now = True
+                elif token == "dismiss":
+                    inv_id = msg.get("id")
+                    if isinstance(inv_id, str):
+                        rec = next((r for r in records if r["id"] == inv_id), None)
+                        if rec is not None:
+                            dismissed[inv_id] = rec["state_key"]
+                            if focused_id == inv_id:
+                                focused_id = None
+                            reemit_now = True
+                elif token == "refresh":
+                    cache.clear()
+                    had_dismissed = bool(dismissed)
+                    dismissed.clear()
+                    focused_id = None
+                    if had_dismissed or records:
+                        reemit_now = True
+                    refresh_requested = True
+        return reemit_now, refresh_requested
+
+    try:
+        # In daemon mode, pick up the initial `hello` line before the first poll.
+        if reader is not None:
+            startup_wait = 0.1 if os.environ.get("NAARCHY_API") is None else 0.02
+            msgs = reader.drain(startup_wait)
+            handle_messages(msgs, time.monotonic())
+            if reader.eof:
                 return 0
-            current = {a["id"]: a for a in activities}
-            for aid in list(shown):
-                if aid not in current:
-                    emit({"type": "clear", "id": aid})
-                    del shown[aid]
-            for aid, a in current.items():
-                if shown.get(aid) != a:
-                    emit(a)
-                    shown[aid] = a
-            if last_error:
-                log("info", "T3 Code reachable again")
-            last_error = None
-        except Unauthorized:
-            # Expired or revoked: drop it and mint a fresh one (rate limited).
-            if not os.environ.get("T3_MCP_TOKEN"):
-                creds.forget()
-            mcp = None
-            last_error = last_error or "unauthorized"
-            if once:
-                print("t3-live: T3 rejected the MCP credential", file=sys.stderr)
-                return 1
-        except Exception as e:  # server down, restarting, network blip
-            message = str(e) or e.__class__.__name__
-            if message != last_error:
-                log("warn", "T3 Code unavailable: %s" % message)
-            last_error = message
-            if mcp is not None:
-                mcp.session = None
-            if shown:
-                emit({"type": "clear"})
-                shown.clear()
-            if once:
-                print("t3-live: %s" % message, file=sys.stderr)
-                return 1
-        time.sleep(interval)
+
+        next_poll_at = time.monotonic()
+        while True:
+            now = time.monotonic()
+            if now >= next_poll_at:
+                last_poll_at = now
+                next_poll_at = now + interval
+                try:
+                    if mcp is None:
+                        token = creds.get()
+                        if not token:
+                            raise RuntimeError("no T3 MCP credential")
+                        mcp = Mcp(server_origin(), token)
+                    records = fetch_threads(mcp, cache)
+                    activities, focused_id, _ = build_activities(records, api, focused_id, dismissed)
+                    if once:
+                        print(json.dumps(activities, indent=2, ensure_ascii=False))
+                        return 0
+                    publish_diff(activities, shown)
+                    if last_error:
+                        log("info", "T3 Code reachable again")
+                    last_error = None
+                except Unauthorized:
+                    if not os.environ.get("T3_MCP_TOKEN"):
+                        creds.forget()
+                    mcp = None
+                    last_error = last_error or "unauthorized"
+                    if once:
+                        print("t3-live: T3 rejected the MCP credential", file=sys.stderr)
+                        return 1
+                except HostClosed:
+                    return 0
+                except Exception as e:  # server down, restarting, network blip
+                    message = str(e) or e.__class__.__name__
+                    if message != last_error:
+                        log("warn", "T3 Code unavailable: %s" % message)
+                    last_error = message
+                    if mcp is not None:
+                        mcp.session = None
+                    records = []
+                    focused_id = None
+                    if shown:
+                        emit({"type": "clear"})
+                        shown.clear()
+                    if once:
+                        print("t3-live: %s" % message, file=sys.stderr)
+                        return 1
+
+            # Wait in kernel poll() until either stdin becomes readable or next_poll_at arrives.
+            if reader is None:
+                remaining = next_poll_at - time.monotonic()
+                if remaining > 0:
+                    time.sleep(remaining)
+                continue
+
+            while True:
+                remaining = next_poll_at - time.monotonic()
+                wait = max(0.0, remaining)
+                msgs = reader.drain(wait)
+                if msgs:
+                    reemit_now, refresh_requested = handle_messages(msgs, time.monotonic())
+                    if reemit_now and records:
+                        activities, focused_id, _ = build_activities(records, api, focused_id, dismissed)
+                        publish_diff(activities, shown)
+                    if refresh_requested:
+                        target = last_poll_at + REFRESH_COOLDOWN_SECS
+                        next_poll_at = min(next_poll_at, max(time.monotonic(), target))
+                if reader.eof:
+                    return 0
+                if time.monotonic() >= next_poll_at:
+                    break
+    except HostClosed:
+        return 0
+    finally:
+        if reader is not None:
+            reader.close()
 
 
 if __name__ == "__main__":

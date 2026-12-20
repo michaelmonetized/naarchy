@@ -1,6 +1,8 @@
 //! Read-only installation diagnostics. Never creates files and never prints
 //! feed URLs, clipboard data, or plugin secrets.
 
+use crate::plugins::manifest::SandboxMode;
+use crate::plugins::sandbox::{self, SandboxDecision, SandboxRuntime};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -62,6 +64,7 @@ pub(crate) enum ConfigState {
     Missing,
     Valid {
         plugins_enabled: bool,
+        require_sandbox: bool,
         notifications_enabled: bool,
     },
     InvalidToml,
@@ -72,6 +75,7 @@ pub(crate) enum ConfigState {
 pub(crate) struct PluginCheck {
     pub dir_name: String,
     pub enabled: bool,
+    pub sandbox: Option<SandboxMode>,
     pub error: Option<String>,
 }
 
@@ -88,6 +92,7 @@ pub(crate) struct Snapshot {
     pub config_state: ConfigState,
     pub plugins_error: Option<String>,
     pub plugins: Vec<PluginCheck>,
+    pub sandbox_runtime: SandboxRuntime,
     pub file_opening: bool,
     pub timer_sound: bool,
     pub volume_hud: bool,
@@ -95,12 +100,7 @@ pub(crate) struct Snapshot {
 }
 
 fn sanitize_text(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .trim()
-        .to_string()
+    crate::plugins::protocol::sanitize_status_line(input, 512)
 }
 
 fn path_has(dirs: &[PathBuf], program: &str) -> bool {
@@ -113,6 +113,7 @@ fn inspect_config(path: &Path) -> ConfigState {
         Ok(text) => match crate::config::Config::from_toml(&text) {
             Some(cfg) => ConfigState::Valid {
                 plugins_enabled: cfg.features.plugins,
+                require_sandbox: cfg.plugins.require_sandbox,
                 notifications_enabled: cfg.features.notifications,
             },
             None => ConfigState::InvalidToml,
@@ -125,10 +126,19 @@ fn inspect_config(path: &Path) -> ConfigState {
 fn inspect_plugins(root: &Path) -> Result<Vec<PluginCheck>, String> {
     Ok(crate::plugins::discover_checked(root)?
         .into_iter()
-        .map(|found| PluginCheck {
-            dir_name: found.dir_name,
-            enabled: found.enabled,
-            error: found.package.err(),
+        .map(|found| match found.package {
+            Ok(pkg) => PluginCheck {
+                dir_name: found.dir_name,
+                enabled: found.enabled,
+                sandbox: Some(pkg.manifest.sandbox),
+                error: None,
+            },
+            Err(err) => PluginCheck {
+                dir_name: found.dir_name,
+                enabled: found.enabled,
+                sandbox: None,
+                error: Some(err),
+            },
         })
         .collect())
 }
@@ -158,9 +168,22 @@ fn gather_snapshot(config_path: &Path, plugins_root: &Path) -> Snapshot {
     let cli_on_path = path_has(&path_dirs, "naarchy");
     let daemon_running = std::os::unix::net::UnixStream::connect(crate::ipc::socket_path()).is_ok();
     let config_state = inspect_config(config_path);
+    let plugins_enabled = match &config_state {
+        ConfigState::Valid {
+            plugins_enabled, ..
+        } => *plugins_enabled,
+        _ => true,
+    };
     let (plugins, plugins_error) = match inspect_plugins(plugins_root) {
         Ok(plugins) => (plugins, None),
         Err(error) => (Vec::new(), Some(error)),
+    };
+    let sandbox_runtime = if plugins_enabled {
+        sandbox::probe_system()
+    } else {
+        SandboxRuntime::Unavailable {
+            reason: String::new(),
+        }
     };
     let file_opening = path_has(&path_dirs, "xdg-open");
     let timer_sound = crate::chime::PLAYERS
@@ -184,6 +207,7 @@ fn gather_snapshot(config_path: &Path, plugins_root: &Path) -> Snapshot {
         config_state,
         plugins_error,
         plugins,
+        sandbox_runtime,
         file_opening,
         timer_sound,
         volume_hud,
@@ -302,13 +326,14 @@ pub(crate) fn evaluate(s: &Snapshot) -> Vec<CheckLine> {
         )
     });
 
-    let (plugins_enabled, notifications_enabled) = match &s.config_state {
+    let (plugins_enabled, require_sandbox, notifications_enabled) = match &s.config_state {
         ConfigState::Valid {
             plugins_enabled,
+            require_sandbox,
             notifications_enabled,
         } => {
             lines.push(CheckLine::ok("Configuration"));
-            (*plugins_enabled, *notifications_enabled)
+            (*plugins_enabled, *require_sandbox, *notifications_enabled)
         }
         ConfigState::Missing => {
             lines.push(CheckLine::with_detail(
@@ -316,7 +341,7 @@ pub(crate) fn evaluate(s: &Snapshot) -> Vec<CheckLine> {
                 "Configuration",
                 "defaults will be created on first launch",
             ));
-            (true, false)
+            (true, false, false)
         }
         ConfigState::InvalidToml => {
             lines.push(CheckLine::with_detail(
@@ -324,7 +349,7 @@ pub(crate) fn evaluate(s: &Snapshot) -> Vec<CheckLine> {
                 "Configuration",
                 "invalid TOML; fix config.toml before starting Naarchy (running daemon keeps last valid settings)",
             ));
-            (true, false)
+            (true, false, false)
         }
         ConfigState::Unreadable(reason) => {
             lines.push(CheckLine::with_detail(
@@ -332,7 +357,7 @@ pub(crate) fn evaluate(s: &Snapshot) -> Vec<CheckLine> {
                 "Configuration",
                 format!("cannot read config.toml ({})", sanitize_text(reason)),
             ));
-            (true, false)
+            (true, false, false)
         }
     };
 
@@ -355,18 +380,27 @@ pub(crate) fn evaluate(s: &Snapshot) -> Vec<CheckLine> {
             "none installed (optional; see docs/PLUGINS.md)",
         ));
     } else {
-        let enabled = s
-            .plugins
-            .iter()
-            .filter(|p| p.error.is_none() && p.enabled)
-            .count();
-        let disabled = s
-            .plugins
-            .iter()
-            .filter(|p| p.error.is_none() && !p.enabled)
-            .count();
-        let invalid: Vec<&PluginCheck> = s.plugins.iter().filter(|p| p.error.is_some()).collect();
-        if invalid.is_empty() {
+        // Mutually exclusive partition: disabled plugins never warn or count as sandbox-blocked.
+        let mut enabled = 0usize;
+        let mut disabled = 0usize;
+        let mut sandbox_blocked: Vec<(&PluginCheck, String)> = Vec::new();
+        let mut invalid: Vec<&PluginCheck> = Vec::new();
+        for p in &s.plugins {
+            if p.error.is_some() {
+                invalid.push(p);
+            } else if !p.enabled {
+                disabled += 1;
+            } else {
+                let mode = p.sandbox.unwrap_or_default();
+                match sandbox::evaluate_policy(mode, require_sandbox, &s.sandbox_runtime) {
+                    SandboxDecision::Refused(reason) => sandbox_blocked.push((p, reason)),
+                    SandboxDecision::Unsandboxed | SandboxDecision::Sandboxed { .. } => {
+                        enabled += 1;
+                    }
+                }
+            }
+        }
+        if invalid.is_empty() && sandbox_blocked.is_empty() {
             let summary = if disabled > 0 {
                 format!("{enabled} enabled, {disabled} disabled")
             } else {
@@ -374,14 +408,22 @@ pub(crate) fn evaluate(s: &Snapshot) -> Vec<CheckLine> {
             };
             lines.push(CheckLine::with_detail(Status::Ok, "Plugins", summary));
         } else {
-            lines.push(CheckLine::with_detail(
-                Status::Warn,
-                "Plugins",
-                format!(
-                    "{enabled} enabled, {disabled} disabled, {} invalid",
-                    invalid.len()
-                ),
-            ));
+            let mut summary = format!("{enabled} enabled, {disabled} disabled");
+            if !sandbox_blocked.is_empty() {
+                summary.push_str(&format!(", {} sandbox-blocked", sandbox_blocked.len()));
+            }
+            if !invalid.is_empty() {
+                summary.push_str(&format!(", {} invalid", invalid.len()));
+            }
+            lines.push(CheckLine::with_detail(Status::Warn, "Plugins", summary));
+            for (plugin, reason) in sandbox_blocked {
+                let name = sanitize_text(&plugin.dir_name);
+                lines.push(CheckLine::with_detail(
+                    Status::Warn,
+                    format!("Plugin {name}"),
+                    sanitize_text(&reason),
+                ));
+            }
             for plugin in invalid {
                 let name = sanitize_text(&plugin.dir_name);
                 let error = sanitize_text(plugin.error.as_deref().unwrap_or("invalid package"));
@@ -390,6 +432,51 @@ pub(crate) fn evaluate(s: &Snapshot) -> Vec<CheckLine> {
                     format!("Plugin {name}"),
                     error,
                 ));
+            }
+        }
+    }
+
+    if plugins_enabled {
+        let enabled_strict = s
+            .plugins
+            .iter()
+            .filter(|p| p.error.is_none() && p.enabled && p.sandbox == Some(SandboxMode::Strict))
+            .count();
+        match &s.sandbox_runtime {
+            SandboxRuntime::Available { .. } => {
+                let detail = if require_sandbox {
+                    "bubblewrap ready (plugins.require_sandbox = true)".to_string()
+                } else if enabled_strict > 0 {
+                    format!("bubblewrap ready ({enabled_strict} strict)")
+                } else {
+                    "bubblewrap available for sandbox = \"strict\" plugins".to_string()
+                };
+                lines.push(CheckLine::with_detail(Status::Ok, "Plugin sandbox", detail));
+            }
+            SandboxRuntime::Unavailable { reason } => {
+                let clean = sanitize_text(reason);
+                let reason_text = if clean.is_empty() {
+                    "bubblewrap (bwrap) unavailable".to_string()
+                } else {
+                    clean
+                };
+                if require_sandbox || enabled_strict > 0 {
+                    lines.push(CheckLine::with_detail(
+                        Status::Warn,
+                        "Plugin sandbox",
+                        format!(
+                            "{reason_text}; strict plugins will not start (install bubblewrap)"
+                        ),
+                    ));
+                } else {
+                    lines.push(CheckLine::with_detail(
+                        Status::Info,
+                        "Plugin sandbox",
+                        format!(
+                            "optional: {reason_text} (install bubblewrap for sandbox = \"strict\" plugins)"
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -507,10 +594,15 @@ mod tests {
             daemon_running: true,
             config_state: ConfigState::Valid {
                 plugins_enabled: true,
+                require_sandbox: false,
                 notifications_enabled: false,
             },
             plugins_error: None,
             plugins: Vec::new(),
+            sandbox_runtime: SandboxRuntime::Available {
+                bwrap: PathBuf::from("/usr/bin/bwrap"),
+                disable_userns: true,
+            },
             file_opening: true,
             timer_sound: true,
             volume_hud: true,
@@ -544,26 +636,114 @@ mod tests {
             PluginCheck {
                 dir_name: "good".into(),
                 enabled: true,
+                sandbox: Some(SandboxMode::None),
                 error: None,
             },
             PluginCheck {
-                dir_name: "bad\x1b[31m".into(),
+                dir_name: "bad\x1b[31m\u{202E}".into(),
                 enabled: true,
-                error: Some("bad\nline\x07error".into()),
+                sandbox: None,
+                error: Some("bad\nline\x07\x1b[31merror\x1b[0m".into()),
             },
         ];
         let checks = evaluate(&s);
         let summary = checks.iter().find(|c| c.label == "Plugins").unwrap();
         assert_eq!(summary.status, Status::Warn);
         assert!(summary.detail.as_deref().unwrap().contains("1 invalid"));
+        assert!(!summary
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("sandbox-blocked"));
         let detail = checks
             .iter()
-            .find(|c| c.label.starts_with("Plugin "))
+            .find(|c| c.label.starts_with("Plugin ") && c.label != "Plugin sandbox")
             .unwrap();
         assert_eq!(detail.status, Status::Warn);
-        assert!(!detail.label.contains('\x1b'));
+        assert!(!detail.label.contains('\x1b') && !detail.label.contains('\u{202E}'));
         let msg = detail.detail.as_deref().unwrap();
-        assert!(!msg.contains('\n') && !msg.contains('\x07'));
+        assert!(!msg.contains('\n') && !msg.contains('\x07') && !msg.contains('\x1b'));
+    }
+
+    #[test]
+    fn reports_plugin_sandbox_status_and_blocks_without_warning_on_disabled_packages() {
+        // 1) Unavailable bwrap with default config & no strict plugins -> INFO (no WARN).
+        let mut s_info = base_snapshot();
+        s_info.sandbox_runtime = SandboxRuntime::Unavailable {
+            reason: "bubblewrap (bwrap) not found".into(),
+        };
+        s_info.plugins = vec![PluginCheck {
+            dir_name: "plain".into(),
+            enabled: true,
+            sandbox: Some(SandboxMode::None),
+            error: None,
+        }];
+        let c_info = evaluate(&s_info);
+        let sb_info = c_info.iter().find(|c| c.label == "Plugin sandbox").unwrap();
+        assert_eq!(sb_info.status, Status::Info);
+        assert_eq!(
+            c_info.iter().find(|c| c.label == "Plugins").unwrap().status,
+            Status::Ok
+        );
+
+        // 2) Unavailable bwrap with enabled strict plugin -> WARN on both Plugins & Plugin sandbox.
+        let mut s_strict = s_info.clone();
+        s_strict.plugins.push(PluginCheck {
+            dir_name: "locked".into(),
+            enabled: true,
+            sandbox: Some(SandboxMode::Strict),
+            error: None,
+        });
+        let c_strict = evaluate(&s_strict);
+        assert_eq!(
+            c_strict
+                .iter()
+                .find(|c| c.label == "Plugin sandbox")
+                .unwrap()
+                .status,
+            Status::Warn
+        );
+        let p_strict = c_strict.iter().find(|c| c.label == "Plugins").unwrap();
+        assert_eq!(p_strict.status, Status::Warn);
+        assert_eq!(
+            p_strict.detail.as_deref(),
+            Some("1 enabled, 0 disabled, 1 sandbox-blocked")
+        );
+        assert!(c_strict
+            .iter()
+            .any(|c| c.label == "Plugin locked" && c.status == Status::Warn));
+
+        // 3) require_sandbox = true with disabled unsandboxed plugin -> disabled does NOT warn!
+        let mut s_req = base_snapshot();
+        s_req.config_state = ConfigState::Valid {
+            plugins_enabled: true,
+            require_sandbox: true,
+            notifications_enabled: false,
+        };
+        s_req.plugins = vec![
+            PluginCheck {
+                dir_name: "disabled-plain".into(),
+                enabled: false,
+                sandbox: Some(SandboxMode::None),
+                error: None,
+            },
+            PluginCheck {
+                dir_name: "strict-ok".into(),
+                enabled: true,
+                sandbox: Some(SandboxMode::Strict),
+                error: None,
+            },
+        ];
+        let c_req = evaluate(&s_req);
+        let p_req = c_req.iter().find(|c| c.label == "Plugins").unwrap();
+        assert_eq!(p_req.status, Status::Ok);
+        assert_eq!(p_req.detail.as_deref(), Some("1 enabled, 1 disabled"));
+        let sb_req = c_req.iter().find(|c| c.label == "Plugin sandbox").unwrap();
+        assert_eq!(sb_req.status, Status::Ok);
+        assert!(sb_req
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("require_sandbox = true")));
     }
 
     #[test]
@@ -573,6 +753,7 @@ mod tests {
         let mut s2 = base_snapshot();
         s2.config_state = ConfigState::Valid {
             plugins_enabled: false,
+            require_sandbox: false,
             notifications_enabled: true,
         };
         let checks = evaluate(&s2);

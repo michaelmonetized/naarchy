@@ -10,6 +10,7 @@ pub const API_V2: u32 = 2;
 pub const MANIFEST_FILE: &str = "plugin.toml";
 pub(crate) const MAX_MANIFEST_BYTES: usize = 16 * 1024;
 const MAX_ARGS: usize = 16;
+pub const MAX_PERMISSIONS: usize = 16;
 
 /// Returns true for protocol revisions supported by this host (`api = 1` or `2`).
 pub fn is_supported_api(api: u32) -> bool {
@@ -43,6 +44,24 @@ pub enum Restart {
     Always,
 }
 
+/// Process sandboxing mode declared in `plugin.toml`.
+/// Defaults to `None` for backwards compatibility with existing `api = 1` / `api = 2` manifests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SandboxMode {
+    #[default]
+    None,
+    Strict,
+}
+
+/// Explicit capability allowlist granted to `sandbox = "strict"` plugins.
+/// Unknown permission names are rejected fail-closed at manifest parse time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Permission {
+    Network,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -59,6 +78,16 @@ pub struct Manifest {
     pub slot: Slot,
     #[serde(default)]
     pub restart: Restart,
+    #[serde(default)]
+    pub sandbox: SandboxMode,
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+}
+
+impl Manifest {
+    pub fn has_permission(&self, perm: Permission) -> bool {
+        self.permissions.contains(&perm)
+    }
 }
 
 /// A manifest that passed validation, with the program resolved on disk.
@@ -118,6 +147,17 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
     }
     if manifest.args.len() > MAX_ARGS || manifest.args.iter().any(|a| a.len() > 256) {
         return Err(format!("at most {MAX_ARGS} args of 256 bytes each"));
+    }
+    if manifest.permissions.len() > MAX_PERMISSIONS {
+        return Err(format!("at most {MAX_PERMISSIONS} permissions allowed"));
+    }
+    if !manifest.permissions.is_empty() && manifest.sandbox == SandboxMode::None {
+        return Err("permissions requires sandbox = \"strict\"".into());
+    }
+    for (idx, perm) in manifest.permissions.iter().enumerate() {
+        if manifest.permissions[..idx].contains(perm) {
+            return Err("duplicate permission in manifest".into());
+        }
     }
     Ok(manifest)
 }
@@ -246,7 +286,71 @@ exec = "bin/t3-live"
         assert_eq!(m.name, "t3-live");
         assert_eq!(m.slot, Slot::LiveActivity);
         assert_eq!(m.restart, Restart::OnFailure);
+        assert_eq!(m.sandbox, SandboxMode::None);
+        assert!(m.permissions.is_empty());
         assert!(m.args.is_empty());
+    }
+
+    #[test]
+    fn sandbox_and_permissions_parse_and_fail_closed_with_redacted_errors() {
+        // Explicit sandbox = "none" with empty permissions is valid for api 1 and api 2.
+        let explicit_none = format!("{GOOD}\nsandbox = \"none\"\npermissions = []\n");
+        let m_none = parse(&explicit_none).unwrap();
+        assert_eq!(m_none.sandbox, SandboxMode::None);
+        assert!(m_none.permissions.is_empty());
+
+        // sandbox = "strict" works under both api = 1 and api = 2, with or without "network".
+        for api_ver in [API_V1, API_V2] {
+            let base = GOOD.replace("api = 1", &format!("api = {api_ver}"));
+            let strict_empty = format!("{base}\nsandbox = \"strict\"\n");
+            let m = parse(&strict_empty).unwrap();
+            assert_eq!(m.api, api_ver);
+            assert_eq!(m.sandbox, SandboxMode::Strict);
+            assert!(!m.has_permission(Permission::Network));
+
+            let strict_net = format!("{base}\nsandbox = \"strict\"\npermissions = [\"network\"]\n");
+            let m_net = parse(&strict_net).unwrap();
+            assert_eq!(m_net.sandbox, SandboxMode::Strict);
+            assert_eq!(m_net.permissions, vec![Permission::Network]);
+            assert!(m_net.has_permission(Permission::Network));
+        }
+
+        // Non-empty permissions require sandbox = "strict" (both omitted and explicit "none").
+        for bad_none in [
+            format!("{GOOD}\npermissions = [\"network\"]\n"),
+            format!("{GOOD}\nsandbox = \"none\"\npermissions = [\"network\"]\n"),
+        ] {
+            let err = parse(&bad_none).unwrap_err();
+            assert!(err.contains("sandbox = \"strict\""), "got {err}");
+        }
+
+        // Duplicate permissions and > MAX_PERMISSIONS are rejected with static redacted errors.
+        let dup =
+            format!("{GOOD}\nsandbox = \"strict\"\npermissions = [\"network\", \"network\"]\n");
+        assert!(parse(&dup).unwrap_err().contains("duplicate permission"));
+        let too_many_list = std::iter::repeat_n("\"network\"", MAX_PERMISSIONS + 1)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let too_many = format!("{GOOD}\nsandbox = \"strict\"\npermissions = [{too_many_list}]\n");
+        assert!(parse(&too_many)
+            .unwrap_err()
+            .contains(&format!("at most {MAX_PERMISSIONS}")));
+
+        // Unknown sandbox modes and unknown/malformed permission names fail closed with zero leaks.
+        for bad in [
+            format!("{GOOD}\nsandbox = \"secret-mode-1\"\n"),
+            format!("{GOOD}\nsandbox = \"STRICT\"\n"),
+            format!("{GOOD}\nsandbox = \"\"\n"),
+            format!("{GOOD}\nsandbox = \"strict\"\npermissions = [\"secret-perm-2\"]\n"),
+            format!("{GOOD}\nsandbox = \"strict\"\npermissions = [\"dbus-read\"]\n"),
+            format!("{GOOD}\nsandbox = \"strict\"\npermissions = [\"NETWORK\"]\n"),
+            format!("{GOOD}\nsandbox = \"strict\"\npermissions = [\"\"]\n"),
+            format!("{GOOD}\nsandbox = \"strict\"\npermissions = [\"net\\nwork\"]\n"),
+        ] {
+            let err = parse(&bad).unwrap_err();
+            assert_eq!(err, format!("invalid {MANIFEST_FILE}"), "input: {bad}");
+            assert!(!err.contains("secret-"), "leaked secret in: {err}");
+        }
     }
 
     #[test]

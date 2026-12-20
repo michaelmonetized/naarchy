@@ -13,8 +13,9 @@
 //!   toggles, and cached live status inventory for native Preferences.
 
 use super::host::{FileStamp, Host, InvokeOutcome, RuntimeStatus, Sink, StatusNotify};
-use super::manifest;
+use super::manifest::{self, Permission, SandboxMode};
 use super::protocol::{sanitize_status_line, MAX_STATUS_LOG_CHARS};
+use super::sandbox::{self, SandboxDecision, SandboxProbe, SandboxRuntime};
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -32,6 +33,7 @@ pub enum PluginRunState {
     Running,
     Disabled,
     Stopped,
+    Blocked,
     Invalid,
 }
 
@@ -41,6 +43,7 @@ impl PluginRunState {
             Self::Running => "Running",
             Self::Disabled => "Disabled",
             Self::Stopped => "Stopped",
+            Self::Blocked => "Sandbox blocked",
             Self::Invalid => "Invalid",
         }
     }
@@ -53,6 +56,8 @@ pub struct PluginSummary {
     pub version: Option<String>,
     pub description: String,
     pub api: Option<u32>,
+    pub sandbox: Option<SandboxMode>,
+    pub permissions: Vec<Permission>,
     pub enabled: bool,
     pub state: PluginRunState,
     pub last_log: Option<String>,
@@ -62,6 +67,9 @@ pub struct PluginSummary {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginInventory {
     pub plugins_enabled: bool,
+    pub require_sandbox: bool,
+    pub sandbox_available: bool,
+    pub sandbox_error: Option<String>,
     pub root_error: Option<String>,
     pub plugins: Vec<PluginSummary>,
 }
@@ -72,14 +80,20 @@ struct DiscoveredEntry {
     version: Option<String>,
     description: String,
     api: Option<u32>,
+    sandbox: Option<SandboxMode>,
+    permissions: Vec<Permission>,
     enabled: bool,
     invalid_error: Option<String>,
+    blocked_error: Option<String>,
     limit_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct CachedDiscovery {
     plugins_enabled: bool,
+    require_sandbox: bool,
+    sandbox_available: bool,
+    sandbox_error: Option<String>,
     entries: Result<Vec<DiscoveredEntry>, String>,
 }
 
@@ -87,6 +101,9 @@ impl Default for CachedDiscovery {
     fn default() -> Self {
         Self {
             plugins_enabled: false,
+            require_sandbox: false,
+            sandbox_available: true,
+            sandbox_error: None,
             entries: Ok(Vec::new()),
         }
     }
@@ -100,6 +117,9 @@ fn build_inventory(
     match &discovery.entries {
         Err(err) => PluginInventory {
             plugins_enabled,
+            require_sandbox: discovery.require_sandbox,
+            sandbox_available: discovery.sandbox_available,
+            sandbox_error: discovery.sandbox_error.clone(),
             root_error: Some(err.clone()),
             plugins: Vec::new(),
         },
@@ -107,14 +127,19 @@ fn build_inventory(
             let plugins = entries
                 .iter()
                 .map(|entry| {
+                    // Strict precedence: Invalid > Disabled > !plugins_enabled (Stopped) > Blocked > Running > Stopped
                     let (state, last_log) = if let Some(err) = &entry.invalid_error {
                         (PluginRunState::Invalid, Some(err.clone()))
                     } else if !entry.enabled {
                         (PluginRunState::Disabled, None)
                     } else if !plugins_enabled {
                         (PluginRunState::Stopped, None)
+                    } else if let Some(err) = &entry.blocked_error {
+                        (PluginRunState::Blocked, Some(err.clone()))
                     } else if let Some(rt) = runtime.get(&entry.name) {
-                        if rt.running {
+                        if rt.blocked {
+                            (PluginRunState::Blocked, rt.last_log.clone())
+                        } else if rt.running {
                             (PluginRunState::Running, rt.last_log.clone())
                         } else {
                             (
@@ -130,6 +155,8 @@ fn build_inventory(
                         version: entry.version.clone(),
                         description: entry.description.clone(),
                         api: entry.api,
+                        sandbox: entry.sandbox,
+                        permissions: entry.permissions.clone(),
                         enabled: entry.enabled,
                         state,
                         last_log,
@@ -138,6 +165,9 @@ fn build_inventory(
                 .collect();
             PluginInventory {
                 plugins_enabled,
+                require_sandbox: discovery.require_sandbox,
+                sandbox_available: discovery.sandbox_available,
+                sandbox_error: discovery.sandbox_error.clone(),
                 root_error: None,
                 plugins,
             }
@@ -149,9 +179,18 @@ struct DiscoveryScan {
     entries: Result<Vec<DiscoveredEntry>, String>,
     packages: Vec<manifest::Package>,
     errors: Vec<(String, String)>,
+    sandbox_available: bool,
+    sandbox_error: Option<String>,
 }
 
-fn discover_entries(root: &Path) -> DiscoveryScan {
+fn discover_entries(
+    root: &Path,
+    plugins_enabled: bool,
+    require_sandbox: bool,
+    sandbox_probe: &SandboxProbe,
+    fresh_probe: bool,
+    cached_runtime: &mut Option<SandboxRuntime>,
+) -> DiscoveryScan {
     let found = match super::discover_checked(root) {
         Ok(found) => found,
         Err(error) => {
@@ -160,9 +199,37 @@ fn discover_entries(root: &Path) -> DiscoveryScan {
                 entries: Err(clean),
                 packages: Vec::new(),
                 errors: vec![("<root>".to_string(), error)],
+                sandbox_available: cached_runtime
+                    .as_ref()
+                    .map(SandboxRuntime::is_available)
+                    .unwrap_or(true),
+                sandbox_error: cached_runtime
+                    .as_ref()
+                    .and_then(SandboxRuntime::unavailable_reason)
+                    .map(|r| sanitize_status_line(r, MAX_STATUS_LOG_CHARS)),
             };
         }
     };
+
+    let has_strict_enabled = found.iter().any(|f| {
+        f.enabled
+            && f.package
+                .as_ref()
+                .is_ok_and(|p| p.manifest.sandbox == SandboxMode::Strict)
+    });
+    if fresh_probe && plugins_enabled && (require_sandbox || has_strict_enabled) {
+        *cached_runtime = Some(sandbox_probe.probe());
+    }
+    let sandbox_available = cached_runtime
+        .as_ref()
+        .map(SandboxRuntime::is_available)
+        .unwrap_or(true);
+    let sandbox_error = cached_runtime
+        .as_ref()
+        .and_then(SandboxRuntime::unavailable_reason)
+        .map(|r| sanitize_status_line(r, MAX_STATUS_LOG_CHARS))
+        .filter(|s| !s.is_empty());
+
     let mut entries = Vec::with_capacity(found.len());
     let mut packages = Vec::new();
     let mut errors = Vec::new();
@@ -175,17 +242,44 @@ fn discover_entries(root: &Path) -> DiscoveryScan {
                 let description =
                     sanitize_status_line(&p.manifest.description, MAX_STATUS_LOG_CHARS);
                 let api = Some(p.manifest.api);
+                let sandbox_mode = p.manifest.sandbox;
+                let permissions = p.manifest.permissions.clone();
+                let mut blocked_error = None;
                 let mut limit_error = None;
-                if f.enabled {
-                    if packages.len() < super::MAX_ACTIVE_PLUGINS {
-                        packages.push(p);
-                    } else {
-                        let msg = format!(
-                            "limit of {} active plugins reached",
-                            super::MAX_ACTIVE_PLUGINS
-                        );
-                        errors.push((f.dir_name.clone(), msg.clone()));
-                        limit_error = Some(msg);
+                if f.enabled && plugins_enabled {
+                    let decision = match (sandbox_mode, cached_runtime.as_ref()) {
+                        (SandboxMode::None, _) => sandbox::evaluate_policy(
+                            SandboxMode::None,
+                            require_sandbox,
+                            &SandboxRuntime::Unavailable {
+                                reason: String::new(),
+                            },
+                        ),
+                        (SandboxMode::Strict, Some(rt)) => {
+                            sandbox::evaluate_policy(SandboxMode::Strict, require_sandbox, rt)
+                        }
+                        // Cold-cache read-only refresh before reconcile has probed bwrap:
+                        // do not falsely mark a newly-dropped strict package Blocked.
+                        (SandboxMode::Strict, None) => SandboxDecision::Unsandboxed,
+                    };
+                    match decision {
+                        SandboxDecision::Refused(reason) => {
+                            let clean = sanitize_status_line(&reason, MAX_STATUS_LOG_CHARS);
+                            errors.push((f.dir_name.clone(), reason));
+                            blocked_error = Some(clean);
+                        }
+                        SandboxDecision::Unsandboxed | SandboxDecision::Sandboxed { .. } => {
+                            if packages.len() < super::MAX_ACTIVE_PLUGINS {
+                                packages.push(p);
+                            } else {
+                                let msg = format!(
+                                    "limit of {} active plugins reached",
+                                    super::MAX_ACTIVE_PLUGINS
+                                );
+                                errors.push((f.dir_name.clone(), msg.clone()));
+                                limit_error = Some(msg);
+                            }
+                        }
                     }
                 }
                 entries.push(DiscoveredEntry {
@@ -193,8 +287,11 @@ fn discover_entries(root: &Path) -> DiscoveryScan {
                     version,
                     description,
                     api,
+                    sandbox: Some(sandbox_mode),
+                    permissions,
                     enabled: f.enabled,
                     invalid_error: None,
+                    blocked_error,
                     limit_error,
                 });
             }
@@ -211,12 +308,15 @@ fn discover_entries(root: &Path) -> DiscoveryScan {
                     version: None,
                     description: String::new(),
                     api: None,
+                    sandbox: None,
+                    permissions: Vec::new(),
                     enabled: f.enabled,
                     invalid_error: Some(if clean_err.is_empty() {
                         "invalid plugin package".into()
                     } else {
                         clean_err
                     }),
+                    blocked_error: None,
                     limit_error: None,
                 });
             }
@@ -226,6 +326,8 @@ fn discover_entries(root: &Path) -> DiscoveryScan {
         entries: Ok(entries),
         packages,
         errors,
+        sandbox_available,
+        sandbox_error,
     }
 }
 
@@ -408,6 +510,9 @@ pub(crate) struct LoaderCore {
     plugins_dir: PathBuf,
     host: Host,
     enabled: bool,
+    require_sandbox: bool,
+    sandbox_probe: SandboxProbe,
+    last_sandbox_runtime: Option<SandboxRuntime>,
     last_snapshot: Option<DirectorySnapshot>,
     last_errors: HashMap<String, String>,
     discovery: Arc<Mutex<CachedDiscovery>>,
@@ -419,23 +524,44 @@ impl LoaderCore {
     pub(crate) fn new(plugins_dir: PathBuf, data_root: PathBuf, sink: Sink, enabled: bool) -> Self {
         let discovery = Arc::new(Mutex::new(CachedDiscovery {
             plugins_enabled: enabled,
-            entries: Ok(Vec::new()),
+            ..CachedDiscovery::default()
         }));
-        Self::with_shared(plugins_dir, data_root, sink, enabled, discovery, None)
+        Self::with_shared(
+            plugins_dir,
+            data_root,
+            sink,
+            enabled,
+            false,
+            SandboxProbe::system(),
+            discovery,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_shared(
         plugins_dir: PathBuf,
         data_root: PathBuf,
         sink: Sink,
         enabled: bool,
+        require_sandbox: bool,
+        sandbox_probe: SandboxProbe,
         discovery: Arc<Mutex<CachedDiscovery>>,
         status_notify: Option<StatusNotify>,
     ) -> Self {
         Self {
             plugins_dir,
-            host: Host::new_with_status_notify(data_root, sink, status_notify.clone()),
+            host: Host::new_with_policy(
+                data_root,
+                sink,
+                status_notify.clone(),
+                require_sandbox,
+                sandbox_probe.clone(),
+            ),
             enabled,
+            require_sandbox,
+            sandbox_probe,
+            last_sandbox_runtime: None,
             last_snapshot: None,
             last_errors: HashMap::new(),
             discovery,
@@ -449,17 +575,21 @@ impl LoaderCore {
         }
     }
 
-    pub(crate) fn set_enabled(&mut self, enabled: bool) {
-        if self.enabled == enabled {
+    /// Atomically apply both `features.plugins` and `plugins.require_sandbox`
+    /// so simultaneous config edits can never open a fail-open window.
+    pub(crate) fn set_policy(&mut self, enabled: bool, require_sandbox: bool) {
+        if self.enabled == enabled && self.require_sandbox == require_sandbox {
             return;
         }
         self.enabled = enabled;
+        self.require_sandbox = require_sandbox;
+        self.host.set_require_sandbox(require_sandbox);
         if enabled {
             self.force_reconcile(false);
         } else {
             self.last_snapshot = None;
             self.last_errors.clear();
-            self.host.reconcile(Vec::new(), false);
+            self.host.reconcile_with_runtime(Vec::new(), false, None);
             self.refresh_discovery_only();
         }
     }
@@ -478,7 +608,7 @@ impl LoaderCore {
         true
     }
 
-    /// Force a full scan + reconcile (used on initial start, `SetEnabled(true)`,
+    /// Force a full scan + reconcile (used on initial start, `SetPolicy`,
     /// and explicit `Verb::PluginReload`). Captures snapshot *before* scanning so
     /// concurrent mid-scan edits are never lost.
     pub(crate) fn force_reconcile(&mut self, restart_exited: bool) {
@@ -491,18 +621,36 @@ impl LoaderCore {
         self.scan_and_reconcile(restart_exited);
     }
 
-    /// Read-only discovery scan (starts zero plugins; used when disabled or on Preferences open).
+    /// Read-only discovery scan (starts zero plugins and spawns zero `bwrap` probes;
+    /// preserves cached sandbox status when Preferences opens).
     pub(crate) fn refresh_discovery_only(&mut self) {
-        let scan = discover_entries(&self.plugins_dir);
+        let scan = discover_entries(
+            &self.plugins_dir,
+            self.enabled,
+            self.require_sandbox,
+            &self.sandbox_probe,
+            false,
+            &mut self.last_sandbox_runtime,
+        );
         if let Ok(mut guard) = self.discovery.lock() {
             guard.plugins_enabled = self.enabled;
+            guard.require_sandbox = self.require_sandbox;
+            guard.sandbox_available = scan.sandbox_available;
+            guard.sandbox_error = scan.sandbox_error;
             guard.entries = scan.entries;
         }
         self.notify_status();
     }
 
     fn scan_and_reconcile(&mut self, restart_exited: bool) {
-        let scan = discover_entries(&self.plugins_dir);
+        let scan = discover_entries(
+            &self.plugins_dir,
+            self.enabled,
+            self.require_sandbox,
+            &self.sandbox_probe,
+            true,
+            &mut self.last_sandbox_runtime,
+        );
         let mut next_errors = HashMap::with_capacity(scan.errors.len());
         for (name, err) in scan.errors {
             if self.last_errors.get(&name) != Some(&err) {
@@ -517,9 +665,16 @@ impl LoaderCore {
         self.last_errors = next_errors;
         if let Ok(mut guard) = self.discovery.lock() {
             guard.plugins_enabled = self.enabled;
+            guard.require_sandbox = self.require_sandbox;
+            guard.sandbox_available = scan.sandbox_available;
+            guard.sandbox_error = scan.sandbox_error;
             guard.entries = scan.entries;
         }
-        self.host.reconcile(scan.packages, restart_exited);
+        self.host.reconcile_with_runtime(
+            scan.packages,
+            restart_exited,
+            self.last_sandbox_runtime.as_ref(),
+        );
         self.notify_status();
     }
 
@@ -550,7 +705,10 @@ fn sanitize_log_text(input: &str) -> String {
 }
 
 enum LoaderCmd {
-    SetEnabled(bool),
+    SetPolicy {
+        enabled: bool,
+        require_sandbox: bool,
+    },
     Reload {
         ack: Option<mpsc::SyncSender<()>>,
         ui_seq: Option<u64>,
@@ -583,7 +741,11 @@ pub struct PluginLoader {
 impl PluginLoader {
     /// Start the daemon plugin loader. Returns `None` if neither XDG dir nor `HOME`
     /// is an absolute path (fails closed rather than touching `/tmp`).
-    pub fn start(enabled: bool, event_tx: crate::services::EventTx) -> Option<Self> {
+    pub fn start(
+        enabled: bool,
+        require_sandbox: bool,
+        event_tx: crate::services::EventTx,
+    ) -> Option<Self> {
         let plugins_dir = super::plugins_dir_checked()?;
         let data_root = super::host::data_root_checked()?;
         let tx_updates = Mutex::new(event_tx.clone());
@@ -592,10 +754,12 @@ impl PluginLoader {
                 tx.send(crate::services::Event::Plugin(update));
             }
         });
-        Self::start_with_events(
+        Self::start_with_events_and_policy(
             plugins_dir,
             data_root,
             enabled,
+            require_sandbox,
+            SandboxProbe::system(),
             sink,
             Some(event_tx),
             DEFAULT_POLL_INTERVAL,
@@ -612,10 +776,12 @@ impl PluginLoader {
         poll_interval: Duration,
         reload_cooldown: Duration,
     ) -> Option<Self> {
-        Self::start_with_events(
+        Self::start_with_events_and_policy(
             plugins_dir,
             data_root,
             enabled,
+            false,
+            SandboxProbe::system(),
             sink,
             None,
             poll_interval,
@@ -623,6 +789,7 @@ impl PluginLoader {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn start_with_events(
         plugins_dir: PathBuf,
         data_root: PathBuf,
@@ -632,10 +799,36 @@ impl PluginLoader {
         poll_interval: Duration,
         reload_cooldown: Duration,
     ) -> Option<Self> {
+        Self::start_with_events_and_policy(
+            plugins_dir,
+            data_root,
+            enabled,
+            false,
+            SandboxProbe::system(),
+            sink,
+            event_tx,
+            poll_interval,
+            reload_cooldown,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_events_and_policy(
+        plugins_dir: PathBuf,
+        data_root: PathBuf,
+        enabled: bool,
+        require_sandbox: bool,
+        sandbox_probe: SandboxProbe,
+        sink: Sink,
+        event_tx: Option<crate::services::EventTx>,
+        poll_interval: Duration,
+        reload_cooldown: Duration,
+    ) -> Option<Self> {
         let (tx, rx) = mpsc::channel::<LoaderCmd>();
         let discovery = Arc::new(Mutex::new(CachedDiscovery {
             plugins_enabled: enabled,
-            entries: Ok(Vec::new()),
+            require_sandbox,
+            ..CachedDiscovery::default()
         }));
         let status_dirty = Arc::new(AtomicBool::new(false));
         let status_notify: Option<StatusNotify> = event_tx.as_ref().map(|ev_tx| {
@@ -652,6 +845,8 @@ impl PluginLoader {
             data_root,
             sink,
             enabled,
+            require_sandbox,
+            sandbox_probe,
             discovery.clone(),
             status_notify,
         );
@@ -676,8 +871,16 @@ impl PluginLoader {
         })
     }
 
+    pub fn set_policy(&self, enabled: bool, require_sandbox: bool) {
+        let _ = self.tx.send(LoaderCmd::SetPolicy {
+            enabled,
+            require_sandbox,
+        });
+    }
+
+    #[cfg(test)]
     pub fn set_enabled(&self, enabled: bool) {
-        let _ = self.tx.send(LoaderCmd::SetEnabled(enabled));
+        self.set_policy(enabled, false);
     }
 
     pub fn reload(&self, ack: Option<mpsc::SyncSender<()>>) {
@@ -806,11 +1009,14 @@ fn run_loop(
                 pending_ui_seqs.clear();
                 return;
             }
-            Some(LoaderCmd::SetEnabled(enabled)) => {
+            Some(LoaderCmd::SetPolicy {
+                enabled,
+                require_sandbox,
+            }) => {
                 if !enabled {
                     pending_reload = None;
                 }
-                core.set_enabled(enabled);
+                core.set_policy(enabled, require_sandbox);
                 if enabled {
                     last_reload = Some(Instant::now());
                 } else {
@@ -1362,6 +1568,149 @@ done
             err_inv.root_error
         );
         std::fs::set_permissions(&plugins, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        loader.shutdown();
+    }
+
+    #[test]
+    fn loader_live_require_sandbox_toggle_blocks_and_recovers_and_preserves_blocked_on_refresh() {
+        let base =
+            std::env::temp_dir().join(format!("naarchy-sbx-ldr-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(base.clone());
+        let plugins = base.join("plugins");
+        let data = base.join("data");
+
+        let live_script = "#!/bin/sh\nread hello\nprintf '{\"type\":\"activity\",\"id\":\"a\",\"title\":\"ok\"}\\n'\nread _eof\n";
+        install_fixture_api(&plugins, "plain", manifest::API_V2, live_script);
+        // Install a strict plugin too.
+        install_fixture_api(&plugins, "strictp", manifest::API_V2, live_script);
+        let strict_manifest = plugins.join("strictp/plugin.toml");
+        std::fs::write(
+            &strict_manifest,
+            "name = \"strictp\"\nversion = \"1.0\"\ndescription = \"Strict fixture\"\napi = 2\nexec = \"bin/run\"\nrestart = \"never\"\nsandbox = \"strict\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&strict_manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let (ev_tx, ev_rx) = crate::services::EventTx::pair();
+        let ev_tx_sink = Mutex::new(ev_tx.clone());
+        let sink: Sink = Arc::new(move |u| {
+            ev_tx_sink
+                .lock()
+                .unwrap()
+                .send(crate::services::Event::Plugin(u));
+        });
+
+        // Start with bwrap unavailable and require_sandbox = false:
+        // "plain" runs, "strictp" is Blocked fail-closed.
+        let loader = PluginLoader::start_with_events_and_policy(
+            plugins.clone(),
+            data,
+            true,
+            false,
+            SandboxProbe::unavailable("bubblewrap (bwrap) not found"),
+            sink,
+            Some(ev_tx),
+            Duration::from_secs(60),
+            Duration::from_millis(50),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let _ = ev_rx.recv_timeout(Duration::from_millis(50));
+            let inv = loader.inventory();
+            let plain_ok = inv
+                .plugins
+                .iter()
+                .any(|p| p.name == "plain" && p.state == PluginRunState::Running);
+            let strict_blocked = inv
+                .plugins
+                .iter()
+                .any(|p| p.name == "strictp" && p.state == PluginRunState::Blocked);
+            if plain_ok && strict_blocked {
+                break;
+            }
+        }
+        let inv1 = loader.inventory();
+        assert!(!inv1.require_sandbox);
+        assert!(!inv1.sandbox_available);
+        assert_eq!(
+            inv1.plugins
+                .iter()
+                .find(|p| p.name == "plain")
+                .unwrap()
+                .state,
+            PluginRunState::Running
+        );
+        let strict_row = inv1.plugins.iter().find(|p| p.name == "strictp").unwrap();
+        assert_eq!(strict_row.state, PluginRunState::Blocked);
+        assert_eq!(strict_row.sandbox, Some(SandboxMode::Strict));
+
+        // Opening Preferences triggers RefreshStatus: must preserve Blocked state!
+        loader.refresh_status();
+        std::thread::sleep(Duration::from_millis(80));
+        let inv_after_refresh = loader.inventory();
+        assert_eq!(
+            inv_after_refresh
+                .plugins
+                .iter()
+                .find(|p| p.name == "strictp")
+                .unwrap()
+                .state,
+            PluginRunState::Blocked,
+            "RefreshStatus must never wipe Blocked state"
+        );
+
+        // Live toggle require_sandbox = true -> stops & clears "plain" and marks it Blocked!
+        loader.set_policy(true, true);
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline2 {
+            let _ = ev_rx.recv_timeout(Duration::from_millis(50));
+            let inv = loader.inventory();
+            if inv.require_sandbox
+                && inv
+                    .plugins
+                    .iter()
+                    .any(|p| p.name == "plain" && p.state == PluginRunState::Blocked)
+            {
+                break;
+            }
+        }
+        let inv2 = loader.inventory();
+        assert!(inv2.require_sandbox);
+        let plain_blocked = inv2.plugins.iter().find(|p| p.name == "plain").unwrap();
+        assert_eq!(plain_blocked.state, PluginRunState::Blocked);
+        assert!(plain_blocked
+            .last_log
+            .as_deref()
+            .is_some_and(|l| l.contains("require_sandbox")));
+
+        // Reverse live toggle require_sandbox = false -> "plain" recovers to Running!
+        loader.set_policy(true, false);
+        let deadline3 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline3 {
+            let _ = ev_rx.recv_timeout(Duration::from_millis(50));
+            let inv = loader.inventory();
+            if !inv.require_sandbox
+                && inv
+                    .plugins
+                    .iter()
+                    .any(|p| p.name == "plain" && p.state == PluginRunState::Running)
+            {
+                break;
+            }
+        }
+        let inv3 = loader.inventory();
+        assert!(!inv3.require_sandbox);
+        assert_eq!(
+            inv3.plugins
+                .iter()
+                .find(|p| p.name == "plain")
+                .unwrap()
+                .state,
+            PluginRunState::Running
+        );
 
         loader.shutdown();
     }

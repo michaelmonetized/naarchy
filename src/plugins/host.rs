@@ -16,8 +16,9 @@
 //!   `stop_instances` helper: close `stdin` + `SIGTERM` -> shared ~1s grace ->
 //!   caller-driven `SIGKILL` under `StopSignal` lock -> bounded 500ms wait.
 
-use super::manifest::{self, Manifest, Package, Restart};
+use super::manifest::{self, Manifest, Package, Restart, SandboxMode};
 use super::protocol::{self, Message};
+use super::sandbox::{self, SandboxDecision, SandboxProbe, SandboxRuntime};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -25,6 +26,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,6 +50,7 @@ pub type StatusNotify = Arc<dyn Fn() + Send + Sync>;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeStatus {
     pub running: bool,
+    pub blocked: bool,
     pub last_log: Option<String>,
 }
 
@@ -187,6 +190,16 @@ impl FileStamp {
     }
 }
 
+/// Resolved sandbox execution plan embedded into [`PackageFingerprint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SandboxPlan {
+    Unsandboxed,
+    Sandboxed {
+        bwrap: PathBuf,
+        disable_userns: bool,
+    },
+}
+
 /// Package identity used by [`Host::reconcile`] to leave unchanged plugins untouched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageFingerprint {
@@ -195,10 +208,11 @@ pub struct PackageFingerprint {
     dir_ino: u64,
     manifest_stamp: FileStamp,
     program_stamp: FileStamp,
+    sandbox_plan: SandboxPlan,
 }
 
 impl PackageFingerprint {
-    pub(crate) fn of(package: &Package) -> Option<Self> {
+    fn of(package: &Package, sandbox_plan: SandboxPlan) -> Option<Self> {
         let dir_meta = std::fs::symlink_metadata(&package.dir).ok()?;
         let manifest_stamp = FileStamp::of(&package.dir.join(manifest::MANIFEST_FILE))?;
         let program_stamp = FileStamp::of(&package.program)?;
@@ -208,6 +222,7 @@ impl PackageFingerprint {
             dir_ino: dir_meta.ino(),
             manifest_stamp,
             program_stamp,
+            sandbox_plan,
         })
     }
 }
@@ -218,6 +233,7 @@ pub struct ReconcileReport {
     pub started: Vec<String>,
     pub reloaded: Vec<String>,
     pub stopped: Vec<String>,
+    pub blocked: Vec<(String, String)>,
     pub unchanged: usize,
 }
 
@@ -305,12 +321,110 @@ impl FencedSink {
         let notify = if let Ok(mut guard) = gate.lock() {
             if guard.active_gens.get(plugin) == Some(&generation) {
                 let entry = guard.statuses.entry(plugin.to_string()).or_default();
+                let mut changed = false;
                 if entry.running != running {
                     entry.running = running;
+                    changed = true;
+                }
+                if running && entry.blocked {
+                    entry.blocked = false;
+                    changed = true;
+                }
+                if changed {
                     guard.status_notify.clone()
                 } else {
                     None
                 }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
+    fn set_blocked_with_log(
+        gate: &Mutex<Self>,
+        plugin: &str,
+        generation: u64,
+        raw_log: Option<&str>,
+    ) {
+        let clean = raw_log
+            .map(|line| protocol::sanitize_status_line(line, protocol::MAX_STATUS_LOG_CHARS))
+            .filter(|s| !s.is_empty());
+        let notify = if let Ok(mut guard) = gate.lock() {
+            if guard.active_gens.get(plugin) == Some(&generation) {
+                let entry = guard.statuses.entry(plugin.to_string()).or_default();
+                let mut changed = false;
+                if entry.running {
+                    entry.running = false;
+                    changed = true;
+                }
+                if !entry.blocked {
+                    entry.blocked = true;
+                    changed = true;
+                }
+                if let Some(msg) = clean {
+                    if entry.last_log.as_deref() != Some(msg.as_str()) {
+                        entry.last_log = Some(msg);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    guard.status_notify.clone()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
+    fn set_policy_blocked(gate: &Mutex<Self>, plugin: &str, raw_reason: &str) {
+        let clean = protocol::sanitize_status_line(raw_reason, protocol::MAX_STATUS_LOG_CHARS);
+        let notify = if let Ok(mut guard) = gate.lock() {
+            guard.active_gens.remove(plugin);
+            (guard.sink)(Update::Clear {
+                plugin: plugin.to_string(),
+                id: None,
+            });
+            let next = RuntimeStatus {
+                running: false,
+                blocked: true,
+                last_log: (!clean.is_empty()).then_some(clean),
+            };
+            let changed = guard.statuses.get(plugin) != Some(&next);
+            guard.statuses.insert(plugin.to_string(), next);
+            if changed {
+                guard.status_notify.clone()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(notify) = notify {
+            notify();
+        }
+    }
+
+    fn retain_status_keys(gate: &Mutex<Self>, keep: &HashSet<&str>) {
+        let notify = if let Ok(mut guard) = gate.lock() {
+            let before = guard.statuses.len();
+            guard
+                .statuses
+                .retain(|name, _| keep.contains(name.as_str()));
+            if guard.statuses.len() != before {
+                guard.status_notify.clone()
             } else {
                 None
             }
@@ -397,6 +511,7 @@ struct StopState {
     stopped: bool,
     killed: bool,
     finished: bool,
+    sandboxed: bool,
     pgid: Option<u32>,
     stdin: Option<ChildStdin>,
     stdin_nonblock: bool,
@@ -415,6 +530,7 @@ impl StopSignal {
                 stopped: false,
                 killed: false,
                 finished: false,
+                sandboxed: false,
                 pgid: None,
                 stdin: None,
                 stdin_nonblock: false,
@@ -439,9 +555,16 @@ impl StopSignal {
             }
             state.stopped = true;
             state.stdin_nonblock = false;
-            drop(state.stdin.take());
+            let had_stdin = state.stdin.take().is_some();
             if let Some(pgid) = state.pgid {
-                signal_target(pgid, SIGTERM, self.isolate_pgrp);
+                // Under bubblewrap, SIGTERM terminates bwrap immediately and
+                // --die-with-parent SIGKILLs the PID namespace before the plugin
+                // can observe stdin EOF and flush /data. Drop stdin first so
+                // cooperative sandboxed plugins exit cleanly during stop_grace;
+                // uncooperative ones escalate to SIGKILL in force_kill_if_running().
+                if !(state.sandboxed && had_stdin) {
+                    signal_target(pgid, SIGTERM, self.isolate_pgrp);
+                }
             }
             self.cvar.notify_all();
         }
@@ -498,6 +621,7 @@ impl StopSignal {
     fn mark_finished(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.finished = true;
+            state.sandboxed = false;
             state.pgid = None;
             state.stdin_nonblock = false;
             drop(state.stdin.take());
@@ -635,6 +759,8 @@ pub struct Host {
     entries: HashMap<String, SupervisedEntry>,
     active_stops: Mutex<Vec<Arc<StopSignal>>>,
     rate_limiter: ActionRateLimiter,
+    require_sandbox: Arc<AtomicBool>,
+    sandbox_probe: SandboxProbe,
     next_gen: u64,
     next_invoke_seq: u64,
     isolate_pgrp: bool,
@@ -645,13 +771,15 @@ impl Host {
     /// Create an empty daemon host (process-group isolated).
     #[cfg(test)]
     pub fn new(data_root: PathBuf, sink: Sink) -> Self {
-        Self::new_with_status_notify(data_root, sink, None)
+        Self::new_with_policy(data_root, sink, None, false, SandboxProbe::system())
     }
 
-    pub fn new_with_status_notify(
+    pub fn new_with_policy(
         data_root: PathBuf,
         sink: Sink,
         status_notify: Option<StatusNotify>,
+        require_sandbox: bool,
+        sandbox_probe: SandboxProbe,
     ) -> Self {
         Self {
             data_root,
@@ -659,11 +787,18 @@ impl Host {
             entries: HashMap::new(),
             active_stops: Mutex::new(Vec::new()),
             rate_limiter: ActionRateLimiter::default(),
+            require_sandbox: Arc::new(AtomicBool::new(require_sandbox)),
+            sandbox_probe,
             next_gen: 0,
             next_invoke_seq: 0,
             isolate_pgrp: true,
             stop_grace: DEFAULT_STOP_GRACE,
         }
+    }
+
+    pub fn set_require_sandbox(&mut self, require_sandbox: bool) {
+        self.require_sandbox
+            .store(require_sandbox, Ordering::SeqCst);
     }
 
     #[cfg(test)]
@@ -672,22 +807,64 @@ impl Host {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_sandbox_policy(
+        mut self,
+        require_sandbox: bool,
+        probe: SandboxProbe,
+    ) -> Self {
+        self.require_sandbox
+            .store(require_sandbox, Ordering::SeqCst);
+        self.sandbox_probe = probe;
+        self
+    }
+
     /// Start one plugin in the caller's process group (for `naarchy plugin run`
-    /// so terminal Ctrl-C reaches the plugin directly).
-    pub fn start_foreground(package: Package, data_root: PathBuf, sink: Sink) -> Self {
+    /// so terminal Ctrl-C reaches the plugin directly). Enforces sandbox policy
+    /// fail-closed before spawning so callers never deadlock waiting on stdout.
+    pub fn start_foreground(
+        package: Package,
+        data_root: PathBuf,
+        require_sandbox: bool,
+        sandbox_probe: SandboxProbe,
+        sink: Sink,
+    ) -> Result<Self, String> {
+        let runtime = if package.manifest.sandbox == SandboxMode::Strict {
+            sandbox_probe.probe()
+        } else {
+            SandboxRuntime::Unavailable {
+                reason: String::new(),
+            }
+        };
+        if let SandboxDecision::Refused(reason) =
+            sandbox::evaluate_policy(package.manifest.sandbox, require_sandbox, &runtime)
+        {
+            return Err(reason);
+        }
         let mut host = Self {
             data_root,
             gate: FencedSink::new(sink, None),
             entries: HashMap::new(),
             active_stops: Mutex::new(Vec::new()),
             rate_limiter: ActionRateLimiter::default(),
+            require_sandbox: Arc::new(AtomicBool::new(require_sandbox)),
+            sandbox_probe,
             next_gen: 0,
             next_invoke_seq: 0,
             isolate_pgrp: false,
             stop_grace: DEFAULT_STOP_GRACE,
         };
-        host.reconcile(vec![package], false);
-        host
+        let report = host.reconcile_with_runtime(vec![package], false, Some(&runtime));
+        if report.started.is_empty() {
+            let reason = report
+                .blocked
+                .into_iter()
+                .next()
+                .map(|(_, r)| r)
+                .unwrap_or_else(|| "could not start plugin".into());
+            return Err(reason);
+        }
+        Ok(host)
     }
 
     /// Snapshot live generation-fenced supervisor statuses for every active entry.
@@ -787,24 +964,75 @@ impl Host {
         host
     }
 
-    /// Reconcile running plugins against `packages`.
-    ///
-    /// - Removed packages are stopped (stdin EOF + `SIGTERM` -> bounded `SIGKILL`)
-    ///   and cleared from `Board`.
-    /// - Modified packages (`PackageFingerprint` diff), or exited packages when
-    ///   `restart_exited == true`, are stopped and reaped BEFORE starting the
-    ///   replacement so old/new instances never race on `$NAARCHY_PLUGIN_DATA`.
-    /// - Unchanged packages (including cleanly exited `restart = "never"` entries
-    ///   when `!restart_exited`) are left untouched.
+    /// Reconcile running plugins against `packages` (probing `bwrap` at most once
+    /// when any package needs strict sandboxing).
+    #[cfg(test)]
     pub fn reconcile(&mut self, packages: Vec<Package>, restart_exited: bool) -> ReconcileReport {
+        self.reconcile_with_runtime(packages, restart_exited, None)
+    }
+
+    /// Reconcile running plugins against `packages` using an optional pre-probed
+    /// [`SandboxRuntime`] so `LoaderCore` and `Host` probe `bwrap` at most once per cycle.
+    ///
+    /// - Refused packages (missing/broken `bwrap` or `plugins.require_sandbox = true`
+    ///   for `sandbox = "none"`) are excluded fail-closed, stopped if previously running,
+    ///   and recorded in `report.blocked` and `RuntimeStatus.blocked`.
+    /// - Removed packages are stopped (stdin EOF -> bounded `SIGKILL`) and cleared.
+    /// - Modified packages (`PackageFingerprint` diff, including sandbox plan), or exited
+    ///   packages when `restart_exited == true`, are stopped and reaped BEFORE starting
+    ///   the replacement so old/new instances never race on `$NAARCHY_PLUGIN_DATA`.
+    pub fn reconcile_with_runtime(
+        &mut self,
+        packages: Vec<Package>,
+        restart_exited: bool,
+        runtime_override: Option<&SandboxRuntime>,
+    ) -> ReconcileReport {
         let mut report = ReconcileReport::default();
+        let require_sandbox = self.require_sandbox.load(Ordering::SeqCst);
+        let needs_strict = packages
+            .iter()
+            .any(|p| p.manifest.sandbox == SandboxMode::Strict);
+        let probed_runtime;
+        let runtime = if let Some(rt) = runtime_override {
+            rt
+        } else if needs_strict {
+            probed_runtime = self.sandbox_probe.probe();
+            &probed_runtime
+        } else {
+            probed_runtime = SandboxRuntime::Unavailable {
+                reason: String::new(),
+            };
+            &probed_runtime
+        };
+
         let mut desired: Vec<(Package, PackageFingerprint)> = Vec::new();
+        let mut blocked: Vec<(String, String)> = Vec::new();
         let mut seen = HashSet::new();
         for pkg in packages {
             if !seen.insert(pkg.manifest.name.clone()) {
                 continue;
             }
-            if let Some(fp) = PackageFingerprint::of(&pkg) {
+            let plan =
+                match sandbox::evaluate_policy(pkg.manifest.sandbox, require_sandbox, runtime) {
+                    SandboxDecision::Unsandboxed => SandboxPlan::Unsandboxed,
+                    SandboxDecision::Sandboxed {
+                        bwrap,
+                        disable_userns,
+                    } => SandboxPlan::Sandboxed {
+                        bwrap,
+                        disable_userns,
+                    },
+                    SandboxDecision::Refused(reason) => {
+                        log::warn!(
+                            "plugin {} refused by sandbox policy: {}",
+                            sanitize_log_line(&pkg.manifest.name),
+                            sanitize_log_line(&reason)
+                        );
+                        blocked.push((pkg.manifest.name.clone(), reason));
+                        continue;
+                    }
+                };
+            if let Some(fp) = PackageFingerprint::of(&pkg, plan) {
                 desired.push((pkg, fp));
             }
         }
@@ -836,7 +1064,7 @@ impl Host {
             }
         }
 
-        // Fence removed & replaced plugins immediately, then stop all in parallel.
+        // Fence removed, blocked, & replaced plugins immediately, then stop all in parallel.
         let mut stop_signals = Vec::with_capacity(to_stop_names.len() + to_replace.len());
         for name in &to_stop_names {
             FencedSink::remove_and_clear(&self.gate, name);
@@ -854,6 +1082,12 @@ impl Host {
         }
         stop_instances(&stop_signals, self.stop_grace);
 
+        // Record fail-closed policy blocks in FencedSink and drop stale status keys.
+        for (name, reason) in &blocked {
+            FencedSink::set_policy_blocked(&self.gate, name, reason);
+        }
+        report.blocked = blocked;
+
         // Start replacements (old instances are now reaped & already cleared) and brand-new packages.
         for (pkg, fp) in to_replace {
             let name = pkg.manifest.name.clone();
@@ -870,6 +1104,9 @@ impl Host {
 
         self.sync_active_stops();
         let active_names: HashSet<&str> = self.entries.keys().map(String::as_str).collect();
+        let mut keep_status = active_names.clone();
+        keep_status.extend(report.blocked.iter().map(|(n, _)| n.as_str()));
+        FencedSink::retain_status_keys(&self.gate, &keep_status);
         self.rate_limiter.retain_plugins(&active_names);
         report
     }
@@ -884,6 +1121,7 @@ impl Host {
         let generation = self.next_gen;
         let name = package.manifest.name.clone();
         let api = package.manifest.api;
+        let initial_plan = fingerprint.sandbox_plan.clone();
         let stop = StopSignal::new(self.isolate_pgrp);
         FencedSink::register(&self.gate, &name, generation, clear_existing);
 
@@ -893,6 +1131,9 @@ impl Host {
             generation,
             gate: self.gate.clone(),
             stop: stop.clone(),
+            require_sandbox: self.require_sandbox.clone(),
+            sandbox_probe: self.sandbox_probe.clone(),
+            initial_plan,
         };
         let thread_name = format!("naarchy-plugin-{name}");
         match std::thread::Builder::new()
@@ -1008,11 +1249,25 @@ struct Runner {
     generation: u64,
     gate: Arc<Mutex<FencedSink>>,
     stop: Arc<StopSignal>,
+    require_sandbox: Arc<AtomicBool>,
+    sandbox_probe: SandboxProbe,
+    initial_plan: SandboxPlan,
 }
 
 struct RunOutcome {
     success: bool,
+    fatal_sandbox: bool,
     error: Option<String>,
+}
+
+impl RunOutcome {
+    fn fatal_sandbox(reason: impl Into<String>) -> Self {
+        Self {
+            success: false,
+            fatal_sandbox: true,
+            error: Some(reason.into()),
+        }
+    }
 }
 
 impl Runner {
@@ -1051,7 +1306,7 @@ impl Runner {
             }
             attempt += 1;
             let started = Instant::now();
-            let outcome = self.run_once();
+            let outcome = self.run_once(attempt);
             FencedSink::emit_if_current(
                 &self.gate,
                 &name,
@@ -1061,6 +1316,19 @@ impl Runner {
                     id: None,
                 },
             );
+            if outcome.fatal_sandbox {
+                if !self.stop.is_stopped() {
+                    FencedSink::set_blocked_with_log(
+                        &self.gate,
+                        &name,
+                        self.generation,
+                        outcome.error.as_deref(),
+                    );
+                } else {
+                    FencedSink::set_running(&self.gate, &name, self.generation, false);
+                }
+                break;
+            }
             let restart = match self.package.manifest.restart {
                 Restart::Never => false,
                 Restart::OnFailure => !outcome.success,
@@ -1100,8 +1368,55 @@ impl Runner {
         }
     }
 
-    fn run_once(&self) -> RunOutcome {
+    fn resolve_launch_plan(&self, attempt: u64) -> Result<SandboxPlan, String> {
+        let req = self.require_sandbox.load(Ordering::SeqCst);
+        if attempt == 1 {
+            if req && self.package.manifest.sandbox == SandboxMode::None {
+                return Err(
+                    "requires sandbox = \"strict\" (plugins.require_sandbox = true)".into(),
+                );
+            }
+            if self.package.manifest.sandbox == SandboxMode::Strict
+                && matches!(self.initial_plan, SandboxPlan::Unsandboxed)
+            {
+                return Err("sandbox = \"strict\" requires bubblewrap".into());
+            }
+            return Ok(self.initial_plan.clone());
+        }
+        let runtime = if self.package.manifest.sandbox == SandboxMode::Strict {
+            self.sandbox_probe.probe()
+        } else {
+            SandboxRuntime::Unavailable {
+                reason: String::new(),
+            }
+        };
+        match sandbox::evaluate_policy(self.package.manifest.sandbox, req, &runtime) {
+            SandboxDecision::Unsandboxed => Ok(SandboxPlan::Unsandboxed),
+            SandboxDecision::Sandboxed {
+                bwrap,
+                disable_userns,
+            } => Ok(SandboxPlan::Sandboxed {
+                bwrap,
+                disable_userns,
+            }),
+            SandboxDecision::Refused(reason) => Err(reason),
+        }
+    }
+
+    fn run_once(&self, attempt: u64) -> RunOutcome {
         let name = &self.package.manifest.name;
+        // Enforce sandbox policy fail-closed BEFORE creating plugin data directories.
+        let plan = match self.resolve_launch_plan(attempt) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                log::warn!(
+                    "plugin {name} refused by sandbox policy: {}",
+                    sanitize_log_line(&reason)
+                );
+                return RunOutcome::fatal_sandbox(reason);
+            }
+        };
+
         if let Some(parent) = self.data_root.parent() {
             match super::check_parent_dir(&self.data_root) {
                 Ok(true) => {}
@@ -1113,6 +1428,7 @@ impl Runner {
                         );
                         return RunOutcome {
                             success: false,
+                            fatal_sandbox: false,
                             error: Some("plugin data parent directory unsafe".into()),
                         };
                     }
@@ -1124,6 +1440,7 @@ impl Runner {
                     );
                     return RunOutcome {
                         success: false,
+                        fatal_sandbox: false,
                         error: Some("plugin data parent directory unsafe".into()),
                     };
                 }
@@ -1136,6 +1453,7 @@ impl Runner {
             );
             return RunOutcome {
                 success: false,
+                fatal_sandbox: false,
                 error: Some("plugin data directory unsafe".into()),
             };
         }
@@ -1147,27 +1465,55 @@ impl Runner {
             );
             return RunOutcome {
                 success: false,
+                fatal_sandbox: false,
                 error: Some("plugin data directory unsafe".into()),
             };
         }
         if self.stop.is_stopped() {
             return RunOutcome {
                 success: true,
+                fatal_sandbox: false,
                 error: None,
             };
         }
 
         let api = self.package.manifest.api;
-        let mut cmd = Command::new(&self.package.program);
-        cmd.args(&self.package.manifest.args)
-            .current_dir(&self.package.dir)
-            .env("NAARCHY_API", api.to_string())
-            .env("NAARCHY_PLUGIN", name)
-            .env("NAARCHY_PLUGIN_DIR", &self.package.dir)
-            .env("NAARCHY_PLUGIN_DATA", &data)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let (mut cmd, sandboxed) = match plan {
+            SandboxPlan::Sandboxed {
+                bwrap,
+                disable_userns,
+            } => match sandbox::build_bwrap_command(&bwrap, disable_userns, &self.package, &data) {
+                Ok(cmd) => (cmd, true),
+                Err(reason) => {
+                    log::warn!(
+                        "plugin {name} sandbox setup refused: {}",
+                        sanitize_log_line(&reason)
+                    );
+                    return RunOutcome::fatal_sandbox(reason);
+                }
+            },
+            SandboxPlan::Unsandboxed => {
+                // Belt-and-suspenders guard: never execute unsandboxed if strict or required.
+                if self.package.manifest.sandbox == SandboxMode::Strict
+                    || self.require_sandbox.load(Ordering::SeqCst)
+                {
+                    return RunOutcome::fatal_sandbox(
+                        "requires sandbox = \"strict\" (plugins.require_sandbox = true)",
+                    );
+                }
+                let mut cmd = Command::new(&self.package.program);
+                cmd.args(&self.package.manifest.args)
+                    .current_dir(&self.package.dir)
+                    .env("NAARCHY_API", api.to_string())
+                    .env("NAARCHY_PLUGIN", name)
+                    .env("NAARCHY_PLUGIN_DIR", &self.package.dir)
+                    .env("NAARCHY_PLUGIN_DATA", &data)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                (cmd, false)
+            }
+        };
         if self.stop.isolate_pgrp {
             cmd.process_group(0);
         }
@@ -1176,8 +1522,15 @@ impl Runner {
             Ok(child) => child,
             Err(error) => {
                 log::warn!("plugin {name} failed to start: {error}");
+                if sandboxed {
+                    return RunOutcome::fatal_sandbox(format!(
+                        "bubblewrap failed to start ({})",
+                        error.kind()
+                    ));
+                }
                 return RunOutcome {
                     success: false,
+                    fatal_sandbox: false,
                     error: Some(format!("failed to start ({})", error.kind())),
                 };
             }
@@ -1207,16 +1560,20 @@ impl Runner {
             }
         }
 
-        // Register (pgid, stdin) under StopSignal; if stopped mid-spawn, terminate immediately.
+        // Register (pgid, stdin, sandboxed) under StopSignal; if stopped mid-spawn, terminate cleanly.
         let mut started_live = false;
         if let Ok(mut state) = self.stop.state.lock() {
             state.pgid = Some(pid);
+            state.sandboxed = sandboxed;
             if state.killed {
                 drop(stdin);
                 signal_target(pid, SIGKILL, self.stop.isolate_pgrp);
             } else if state.stopped {
+                let had_stdin = stdin.is_some();
                 drop(stdin);
-                signal_target(pid, SIGTERM, self.stop.isolate_pgrp);
+                if !(sandboxed && had_stdin) {
+                    signal_target(pid, SIGTERM, self.stop.isolate_pgrp);
+                }
             } else {
                 state.stdin = stdin;
                 state.stdin_nonblock = stdin_nonblock;
@@ -1281,6 +1638,7 @@ impl Runner {
                 let done = if let Ok(mut state) = self.stop.state.lock() {
                     match child.try_wait() {
                         Ok(Some(status)) => {
+                            state.sandboxed = false;
                             state.pgid = None;
                             state.stdin_nonblock = false;
                             drop(state.stdin.take());
@@ -1288,6 +1646,7 @@ impl Runner {
                         }
                         Ok(None) => None,
                         Err(e) => {
+                            state.sandboxed = false;
                             state.pgid = None;
                             state.stdin_nonblock = false;
                             drop(state.stdin.take());
@@ -1313,6 +1672,7 @@ impl Runner {
                 if self.stop.isolate_pgrp {
                     signal_target(pid, SIGKILL, true);
                 }
+                state.sandboxed = false;
                 state.pgid = None;
                 state.stdin_nonblock = false;
                 drop(state.stdin.take());
@@ -1334,17 +1694,20 @@ impl Runner {
                     log::warn!("plugin {name} exited with {status}");
                     RunOutcome {
                         success: false,
+                        fatal_sandbox: false,
                         error: Some(format!("exited with {status}")),
                     }
                 } else {
                     RunOutcome {
                         success: status.success(),
+                        fatal_sandbox: false,
                         error: None,
                     }
                 }
             }
             Err(_) => RunOutcome {
                 success: false,
+                fatal_sandbox: false,
                 error: Some("plugin process failed".into()),
             },
         }
@@ -1771,6 +2134,7 @@ mod tests {
             statuses.get("p"),
             Some(&RuntimeStatus {
                 running: true,
+                blocked: false,
                 last_log: Some("gen-2 ok".into()),
             })
         );
@@ -2064,5 +2428,518 @@ time.sleep(30)
             crash_st.last_log
         );
         host.shutdown();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_pkg_full(
+        root: &Path,
+        name: &str,
+        api: u32,
+        restart: &str,
+        sandbox: &str,
+        permissions: &[&str],
+        args: &[&str],
+        script: &str,
+    ) -> Package {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let perms = permissions
+            .iter()
+            .map(|p| format!("\"{p}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let args_toml = args
+            .iter()
+            .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let manifest_path = dir.join("plugin.toml");
+        std::fs::write(
+            &manifest_path,
+            format!(
+                "name = \"{name}\"\nversion = \"1\"\napi = {api}\nexec = \"run\"\nargs = [{args_toml}]\nrestart = \"{restart}\"\nsandbox = \"{sandbox}\"\npermissions = [{perms}]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let run = dir.join("run");
+        std::fs::write(&run, script).unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+        manifest::load(&dir).unwrap()
+    }
+
+    #[test]
+    fn sandbox_policy_refuses_unsandboxed_and_missing_bwrap_fail_closed_without_running() {
+        let base =
+            std::env::temp_dir().join(format!("naarchy-sbx-fc-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(base.clone());
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let sentinel_none = base.join("none-ran");
+        let sentinel_strict = base.join("strict-ran");
+        let pkg_none = write_pkg_full(
+            &base,
+            "unsandboxed",
+            manifest::API_V2,
+            "always",
+            "none",
+            &[],
+            &[],
+            &format!("#!/bin/sh\nprintf ran > '{}'\n", sentinel_none.display()),
+        );
+        let pkg_strict = write_pkg_full(
+            &base,
+            "strict-pkg",
+            manifest::API_V2,
+            "always",
+            "strict",
+            &[],
+            &[],
+            &format!("#!/bin/sh\nprintf ran > '{}'\n", sentinel_strict.display()),
+        );
+
+        // 1) require_sandbox = true refuses sandbox = "none" fail-closed (never executes binary).
+        let (sink, _rx) = test_sink();
+        let mut host = Host::new(base.join("data"), sink).with_sandbox_policy(
+            true,
+            SandboxProbe::unavailable("bubblewrap (bwrap) not found"),
+        );
+        let report = host.reconcile(vec![pkg_none.clone(), pkg_strict.clone()], false);
+        assert!(report.started.is_empty(), "{report:?}");
+        assert_eq!(report.blocked.len(), 2, "{report:?}");
+        assert!(
+            !sentinel_none.exists(),
+            "unsandboxed binary must never execute"
+        );
+        assert!(
+            !sentinel_strict.exists(),
+            "strict binary must never downgrade"
+        );
+        assert!(!base.join("data/unsandboxed").exists());
+        assert!(!base.join("data/strict-pkg").exists());
+
+        let statuses = host.runtime_statuses();
+        let none_st = statuses.get("unsandboxed").unwrap();
+        assert!(!none_st.running && none_st.blocked);
+        assert!(none_st
+            .last_log
+            .as_deref()
+            .is_some_and(|l| l.contains("require_sandbox")));
+        let strict_st = statuses.get("strict-pkg").unwrap();
+        assert!(!strict_st.running && strict_st.blocked);
+        assert!(strict_st
+            .last_log
+            .as_deref()
+            .is_some_and(|l| l.contains("bwrap")));
+
+        // Host::invoke on a blocked plugin returns NotRunning.
+        assert_eq!(
+            host.invoke("strict-pkg", "a", "tok"),
+            InvokeOutcome::NotRunning
+        );
+
+        // 2) start_foreground refuses fail-closed without deadlocking.
+        let (fg_sink, _fg_rx) = test_sink();
+        let fg_none = Host::start_foreground(
+            pkg_none,
+            base.join("data"),
+            true,
+            SandboxProbe::system(),
+            fg_sink.clone(),
+        );
+        assert!(fg_none.is_err());
+        let fg_strict = Host::start_foreground(
+            pkg_strict,
+            base.join("data"),
+            false,
+            SandboxProbe::unavailable("bubblewrap (bwrap) not found"),
+            fg_sink,
+        );
+        assert!(fg_strict.is_err());
+        host.shutdown();
+    }
+
+    #[test]
+    fn real_bwrap_strict_api2_round_trip_invoke_and_graceful_teardown() {
+        let base =
+            std::env::temp_dir().join(format!("naarchy-bwrap-rt-{}", crate::shelf_store::new_id()));
+        let _cleanup = Cleanup(base.clone());
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let script = r#"#!/bin/sh
+read hello
+case "$hello" in *'"api":2'*) ;; *) exit 3;; esac
+[ "$NAARCHY_API" = "2" ] || exit 4
+[ "$NAARCHY_PLUGIN_DIR" = "/plugin" ] || exit 5
+[ "$NAARCHY_PLUGIN_DATA" = "/data" ] || exit 6
+[ "$HOME" = "/data" ] || exit 7
+printf 'started' > "$NAARCHY_PLUGIN_DATA/state.txt" || exit 8
+printf '{"type":"activity","id":"live","title":"sandboxed","detail":"ready","action":{"kind":"invoke","token":"ping"}}\n'
+while IFS= read -r line; do
+  printf '{"type":"activity","id":"echo","title":"invoked","detail":"%s"}\n' "$(printf '%s' "$line" | tr '"' "'")"
+done
+printf 'clean-eof' > "$NAARCHY_PLUGIN_DATA/eof.txt"
+"#;
+        let pkg = write_pkg_full(
+            &base,
+            "sbx-api2",
+            manifest::API_V2,
+            "never",
+            "strict",
+            &[],
+            &[],
+            script,
+        );
+
+        let (sink, rx) = test_sink();
+        let mut host = Host::new(base.join("data"), sink)
+            .with_stop_grace(Duration::from_secs(2))
+            .with_sandbox_policy(true, SandboxProbe::system());
+        let rep = host.reconcile(vec![pkg], false);
+        assert_eq!(rep.started, vec!["sbx-api2"]);
+        assert!(rep.blocked.is_empty());
+
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Update::Upsert { plugin, activity } => {
+                assert_eq!(plugin, "sbx-api2");
+                assert_eq!(activity.title, "sandboxed");
+                assert_eq!(
+                    activity.action,
+                    Some(protocol::Action::Invoke {
+                        token: "ping".into()
+                    })
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Deliver API 2 invoke through bwrap stdin pipe.
+        assert_eq!(
+            host.invoke("sbx-api2", "live", "ping"),
+            InvokeOutcome::Sent { seq: 1 }
+        );
+        let echoed = loop {
+            if let Update::Upsert { plugin, activity } =
+                rx.recv_timeout(Duration::from_secs(10)).unwrap()
+            {
+                if plugin == "sbx-api2" && activity.id == "echo" {
+                    break activity.detail;
+                }
+            }
+        };
+        assert!(echoed.contains("'type':'invoke'") && echoed.contains("'token':'ping'"));
+
+        // Capture bwrap outer PID before shutdown, then verify graceful stdin-EOF flush & full reap.
+        let bwrap_pid = host
+            .entries
+            .get("sbx-api2")
+            .and_then(|e| e.stop.state.lock().ok().and_then(|s| s.pgid))
+            .expect("expected live bwrap pid");
+
+        host.reconcile(vec![], false);
+        assert_eq!(
+            std::fs::read_to_string(base.join("data/sbx-api2/state.txt")).unwrap(),
+            "started"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("data/sbx-api2/eof.txt")).unwrap(),
+            "clean-eof",
+            "sandboxed plugin must receive graceful stdin EOF to flush /data before kill"
+        );
+        assert!(
+            !Path::new(&format!("/proc/{bwrap_pid}")).exists(),
+            "bwrap pid {bwrap_pid} must be fully terminated and reaped"
+        );
+        host.shutdown();
+    }
+
+    #[test]
+    fn real_bwrap_strict_enforces_fs_env_and_network_isolation_non_vacuously() {
+        use std::net::TcpListener;
+        use std::os::unix::net::UnixListener;
+
+        let base = std::env::temp_dir().join(format!(
+            "naarchy-bwrap-iso-{}",
+            crate::shelf_store::new_id()
+        ));
+        let _cleanup = Cleanup(base.clone());
+        std::fs::create_dir_all(base.join("fake-config")).unwrap();
+        std::fs::create_dir_all(base.join("fake-data")).unwrap();
+        std::fs::create_dir_all(base.join("fake-ssh")).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Host-verified decoy files & socket (proving tests are non-vacuous!).
+        let decoy_cfg = base.join("fake-config/config.toml");
+        let decoy_clip = base.join("fake-data/clipboard.json");
+        let decoy_shelf = base.join("fake-data/shelf.json");
+        let decoy_ssh = base.join("fake-ssh/id_decoy");
+        std::fs::write(&decoy_cfg, "HOST_CFG_SECRET").unwrap();
+        std::fs::write(&decoy_clip, "HOST_CLIP_SECRET").unwrap();
+        std::fs::write(&decoy_shelf, "HOST_SHELF_SECRET").unwrap();
+        std::fs::write(&decoy_ssh, "HOST_SSH_SECRET").unwrap();
+
+        // Decoy file directly in real host /tmp (cleaned up via Drop guard).
+        struct FileGuard(PathBuf);
+        impl Drop for FileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let tmp_decoy_name = format!("naarchy-host-decoy-{}", crate::shelf_store::new_id());
+        let host_tmp_decoy = PathBuf::from("/tmp").join(&tmp_decoy_name);
+        let _decoy_guard = FileGuard(host_tmp_decoy.clone());
+        std::fs::write(&host_tmp_decoy, "HOST_TMP_DECOY").unwrap();
+        let sbx_tmp_marker = format!("naarchy-sbx-only-{}", crate::shelf_store::new_id());
+        let host_sbx_tmp_path = PathBuf::from("/tmp").join(&sbx_tmp_marker);
+        let _sbx_tmp_guard = FileGuard(host_sbx_tmp_path.clone());
+
+        // Live Unix socket on host (using short /tmp path well under SUN_LEN).
+        let sock_path = PathBuf::from(format!("/tmp/na-iso-{}.sock", crate::shelf_store::new_id()));
+        let _sock_guard = FileGuard(sock_path.clone());
+        let _unix_listener = UnixListener::bind(&sock_path).unwrap();
+
+        // Verify host can read every decoy & connect to the Unix socket BEFORE launching sandbox.
+        assert_eq!(
+            std::fs::read_to_string(&decoy_cfg).unwrap(),
+            "HOST_CFG_SECRET"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&decoy_clip).unwrap(),
+            "HOST_CLIP_SECRET"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&decoy_shelf).unwrap(),
+            "HOST_SHELF_SECRET"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&decoy_ssh).unwrap(),
+            "HOST_SSH_SECRET"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&host_tmp_decoy).unwrap(),
+            "HOST_TMP_DECOY"
+        );
+        assert!(std::os::unix::net::UnixStream::connect(&sock_path).is_ok());
+
+        // Offline-safe host loopback TCP listener to test network isolation vs --share-net.
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp_listener.local_addr().unwrap().port();
+        tcp_listener.set_nonblocking(true).unwrap();
+        let stop_accept = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_accept_bg = stop_accept.clone();
+        let accepted_bg = accepted.clone();
+        let tcp_thread = std::thread::spawn(move || {
+            while !stop_accept_bg.load(Ordering::Relaxed) {
+                match tcp_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        accepted_bg.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(b"OK");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let real_home_ssh = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".ssh").to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/root/.ssh".into());
+
+        // Python probe script run INSIDE the sandbox verifying every isolation invariant.
+        let iso_script = r#"#!/usr/bin/env python3
+import json, os, socket, sys
+
+sys.stdin.readline()
+cfg_p, clip_p, shelf_p, ssh_p, real_ssh_p, host_tmp_p, sbx_tmp_name, sock_p, tcp_port_s, expect_net = sys.argv[1:11]
+tcp_port = int(tcp_port_s)
+errors = []
+
+# 1. Host secret files & ~/.ssh must be completely unreadable/invisible.
+for label, p in [
+    ("cfg", cfg_p), ("clip", clip_p), ("shelf", shelf_p),
+    ("decoy_ssh", ssh_p), ("real_ssh", real_ssh_p), ("host_tmp", host_tmp_p),
+]:
+    if os.path.exists(p):
+        errors.append(f"visible:{label}")
+
+# 2. Host Unix socket must be unreachable.
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.settimeout(0.5)
+    s.connect(sock_p)
+    errors.append("unix_sock_reachable")
+except OSError:
+    pass
+finally:
+    s.close()
+
+# 3. /plugin and / must be read-only; /data and private /tmp must be writable.
+for label, p in [("plugin_ro", "/plugin/escape.txt"), ("root_ro", "/escape.txt")]:
+    try:
+        with open(p, "w") as f:
+            f.write("bad")
+        errors.append(f"writable:{label}")
+    except OSError:
+        pass
+
+with open("/data/persisted.txt", "w") as f:
+    f.write("data-ok")
+with open(os.path.join("/tmp", sbx_tmp_name), "w") as f:
+    f.write("tmp-ok")
+
+# 4. Environment must only contain allowlisted keys (no XDG_RUNTIME_DIR, XDG_CONFIG_HOME, canary, etc.).
+# bwrap --chdir /plugin also sets PWD=/plugin cleanly.
+allowed = {"PATH", "HOME", "TMPDIR", "PWD", "LANG", "TZ", "NAARCHY_API", "NAARCHY_PLUGIN", "NAARCHY_PLUGIN_DIR", "NAARCHY_PLUGIN_DATA"}
+extra = sorted(set(os.environ.keys()) - allowed)
+if extra:
+    errors.append("extra_env:" + ",".join(extra))
+if os.environ.get("HOME") != "/data":
+    errors.append("bad_home")
+if os.environ.get("PWD") not in (None, "/plugin"):
+    errors.append("bad_pwd")
+
+# 5. Network namespace check against host loopback TcpListener.
+net_ok = False
+try:
+    with socket.create_connection(("127.0.0.1", tcp_port), timeout=1.0) as conn:
+        net_ok = conn.recv(8) == b"OK"
+except OSError:
+    net_ok = False
+
+if expect_net == "0" and net_ok:
+    errors.append("unexpected_network_access")
+if expect_net == "1" and not net_ok:
+    errors.append("expected_network_access_failed")
+
+# 6. /etc/ssl/private must never be mounted even with network.
+if os.path.exists("/etc/ssl/private"):
+    errors.append("ssl_private_visible")
+
+detail = "PASS" if not errors else ";".join(errors)
+sys.stdout.write(json.dumps({"type": "activity", "id": "iso", "title": "iso", "detail": detail}) + "\n")
+sys.stdout.flush()
+"#;
+
+        let args_common = [
+            decoy_cfg.to_string_lossy().into_owned(),
+            decoy_clip.to_string_lossy().into_owned(),
+            decoy_shelf.to_string_lossy().into_owned(),
+            decoy_ssh.to_string_lossy().into_owned(),
+            real_home_ssh,
+            host_tmp_decoy.to_string_lossy().into_owned(),
+            sbx_tmp_marker.clone(),
+            sock_path.to_string_lossy().into_owned(),
+            tcp_port.to_string(),
+        ];
+
+        // A) Strict plugin WITHOUT network permission: must block loopback TCP (0 connections).
+        let mut args_nonet: Vec<&str> = args_common.iter().map(String::as_str).collect();
+        args_nonet.push("0");
+        let pkg_nonet = write_pkg_full(
+            &base,
+            "iso-nonet",
+            manifest::API_V2,
+            "never",
+            "strict",
+            &[],
+            &args_nonet,
+            iso_script,
+        );
+        let (sink, rx) = test_sink();
+        let mut host =
+            Host::new(base.join("data"), sink).with_sandbox_policy(true, SandboxProbe::system());
+        host.reconcile(vec![pkg_nonet], false);
+        let detail_nonet = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Update::Upsert { activity, .. } => activity.detail,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(
+            detail_nonet, "PASS",
+            "strict no-net isolation failed: {detail_nonet}"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "no-net sandbox must produce 0 host TCP connections"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("data/iso-nonet/persisted.txt")).unwrap(),
+            "data-ok"
+        );
+        assert!(
+            !host_sbx_tmp_path.exists(),
+            "sandbox /tmp write must not appear on host /tmp"
+        );
+
+        // B) Strict plugin WITH permissions = ["network"]: must reach host loopback TCP.
+        let mut args_net: Vec<&str> = args_common.iter().map(String::as_str).collect();
+        args_net.push("1");
+        let pkg_net = write_pkg_full(
+            &base,
+            "iso-net",
+            manifest::API_V2,
+            "never",
+            "strict",
+            &["network"],
+            &args_net,
+            iso_script,
+        );
+        host.reconcile(vec![pkg_net], false);
+        let detail_net = loop {
+            if let Update::Upsert { plugin, activity } =
+                rx.recv_timeout(Duration::from_secs(10)).unwrap()
+            {
+                if plugin == "iso-net" {
+                    break activity.detail;
+                }
+            }
+        };
+        assert_eq!(
+            detail_net, "PASS",
+            "strict network isolation failed: {detail_net}"
+        );
+        assert!(
+            accepted.load(Ordering::SeqCst) >= 1,
+            "network-permitted sandbox must reach local TcpListener"
+        );
+
+        // C) Direct non-vacuous --clearenv check with per-child canary env var (no global set_var).
+        let rt = sandbox::probe_system();
+        let SandboxRuntime::Available {
+            bwrap,
+            disable_userns,
+        } = rt
+        else {
+            panic!("expected available bwrap");
+        };
+        let canary_pkg = write_pkg_full(
+            &base,
+            "canary",
+            manifest::API_V2,
+            "never",
+            "strict",
+            &[],
+            &[],
+            "#!/bin/sh\nprintf '%s' \"${NAARCHY_TEST_CANARY:-CLEARED}\"\n",
+        );
+        let canary_data = base.join("data/canary");
+        ensure_private_dir(&canary_data, 0o700).unwrap();
+        let mut cmd =
+            sandbox::build_bwrap_command(&bwrap, disable_userns, &canary_pkg, &canary_data)
+                .unwrap();
+        cmd.env("NAARCHY_TEST_CANARY", "must-not-leak");
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "CLEARED");
+
+        host.shutdown();
+        stop_accept.store(true, Ordering::Relaxed);
+        let _ = tcp_thread.join();
     }
 }

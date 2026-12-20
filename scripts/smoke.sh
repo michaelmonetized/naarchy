@@ -176,7 +176,7 @@ rm -rf "$SMOKE_RT/tarball" "$SMOKE_RT/tarball-stage"
 "$BIN" plugin --help >/dev/null
 "$BIN" plugin list | grep -F 'No plugins'
 "$BIN" plugin install contrib/plugins/t3-live >/dev/null
-"$BIN" plugin list | grep -E '^t3-live +0\.1\.0 +enabled +live-activity'
+"$BIN" plugin list | grep -E '^t3-live +0\.2\.0 +enabled +live-activity +none'
 doctor_out="$("$BIN" doctor)"
 echo "$doctor_out" | grep -E '^OK[[:space:]]+Plugins - 1 enabled'
 
@@ -244,7 +244,7 @@ printf '{"type":"activity","id":"link-1","title":"CI check","detail":"ready","ac
 EOF
 chmod 700 "$API2_SRC/bin/run"
 "$BIN" plugin install "$API2_SRC" >/dev/null
-"$BIN" plugin list | grep -E '^api2-smoke +0\.2\.0 +enabled +live-activity'
+"$BIN" plugin list | grep -E '^api2-smoke +0\.2\.0 +enabled +live-activity +none'
 "$BIN" doctor | grep -E '^OK[[:space:]]+Plugins - 1 enabled'
 "$BIN" plugin disable api2-smoke >/dev/null
 "$BIN" plugin list | grep -E '^api2-smoke .* disabled '
@@ -252,8 +252,86 @@ chmod 700 "$API2_SRC/bin/run"
 "$BIN" plugin list | grep -E '^api2-smoke .* enabled '
 api2_run_out="$(timeout 15 "$BIN" plugin run api2-smoke)"
 echo "$api2_run_out" | grep -Fq 'action url=https://example.com/status'
+
+# plugins.require_sandbox = true refuses unsandboxed packages fail-closed in CLI run, list, and doctor.
+mkdir -p "$XDG_CONFIG_HOME/naarchy"
+cat > "$XDG_CONFIG_HOME/naarchy/config.toml" <<'EOF'
+[plugins]
+require_sandbox = true
+EOF
+"$BIN" plugin list | grep -E '^api2-smoke +0\.2\.0 +enabled +live-activity +none\(blocked\)'
+doctor_req="$("$BIN" doctor)"
+echo "$doctor_req" | grep -E '^WARN[[:space:]]+Plugins - 0 enabled, 0 disabled, 1 sandbox-blocked'
+set +e
+req_run_out="$(timeout 15 "$BIN" plugin run api2-smoke 2>&1)"
+ec=$?
+set -e
+[[ "$ec" -eq 2 ]]
+echo "$req_run_out" | grep -Fq 'require_sandbox'
+rm -f "$XDG_CONFIG_HOME/naarchy/config.toml"
+
 "$BIN" plugin remove api2-smoke >/dev/null
 rm -rf "$API2_SRC"
+
+# Strict bubblewrap sandbox package: install, list, doctor, real bwrap run, and invalid sandbox/permissions rejection.
+STRICT_SRC="$SMOKE_RT/strict-src"
+mkdir -p "$STRICT_SRC/bin"
+cat > "$STRICT_SRC/plugin.toml" <<'EOF'
+name = "strict-smoke"
+version = "0.1.0"
+description = "Headless strict bwrap fixture"
+api = 2
+slot = "live-activity"
+exec = "bin/run"
+restart = "never"
+sandbox = "strict"
+EOF
+cat > "$STRICT_SRC/bin/run" <<'EOF'
+#!/bin/sh
+read hello
+[ "$NAARCHY_PLUGIN_DIR" = "/plugin" ] || exit 3
+[ "$NAARCHY_PLUGIN_DATA" = "/data" ] || exit 4
+[ "$HOME" = "/data" ] || exit 5
+printf '{"type":"activity","id":"sbx","title":"strict-ok","detail":"isolated"}\n'
+EOF
+chmod 700 "$STRICT_SRC/bin/run"
+"$BIN" plugin install "$STRICT_SRC" >/dev/null
+if command -v bwrap >/dev/null; then
+  "$BIN" plugin list | grep -E '^strict-smoke +0\.1\.0 +enabled +live-activity +strict'
+  "$BIN" doctor | grep -E '^OK[[:space:]]+Plugin sandbox - bubblewrap ready'
+  strict_run_out="$(timeout 15 "$BIN" plugin run strict-smoke)"
+  echo "$strict_run_out" | grep -Fq 'strict-ok'
+fi
+"$BIN" plugin remove strict-smoke >/dev/null
+rm -rf "$STRICT_SRC"
+
+for bad_sbx in \
+  'sandbox = "bogus-secret-1"' \
+  $'sandbox = "strict"\npermissions = ["unknown-secret-2"]' \
+  $'sandbox = "none"\npermissions = ["network"]'; do
+  BAD_SBX_SRC="$SMOKE_RT/bad-sbx-src"
+  rm -rf "$BAD_SBX_SRC"
+  mkdir -p "$BAD_SBX_SRC/bin"
+  cat > "$BAD_SBX_SRC/plugin.toml" <<EOF
+name = "bad-sbx"
+version = "0.1.0"
+api = 2
+exec = "bin/run"
+$bad_sbx
+EOF
+  printf '#!/bin/sh\nexit 0\n' > "$BAD_SBX_SRC/bin/run"
+  chmod 700 "$BAD_SBX_SRC/bin/run"
+  set +e
+  bad_sbx_err="$("$BIN" plugin install "$BAD_SBX_SRC" 2>&1)"
+  ec=$?
+  set -e
+  [[ "$ec" -eq 2 ]]
+  if echo "$bad_sbx_err" | grep -Eq 'bogus-secret-1|unknown-secret-2'; then
+    echo "secret leaked in sandbox manifest error: $bad_sbx_err" >&2
+    exit 1
+  fi
+  rm -rf "$BAD_SBX_SRC"
+done
 
 # Unsupported API version (api = 99) fails install (exit 2) and warns safely in list/doctor without leaking manifest secrets.
 API99_SRC="$SMOKE_RT/api99-src"

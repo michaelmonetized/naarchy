@@ -14,11 +14,12 @@ and wire examples (`api = 1` and `api = 2`), see [Plugins](PLUGINS.md) and the
 | Live-activity island slot (`slot = "live-activity"`) | **Shipped** | Up to 8 activities per plugin, priority arbitration, monotonic generation fencing |
 | Dynamic hot-reload loader (`PluginLoader`) | **Shipped** | Live `features.plugins` toggle, 2 s non-recursive watcher (0 wakeups when disabled), `naarchy plugin reload` with synchronous IPC ack |
 | Click actions (`api = 2`) | **Shipped** | Strict `http://`/`https://` URL allowlist via direct `xdg-open` argv (no shell) or non-blocking rate-limited `O_NONBLOCK` (`<= PIPE_BUF`) `invoke` NDJSON events on stdin; `api = 1` remains strictly read-only |
-| Per-plugin Preferences UI | **Shipped** | Native Preferences **Plugins** section with name, version, description, live `Running`/`Disabled`/`Stopped`/`Invalid` status, immediate `.disabled` toggle + live reload, **Reload plugins** button, and last sanitized log/error line |
-| CLI & diagnostics (`naarchy plugin`, `naarchy doctor`) | **Shipped** | Staged atomic-swap install/reinstall, `.disabled` preservation, `remove` stop-before-data-delete, control-char sanitization, root permission checks |
-| Bundled `t3-live` example | **Shipped** | Stdlib Python `api = 1` plugin in the repository / source archive (`contrib/plugins/t3-live`) |
+| Per-plugin Preferences UI | **Shipped** | Native Preferences **Plugins** section with name, version, description, sandbox badge, live `Running`/`Disabled`/`Stopped`/`Sandbox blocked`/`Invalid` status, `Require plugin sandbox` toggle, immediate `.disabled` toggle + live reload, **Reload plugins** button, and last sanitized log/error line |
+| CLI & diagnostics (`naarchy plugin`, `naarchy doctor`) | **Shipped** | Staged atomic-swap install/reinstall, `.disabled` preservation, `remove` stop-before-data-delete, control-char/ANSI/bidi sanitization, root permission checks, sandbox runtime & policy diagnostics |
+| Opt-in process sandboxing (`bubblewrap`) | **Shipped** | Fail-closed `sandbox = "strict"` + `permissions = ["network"]` + `plugins.require_sandbox`, namespace/mount/FD/env isolation via `bwrap` |
+| Bundled `t3-live` example | **Shipped** | Stdlib Python `api = 2` plugin (`sandbox = "none"`) with read-only `cycle`/`refresh`/`dismiss` click actions in the repository / source archive (`contrib/plugins/t3-live`) |
 | Home widget slot & full activity list view (`api = 2`) | **Planned** | Dedicated Home card and multi-activity drawer beyond the single island headline |
-| Opt-in process sandboxing (`bubblewrap` / Landlock) | **Planned** | Fail-closed filesystem, network, and IPC socket isolation |
+| Landlock filesystem-only / defense-in-depth tier | **Planned** | Optional kernel Landlock rulesets layered inside `bwrap` or as a separate non-strict filesystem tier |
 | Pinned Git-URL installs (`naarchy plugin install <url>`) | **Planned** | Commit-pinned, SHA-256 verified fetches with pre-checksum Git RCE hardening |
 | Optional D-Bus plugin surface | **Planned** | Alternative transport for long-running desktop services |
 
@@ -190,60 +191,95 @@ thread:
 
 ---
 
-## 3. Security Model & Planned Sandbox
+## 3. Security Model & Opt-In Sandbox
 
-### 3.1 Honest Unsandboxed Trust Boundary (`api = 1` / `api = 2`)
+### 3.1 Honest Unsandboxed Trust Boundary (`sandbox = "none"`)
 
-Unsandboxed `api = 1` and `api = 2` plugins run as your user account with your
-inherited desktop session environment. Installing a plugin is therefore a real
-trust decision:
+Plugins with `sandbox = "none"` (the backwards-compatible default when omitted)
+run as your user account with your inherited desktop session environment.
+Installing an unsandboxed plugin is therefore a real trust decision:
 
-- **What Naarchy enforces today:** no shell invocation, bounded manifest/message
-  sizes, strict `http://`/`https://` URL allowlisting and bounded non-blocking
-  `invoke` delivery for `api = 2`, symlink/special-file refusal during install
-  and load, owner-only permissions (`chmod go-w`), process-group cleanup, and no
-  internal Rust/GTK API exposure.
-- **What Naarchy does NOT isolate today:** because unsandboxed plugins run as
-  your UID with your session environment, a malicious plugin could still read
-  user files or open `$XDG_RUNTIME_DIR/naarchy.sock` directly if it chose to.
-  Only install plugins whose code you have inspected or trust.
+- **What Naarchy enforces for all plugins:** no shell invocation, bounded
+  manifest/message sizes, strict `http://`/`https://` URL allowlisting and
+  bounded non-blocking `invoke` delivery for `api = 2`, symlink/special-file
+  refusal during install and load, owner-only permissions (`chmod go-w`),
+  process-group cleanup, and no internal Rust/GTK API exposure.
+- **What `sandbox = "none"` does NOT isolate:** because unsandboxed plugins run
+  as your UID with your session environment, a malicious unsandboxed plugin
+  could still read user files or open `$XDG_RUNTIME_DIR/naarchy.sock` directly
+  if it chose to. Only install unsandboxed plugins whose code you have inspected
+  or trust, or set `plugins.require_sandbox = true` in `config.toml` to refuse
+  all unsandboxed packages fail-closed.
 
-### 3.2 Planned Fail-Closed Opt-In Sandbox (`api = 2` / `sandbox = "strict"`)
+### 3.2 Fail-Closed Opt-In Sandbox (`sandbox = "strict"` — **Shipped**; Landlock **Planned**)
 
-To shrink the trust boundary for community plugins, a future revision adds an
-explicit manifest field:
+To shrink the trust boundary for community plugins, `plugin.toml` supports
+explicit opt-in `bubblewrap` (`bwrap`) sandboxing (valid under both `api = 1`
+and `api = 2`):
 
 ```toml
-sandbox = "strict"               # "none" (default for api 1) | "strict"
-permissions = []                 # optional allowlist: "network", "dbus-read", ...
+sandbox = "strict"               # "none" (default) | "strict"
+permissions = []                 # optional bounded allowlist: currently ["network"] only
 ```
 
-Design requirements for `sandbox = "strict"`:
+Unknown `sandbox` values and unknown permission names are rejected fail-closed at
+manifest parse time with the static redacted `"invalid plugin.toml"` error.
+Declaring non-empty `permissions` requires `sandbox = "strict"`.
 
-1. **Fail closed, never silently downgrade.** `sandbox = "strict"` requires
-   `bubblewrap` (`bwrap`). If a package declares `sandbox = "strict"` (or a
-   future user config sets `plugins.require_sandbox = true`) and `bwrap` is
-   unavailable or unprivileged user namespaces are disabled, Naarchy **refuses
-   to start the plugin** and reports the missing sandbox runtime in
-   `naarchy doctor` and `naarchy plugin list`.
-2. **Minimal filesystem view (`bwrap`):**
-   - `--ro-bind` system runtime trees (`/usr`, `/lib*`, `/etc/resolv.conf` only with
-     `network`) and `NAARCHY_PLUGIN_DIR`.
-   - `--bind` only `NAARCHY_PLUGIN_DATA` as writable, plus `--tmpfs /tmp`.
-   - Never bind `~/.config/naarchy/`, `~/.local/share/naarchy/clipboard.json`,
-     `shelf.json`, or `$XDG_RUNTIME_DIR/naarchy.sock`.
-3. **Namespace & environment isolation:**
+Enforced invariants for `sandbox = "strict"` (**Shipped**):
+
+1. **Fail closed, never silently downgrade.** `sandbox = "strict"` requires a
+   verified `bubblewrap` (`bwrap`) binary (resolved system-first from
+   `/usr/bin/bwrap` and `/bin/bwrap` before absolute `PATH` segments, checked
+   for `root` or user ownership and no `go-w` permissions on both binary and
+   parent directories, and re-validated before every spawn) plus a live
+   unprivileged user-namespace probe. If `bwrap` is absent, unsafe, or user
+   namespaces fail — or if user config sets `plugins.require_sandbox = true` for
+   a `sandbox = "none"` plugin — Naarchy **refuses to start the plugin** across
+   the daemon loader, supervisor, and foreground `naarchy plugin run`, surfacing
+   the redacted failure in `naarchy doctor`, `naarchy plugin list`, and
+   Preferences → **Plugins** (`Sandbox blocked`).
+2. **Minimal read-only filesystem view (`bwrap`):**
+   - Fixed in-sandbox mount points: `--ro-bind` package dir at `/plugin`
+     (`--chdir /plugin`, `NAARCHY_PLUGIN_DIR=/plugin`) and `--bind` private
+     plugin data dir at `/data` (`NAARCHY_PLUGIN_DATA=/data`, `HOME=/data`),
+     enforcing two-way disjointness and non-overlap with system paths.
+   - Symlink-safe system runtime trees: `--ro-bind /usr /usr`, merged-usr
+     `--symlink` (or `--ro-bind` on non-merged distros) for `/bin`, `/sbin`,
+     `/lib`, `/lib64`, optional `/etc/localtime` symlink into
+     `/usr/share/zoneinfo/`, `--dev /dev`, `--proc /proc`, and a memory-capped
+     64 MiB `--size 67108864 --tmpfs /tmp` (`TMPDIR=/tmp`).
+   - Network-only read-only mounts (**only** when `"network"` is declared in
+     `permissions`): canonicalized regular files `/etc/resolv.conf`, `/etc/hosts`,
+     `/etc/nsswitch.conf`, plus TLS trust roots `/etc/ssl/certs`, `/etc/ssl/cert.pem`,
+     `/etc/ssl/openssl.cnf`, and `/etc/ca-certificates` (never `/etc/ssl/private`).
+   - Host `$HOME`, `~/.config/naarchy/`, `~/.local/share/naarchy/clipboard.json`,
+     `shelf.json`, `$XDG_RUNTIME_DIR/naarchy.sock`, `~/.ssh`, and `~/.gnupg` are
+     never mounted and do not exist in the sandbox mount namespace.
+3. **Namespace, FD, & environment isolation:**
    - `--unshare-all` (isolating mount, PID, IPC, UTS, cgroup, and network
-     namespaces), adding `--share-net` only when `"network"` is explicitly
-     declared in `permissions`, plus `--die-with-parent` and `--new-session`.
-   - `--clearenv` followed by an explicit environment allowlist (`PATH`, `HOME`
-     pointing to `NAARCHY_PLUGIN_DATA`, `LANG`, `TZ`, `NAARCHY_*`), dropping
-     session tokens and `XDG_RUNTIME_DIR` unless explicitly permitted.
-4. **Landlock defense-in-depth / filesystem-only tier:** Linux Landlock rulesets
-   may be layered inside `bwrap` (or offered as a separate opt-in filesystem-only
-   tier when user namespaces are disabled), but Landlock alone cannot isolate
-   PIDs, IPC, signals, or UDP/abstract sockets and must **never** silently
-   substitute for `sandbox = "strict"`.
+     namespaces), plus `--unshare-user --disable-userns` when supported by host
+     `bwrap` to block nested user-namespace creation, `--die-with-parent`,
+     `--new-session`, `--cap-drop ALL`, and `--hostname naarchy-sandbox`.
+   - `--share-net` is added **only** when `"network"` is explicitly declared in
+     `permissions` (note: `--share-net` shares the host network namespace,
+     including loopback `127.0.0.1` and abstract Unix sockets, while filesystem
+     `$XDG_RUNTIME_DIR/naarchy.sock` remains unmounted and unreachable).
+   - Host `Command::env_clear()` plus `bwrap --clearenv` followed by a strict
+     environment allowlist (`PATH=/usr/bin:/bin`, `HOME=/data`, `TMPDIR=/tmp`,
+     sanitized `LANG`/`TZ`, and `NAARCHY_*`), dropping session tokens,
+     `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, and `SSH_AUTH_SOCK`.
+   - Async-signal-safe `pre_exec` `close_range(3, u32::MAX, CLOSE_RANGE_CLOEXEC)`
+     (with bounded `fcntl(FD_CLOEXEC)` fallback) prevents GTK4/Wayland/D-Bus/IPC
+     file descriptors `>= 3` from leaking into `bwrap`.
+   - Graceful teardown drops `stdin` first during `stop_grace` so cooperative
+     sandboxed plugins observe EOF and flush `/data` before `SIGKILL` tears down
+     the PID namespace.
+4. **Landlock defense-in-depth / filesystem-only tier (**Planned**):** Linux
+   Landlock rulesets may be layered inside `bwrap` (or offered as a separate
+   opt-in filesystem-only tier when user namespaces are disabled), but Landlock
+   alone cannot isolate PIDs, IPC, signals, or UDP/abstract sockets and must
+   **never** silently substitute for `sandbox = "strict"`.
 
 ---
 
@@ -293,9 +329,12 @@ API 2 activities gain an optional structured `action` field:
 
 Native Preferences includes a **Plugins** section showing each discovered package:
 
-- Name, version, description, and live generation-fenced state (`Running`,
-  `Disabled`, `Stopped`, `Invalid`) rendered in plain text with WCAG 2.1 AA
-  contrast tokens (never relying solely on color or Nerd Font glyphs).
+- Name, version, description, sandbox badge (`Sandbox: strict`,
+  `Sandbox: strict (network)`, or `Unsandboxed`), and live generation-fenced
+  state (`Running`, `Disabled`, `Stopped`, `Sandbox blocked`, `Invalid`)
+  rendered in plain text with WCAG 2.1 AA contrast tokens (never relying solely
+  on color or Nerd Font glyphs), plus a live **Require plugin sandbox** toggle
+  in Features.
 - Per-plugin enable/disable switch running off the GTK main thread via the same
   hardened `.disabled` helper (`O_NOFOLLOW | O_NONBLOCK`, `0o600`, ownership and
   symlink checks) and reconciling live without restarting Naarchy or losing

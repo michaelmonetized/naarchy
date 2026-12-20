@@ -5,14 +5,17 @@
 //! `plugin.toml` manifest and an executable. Naarchy starts each enabled
 //! package as a child process, says hello on stdin, and reads JSON lines from
 //! stdout (see [`protocol`]). Plugins never run through a shell and can only
-//! publish bounded text to the island live-activity slot; installing a package
-//! is the trust decision because unsandboxed API 1 plugins run as your user.
+//! publish bounded text to the island live-activity slot; packages declaring
+//! `sandbox = "strict"` (or all plugins when `plugins.require_sandbox = true`)
+//! execute fail-closed inside `bubblewrap` (`bwrap`) with namespace, mount, FD,
+//! and environment isolation (see [`sandbox`]).
 
 pub mod cli;
 pub mod host;
 pub mod loader;
 pub mod manifest;
 pub mod protocol;
+pub mod sandbox;
 
 use protocol::Activity;
 use std::path::{Path, PathBuf};

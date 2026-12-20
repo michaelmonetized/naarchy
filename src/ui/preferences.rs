@@ -2,6 +2,7 @@
 
 use super::{hbox, label, vbox};
 use crate::plugins::loader::{PluginInventory, PluginRunState, PluginSummary};
+use crate::plugins::manifest::{Permission, SandboxMode};
 use crate::plugins::protocol::{sanitize_status_line, MAX_STATUS_LOG_CHARS};
 use gtk4::glib;
 use gtk4::prelude::*;
@@ -27,6 +28,7 @@ struct PluginRowWidgets {
     name: String,
     title_label: gtk4::Label,
     status_label: gtk4::Label,
+    sandbox_label: gtk4::Label,
     desc_label: gtk4::Label,
     log_label: gtk4::Label,
     switch: Switch,
@@ -84,10 +86,8 @@ impl PluginsSection {
             return;
         }
 
-        if !inv.plugins_enabled {
-            self.notice_label.set_text(
-                "Global Plugins is turned off in Features above. Enable Plugins and click Save changes to run installed packages.",
-            );
+        if let Some(notice) = plugin_inventory_notice(&inv) {
+            self.notice_label.set_text(&notice);
             self.notice_label.set_visible(true);
         } else {
             self.notice_label.set_text("");
@@ -242,7 +242,64 @@ fn plugin_status_css_class(state: PluginRunState) -> &'static str {
         PluginRunState::Running => "na-plugin-running",
         PluginRunState::Disabled => "na-plugin-disabled",
         PluginRunState::Stopped => "na-plugin-stopped",
+        PluginRunState::Blocked => "na-plugin-blocked",
         PluginRunState::Invalid => "na-plugin-invalid",
+    }
+}
+
+fn plugin_sandbox_badge(summary: &PluginSummary) -> Option<&'static str> {
+    if summary.state == PluginRunState::Invalid {
+        return None;
+    }
+    match summary.sandbox? {
+        SandboxMode::Strict if summary.permissions.contains(&Permission::Network) => {
+            Some("Sandbox: strict (network)")
+        }
+        SandboxMode::Strict => Some("Sandbox: strict"),
+        SandboxMode::None => Some("Unsandboxed"),
+    }
+}
+
+fn plugin_inventory_notice(inv: &PluginInventory) -> Option<String> {
+    let mut parts = Vec::new();
+    if !inv.plugins_enabled {
+        parts.push(
+            "Global Plugins is turned off in Features above. Enable Plugins and click Save changes to run installed packages.".to_string(),
+        );
+        if inv.require_sandbox {
+            parts.push(
+                "Require plugin sandbox is enabled (only sandbox = \"strict\" plugins will run)."
+                    .to_string(),
+            );
+        }
+    } else {
+        if inv.require_sandbox {
+            parts.push(
+                "Require plugin sandbox is enabled: only plugins with sandbox = \"strict\" will run."
+                    .to_string(),
+            );
+        }
+        let needs_sandbox = inv.require_sandbox
+            || inv
+                .plugins
+                .iter()
+                .any(|p| p.enabled && p.sandbox == Some(SandboxMode::Strict));
+        if needs_sandbox && !inv.sandbox_available {
+            let reason = inv
+                .sandbox_error
+                .as_deref()
+                .map(|r| sanitize_status_line(r, MAX_STATUS_LOG_CHARS))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "bubblewrap (bwrap) unavailable".into());
+            parts.push(format!(
+                "Bubblewrap unavailable ({reason}): strict plugins will not start (install bubblewrap)."
+            ));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
     }
 }
 
@@ -254,18 +311,25 @@ fn plugin_log_display(summary: &PluginSummary) -> Option<String> {
     }
     Some(match summary.state {
         PluginRunState::Invalid => format!("Error: {clean}"),
+        PluginRunState::Blocked => format!("Blocked: {clean}"),
         _ => format!("Last log: {clean}"),
     })
 }
 
 fn plugin_switch_description(summary: &PluginSummary, plugins_enabled: bool) -> String {
     let mut parts = vec![format!("Status: {}.", summary.state.label())];
+    if let Some(sbx) = plugin_sandbox_badge(summary) {
+        parts.push(format!("{sbx}."));
+    }
     if !summary.description.is_empty() {
         parts.push(summary.description.clone());
     }
     match summary.state {
         PluginRunState::Invalid => {
             parts.push("Fix package errors before enabling.".into());
+        }
+        PluginRunState::Blocked => {
+            parts.push("Blocked by sandbox policy. Package switch applies immediately.".into());
         }
         PluginRunState::Stopped if !plugins_enabled => {
             parts.push(
@@ -319,6 +383,13 @@ fn build_plugin_row(
     header.append(&status_label);
     text_col.append(&header);
 
+    // Compact left-aligned sandbox pill on its own row so 420px min-width never crushes titles.
+    let sandbox_label = label(&["na-plugin-sandbox"], "");
+    sandbox_label.set_halign(gtk4::Align::Start);
+    sandbox_label.set_xalign(0.0);
+    sandbox_label.set_visible(false);
+    text_col.append(&sandbox_label);
+
     let desc_label = label(&["na-dim"], "");
     desc_label.set_xalign(0.0);
     desc_label.set_wrap(true);
@@ -338,6 +409,7 @@ fn build_plugin_row(
         gtk4::accessible::Relation::LabelledBy(&[title_label.upcast_ref()]),
         gtk4::accessible::Relation::DescribedBy(&[
             status_label.upcast_ref(),
+            sandbox_label.upcast_ref(),
             desc_label.upcast_ref(),
             log_label.upcast_ref(),
         ]),
@@ -347,6 +419,7 @@ fn build_plugin_row(
         name: summary.name.clone(),
         title_label,
         status_label,
+        sandbox_label,
         desc_label,
         log_label,
         switch: switch.clone(),
@@ -397,6 +470,14 @@ fn update_plugin_row(
     super::set_label_text(&row.status_label, summary.state.label());
     row.status_label
         .set_css_classes(&["na-plugin-status", plugin_status_css_class(summary.state)]);
+
+    if let Some(sbx) = plugin_sandbox_badge(summary) {
+        super::set_label_text(&row.sandbox_label, sbx);
+        row.sandbox_label.set_visible(true);
+    } else {
+        row.sandbox_label.set_text("");
+        row.sandbox_label.set_visible(false);
+    }
 
     if summary.description.is_empty() {
         row.desc_label.set_text("");
@@ -706,6 +787,15 @@ pub fn show(app: &gtk4::Application) {
             active,
         );
     }
+    switch(
+        &form,
+        &mut preferences,
+        "plugins",
+        "require_sandbox",
+        "Require plugin sandbox",
+        "Only run plugins with sandbox = \"strict\" using bubblewrap. Applies immediately after saving.",
+        cfg.plugins.require_sandbox,
+    );
 
     number(
         &form,
@@ -1044,6 +1134,11 @@ mod tests {
             Value::Boolean(false)
         )]));
         assert!(!needs_restart(&[(
+            "plugins",
+            "require_sandbox",
+            Value::Boolean(true)
+        )]));
+        assert!(!needs_restart(&[(
             "features",
             "shelf",
             Value::Boolean(true)
@@ -1074,29 +1169,60 @@ mod tests {
     fn plugin_row_formatting_and_accessible_descriptions_cover_all_states_and_sanitize() {
         let running = PluginSummary {
             name: "t3-live".into(),
-            version: Some("0.1.0".into()),
+            version: Some("0.2.0".into()),
             description: "Active T3 Code runs".into(),
             api: Some(2),
+            sandbox: Some(SandboxMode::None),
+            permissions: Vec::new(),
             enabled: true,
             state: PluginRunState::Running,
             last_log: Some("\x1b[31mconnected\x1b[0m\nline2".into()),
         };
-        assert_eq!(plugin_row_title(&running), "t3-live v0.1.0");
+        assert_eq!(plugin_row_title(&running), "t3-live v0.2.0");
         assert_eq!(plugin_status_css_class(running.state), "na-plugin-running");
+        assert_eq!(plugin_sandbox_badge(&running), Some("Unsandboxed"));
         assert_eq!(
             plugin_log_display(&running).as_deref(),
             Some("Last log: connected line2")
         );
         let desc = plugin_switch_description(&running, true);
         assert!(desc.contains("Status: Running."));
+        assert!(desc.contains("Unsandboxed."));
         assert!(desc.contains("Applies immediately."));
         assert!(!desc.contains('\x1b') && !desc.contains('\n'));
+
+        let blocked = PluginSummary {
+            name: "net-plugin".into(),
+            version: Some("1.0.0".into()),
+            description: "Strict plugin".into(),
+            api: Some(2),
+            sandbox: Some(SandboxMode::Strict),
+            permissions: vec![Permission::Network],
+            enabled: true,
+            state: PluginRunState::Blocked,
+            last_log: Some("bubblewrap (bwrap) not found".into()),
+        };
+        assert_eq!(plugin_status_css_class(blocked.state), "na-plugin-blocked");
+        assert_eq!(
+            plugin_sandbox_badge(&blocked),
+            Some("Sandbox: strict (network)")
+        );
+        assert_eq!(
+            plugin_log_display(&blocked).as_deref(),
+            Some("Blocked: bubblewrap (bwrap) not found")
+        );
+        let blk_desc = plugin_switch_description(&blocked, true);
+        assert!(blk_desc.contains("Status: Sandbox blocked."));
+        assert!(blk_desc.contains("Sandbox: strict (network)."));
+        assert!(blk_desc.contains("Blocked by sandbox policy."));
 
         let disabled = PluginSummary {
             name: "paused".into(),
             version: Some("1.0".into()),
             description: String::new(),
             api: Some(1),
+            sandbox: Some(SandboxMode::Strict),
+            permissions: Vec::new(),
             enabled: false,
             state: PluginRunState::Disabled,
             last_log: None,
@@ -1105,6 +1231,7 @@ mod tests {
             plugin_status_css_class(disabled.state),
             "na-plugin-disabled"
         );
+        assert_eq!(plugin_sandbox_badge(&disabled), Some("Sandbox: strict"));
         assert_eq!(plugin_log_display(&disabled), None);
         assert!(plugin_switch_description(&disabled, true).contains("Status: Disabled."));
 
@@ -1113,6 +1240,8 @@ mod tests {
             version: Some("1.0".into()),
             description: "Demo".into(),
             api: Some(2),
+            sandbox: Some(SandboxMode::None),
+            permissions: Vec::new(),
             enabled: true,
             state: PluginRunState::Stopped,
             last_log: None,
@@ -1130,12 +1259,15 @@ mod tests {
             version: None,
             description: String::new(),
             api: None,
+            sandbox: None,
+            permissions: Vec::new(),
             enabled: true,
             state: PluginRunState::Invalid,
             last_log: Some("invalid plugin.toml".into()),
         };
         assert_eq!(plugin_row_title(&invalid), "broken");
         assert_eq!(plugin_status_css_class(invalid.state), "na-plugin-invalid");
+        assert_eq!(plugin_sandbox_badge(&invalid), None);
         assert_eq!(
             plugin_log_display(&invalid).as_deref(),
             Some("Error: invalid plugin.toml")
@@ -1143,6 +1275,22 @@ mod tests {
         let inv_desc = plugin_switch_description(&invalid, true);
         assert!(inv_desc.contains("Status: Invalid."));
         assert!(inv_desc.contains("Fix package errors"));
+
+        // Composed notice shows BOTH require_sandbox policy and bubblewrap unavailability.
+        let inv_both = PluginInventory {
+            plugins_enabled: true,
+            require_sandbox: true,
+            sandbox_available: false,
+            sandbox_error: Some("bubblewrap (bwrap) not found".into()),
+            root_error: None,
+            plugins: vec![blocked],
+        };
+        let notice = plugin_inventory_notice(&inv_both).unwrap();
+        assert!(
+            notice.contains("Require plugin sandbox is enabled"),
+            "{notice}"
+        );
+        assert!(notice.contains("Bubblewrap unavailable"), "{notice}");
 
         // Footer announcements strip ANSI/control chars and stay bounded.
         let long_msg = format!("\x1b[31m{}\n\x07", "x".repeat(400));
