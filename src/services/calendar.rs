@@ -20,6 +20,8 @@ pub struct CalEvent {
     pub time_str: String,
     /// Approx. absolute start (epoch) for ordering + "next" detection.
     pub start_epoch: u64,
+    /// Approx. absolute end (epoch). Used to drop finished meetings on cache hits.
+    pub end_epoch: u64,
     /// Virtual meeting join URL (Meet/Zoom/Teams) extracted from DESCRIPTION/LOCATION/URL
     pub join_url: Option<String>,
     /// Human label for join_url: "Meet" | "Zoom" | "Teams"
@@ -114,19 +116,80 @@ pub async fn run(tx: EventTx, feeds: Vec<String>, refresh_min: u64) {
     }
 }
 
-/// Read every cached feed and return today's meetings, newest source last wins.
-pub fn today_from_cache() -> Vec<CalEvent> {
-    let mut out = Vec::new();
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FeedStamp {
+    path: PathBuf,
+    modified_ns: u128,
+    len: u64,
+}
+
+struct TodayCache {
+    day: (i32, u32, u32),
+    stamps: Vec<FeedStamp>,
+    events: Vec<CalEvent>,
+}
+
+static TODAY_CACHE: std::sync::Mutex<Option<TodayCache>> = std::sync::Mutex::new(None);
+
+fn feed_stamp(path: &std::path::Path) -> Option<FeedStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(FeedStamp {
+        path: path.to_path_buf(),
+        modified_ns,
+        len: meta.len(),
+    })
+}
+
+fn cached_ics_paths() -> Vec<PathBuf> {
     let mut entries: Vec<_> = match std::fs::read_dir(cache_dir()) {
         Ok(d) => d
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|ext| ext == "ics"))
             .collect(),
-        Err(_) => return out,
+        Err(_) => return Vec::new(),
     };
     entries.sort();
-    for p in entries {
+    entries
+}
+
+fn event_expired(event: &CalEvent, now: u64) -> bool {
+    !event.all_day && event.start_epoch < now.saturating_sub(3600) && event.end_epoch <= now
+}
+
+fn visible_events(events: &[CalEvent]) -> Vec<CalEvent> {
+    let now = timefmt::now_epoch();
+    events
+        .iter()
+        .filter(|event| !event_expired(event, now))
+        .cloned()
+        .collect()
+}
+
+/// Read every cached feed and return today's meetings, newest source last wins.
+///
+/// Reuses the last parse when the local date and ICS file stamps are unchanged,
+/// so the 60-second calendar tick does not re-read multi-megabyte feeds.
+/// Expired meetings are still dropped on cache hits.
+pub fn today_from_cache() -> Vec<CalEvent> {
+    let day = timefmt::today_parts();
+    let paths = cached_ics_paths();
+    let stamps: Vec<FeedStamp> = paths.iter().filter_map(|p| feed_stamp(p)).collect();
+    if let Ok(guard) = TODAY_CACHE.lock() {
+        if let Some(cache) = guard.as_ref() {
+            if cache.day == day && cache.stamps == stamps {
+                return visible_events(&cache.events);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for p in paths {
         if let Ok(file) = std::fs::File::open(&p) {
             if let Some(text) = super::read_limited(file, FEED_LIMIT)
                 .ok()
@@ -137,7 +200,14 @@ pub fn today_from_cache() -> Vec<CalEvent> {
         }
     }
     out.sort_by_key(|e| e.start_epoch);
-    out
+    if let Ok(mut guard) = TODAY_CACHE.lock() {
+        *guard = Some(TodayCache {
+            day,
+            stamps,
+            events: out.clone(),
+        });
+    }
+    visible_events(&out)
 }
 
 /// Enrich physical-location events with "Leave HH:MM (N min)" via current location.
@@ -394,6 +464,7 @@ fn event_for_occurrence(
             format!("{:02}:{:02}", local.hour(), local.minute())
         },
         start_epoch: start.max(0) as u64,
+        end_epoch: finish.max(0) as u64,
         join_url,
         join_kind,
         directions_url,
@@ -834,5 +905,40 @@ mod tests {
         let props = ics_props("SUMMARY:Actual meeting\nDTSTART:20260905T120037Z\nBEGIN:VALARM\nSUMMARY:Alarm\nDTSTART:20260905T110000Z\nEND:VALARM");
         assert_eq!(props["SUMMARY"], "Actual meeting");
         assert_eq!(event_start(&props).unwrap().0.second(), 37);
+    }
+
+    #[test]
+    fn unchanged_feed_stamps_match() {
+        let stamp = FeedStamp {
+            path: PathBuf::from("feed.ics"),
+            modified_ns: 42,
+            len: 100,
+        };
+        assert_eq!(stamp, stamp.clone());
+        let changed = FeedStamp {
+            path: PathBuf::from("feed.ics"),
+            modified_ns: 43,
+            len: 100,
+        };
+        assert_ne!(stamp, changed);
+    }
+
+    #[test]
+    fn expired_meetings_drop_after_one_hour() {
+        let event = CalEvent {
+            start_epoch: 1_000,
+            end_epoch: 1_800,
+            ..CalEvent::default()
+        };
+        assert!(!event_expired(&event, 1_800));
+        assert!(!event_expired(&event, 1_000 + 3600));
+        assert!(event_expired(&event, 1_000 + 3601));
+        let all_day = CalEvent {
+            all_day: true,
+            start_epoch: 1_000,
+            end_epoch: 1_800,
+            ..CalEvent::default()
+        };
+        assert!(!event_expired(&all_day, 10_000));
     }
 }
