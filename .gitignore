@@ -11,3 +11,19 @@ docs/screenshots/01-pill-collapsed.png
 /launch/video/.remotion/
 /launch/video/out/
 /launch/video/public/
+
+# Local secrets and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Python and profiling artifacts
+__pycache__/
+*.py[cod]
+*.profraw
+*.profdata
+perf.data*
