@@ -188,7 +188,9 @@ def close_proc_pipes(proc):
 class T3LiveTests(unittest.TestCase):
     def _start_server(self, single_thread=False):
         server = FakeMcpServer(single_thread=single_thread)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
 
         def cleanup():

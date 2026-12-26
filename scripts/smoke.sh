@@ -487,9 +487,23 @@ EOF
   rm -rf "$HW_STRICT_SRC"
 fi
 "$BIN" plugin list | grep -F 'No plugins'
-if command -v python3 >/dev/null; then
-  PYTHONDONTWRITEBYTECODE=1 python3 contrib/plugins/t3-live/test_t3_live.py
-  PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+resolve_python3() {
+  local cand real
+  while IFS= read -r cand; do
+    [[ -n "$cand" && -x "$cand" ]] || continue
+    real="$(readlink -f -- "$cand" 2>/dev/null || printf '%s' "$cand")"
+    if [[ "$(basename -- "$real")" != "mise" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done < <(type -aP python3 2>/dev/null || true)
+  command -v python3 2>/dev/null
+}
+
+PYTHON_BIN="$(resolve_python3 || true)"
+if [[ -n "$PYTHON_BIN" ]]; then
+  PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" contrib/plugins/t3-live/test_t3_live.py
+  PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" - <<'PY'
 import pathlib, re, sys
 
 repo = pathlib.Path('.').resolve()

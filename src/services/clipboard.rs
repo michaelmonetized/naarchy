@@ -46,6 +46,13 @@ fn read_current() -> Option<RawClip> {
 /// Clipboard owners can stop writing without closing their pipe. Poll with a
 /// total deadline so one broken owner cannot permanently stop clipboard history.
 fn read_clipboard(reader: &mut (impl Read + AsRawFd)) -> std::io::Result<Vec<u8>> {
+    read_clipboard_with_timeout(reader, Duration::from_secs(2))
+}
+
+fn read_clipboard_with_timeout(
+    reader: &mut (impl Read + AsRawFd),
+    timeout: Duration,
+) -> std::io::Result<Vec<u8>> {
     #[repr(C)]
     struct PollFd {
         fd: i32,
@@ -55,7 +62,7 @@ fn read_clipboard(reader: &mut (impl Read + AsRawFd)) -> std::io::Result<Vec<u8>
     extern "C" {
         fn poll(fds: *mut PollFd, count: usize, timeout_ms: i32) -> i32;
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + timeout;
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
@@ -444,7 +451,9 @@ mod tests {
         assert_eq!(read_clipboard(&mut reader).unwrap(), b"clipboard");
         let (mut reader, _writer) = UnixStream::pair().unwrap();
         assert_eq!(
-            read_clipboard(&mut reader).unwrap_err().kind(),
+            read_clipboard_with_timeout(&mut reader, Duration::from_millis(50))
+                .unwrap_err()
+                .kind(),
             std::io::ErrorKind::TimedOut
         );
     }
