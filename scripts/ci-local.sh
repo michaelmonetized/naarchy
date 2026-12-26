@@ -94,6 +94,7 @@ bootstrap_path() {
     home_clean="${home_clean%/}"
   done
   local -a preferred=()
+  local -a fallback=()
   if [[ -n "$home_clean" && "$home_clean" == /* && "$home_clean" != "/" \
     && "$home_clean" != *$'\n'* && "$home_clean" != *$'\r'* \
     && "$home_clean" != *"/../"* && "$home_clean" != *"/.." \
@@ -104,6 +105,8 @@ bootstrap_path() {
       "$home_clean/.bun/bin"
       "$home_clean/.cargo/bin"
       "$home_clean/.local/share/pnpm"
+    )
+    fallback=(
       "$home_clean/.local/share/mise/shims"
     )
   fi
@@ -118,14 +121,39 @@ bootstrap_path() {
     done
   fi
   local -a old_entries=()
+  local -a deferred_entries=()
   IFS=':' read -r -a old_entries <<< "${PATH:-}"
   for entry in "${old_entries[@]}"; do
     [[ -n "$entry" ]] || continue
+    case "$entry" in
+      */mise/shims|*/mise/shims/)
+        deferred_entries+=("$entry")
+        continue
+        ;;
+    esac
     case ":${new_path}:" in
       *":$entry:"*) ;;
       *) new_path="${new_path:+$new_path:}$entry" ;;
     esac
   done
+  if (( ${#deferred_entries[@]} > 0 )); then
+    for entry in "${deferred_entries[@]}"; do
+      [[ -n "$entry" && -d "$entry" ]] || continue
+      case ":${new_path}:" in
+        *":$entry:"*) ;;
+        *) new_path="${new_path:+$new_path:}$entry" ;;
+      esac
+    done
+  fi
+  if (( ${#fallback[@]} > 0 )); then
+    for entry in "${fallback[@]}"; do
+      [[ -n "$entry" && -d "$entry" ]] || continue
+      case ":${new_path}:" in
+        *":$entry:"*) ;;
+        *) new_path="${new_path:+$new_path:}$entry" ;;
+      esac
+    done
+  fi
   export PATH="$new_path"
 }
 
@@ -217,12 +245,26 @@ trap 'on_signal 129' HUP
 
 bootstrap_path
 
-command -v python3 >/dev/null 2>&1 || die "Required tool not found on PATH: python3"
+resolve_python3() {
+  local cand real
+  while IFS= read -r cand; do
+    [[ -n "$cand" && -x "$cand" ]] || continue
+    real="$(readlink -f -- "$cand" 2>/dev/null || printf '%s' "$cand")"
+    if [[ "$(basename -- "$real")" != "mise" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done < <(type -aP python3 2>/dev/null || true)
+  command -v python3 2>/dev/null
+}
+
+PYTHON_BIN="$(resolve_python3 || true)"
+[[ -n "$PYTHON_BIN" ]] || die "Required tool not found on PATH: python3"
 
 # Validate directory paths via Python (trailing-slash, newline, writability, and ancestor-symlink safe).
 validate_dir_py() {
   local mode="$1" raw="$2" label="$3"
-  python3 -I -B - "$mode" "$raw" "$label" <<'PY'
+  "$PYTHON_BIN" -I -B - "$mode" "$raw" "$label" <<'PY'
 import os
 import stat
 import sys
@@ -480,7 +522,7 @@ check_no_gitleaks_overrides() {
 
   detect_git_repo
   if (( IN_GIT_REPO == 1 )); then
-    python3 -I -B - <<'PY'
+    "$PYTHON_BIN" -I -B - <<'PY'
 import subprocess
 import sys
 
@@ -511,7 +553,7 @@ copy_for_scan_batch() {
   local mode="$1"
   local tracked_list="$2"
   local untracked_list="$3"
-  python3 -I -B - "$mode" "$REPO_DIR" "$CI_WORK/wt-scan" "$tracked_list" "$untracked_list" <<'PY'
+  "$PYTHON_BIN" -I -B - "$mode" "$REPO_DIR" "$CI_WORK/wt-scan" "$tracked_list" "$untracked_list" <<'PY'
 import os
 import shutil
 import stat
@@ -779,7 +821,10 @@ if [[ -n "${CARGO_BUILD_JOBS:-}" ]]; then
   require_pos_int "CARGO_BUILD_JOBS" "$CARGO_BUILD_JOBS"
 else
   avail_mb="$(mem_field_mb MemAvailable)"
-  if [[ "$avail_mb" =~ ^[0-9]+$ ]] && (( avail_mb >= 2560 )); then
+  total_mb="$(mem_field_mb MemTotal)"
+  if [[ "$avail_mb" =~ ^[0-9]+$ ]] && (( avail_mb >= 4096 )); then
+    CARGO_BUILD_JOBS=4
+  elif [[ "$avail_mb" =~ ^[0-9]+$ ]] && (( avail_mb >= 2560 || (total_mb >= 12288 && avail_mb >= 1536) )); then
     CARGO_BUILD_JOBS=2
   else
     CARGO_BUILD_JOBS=1
