@@ -1,8 +1,8 @@
 //! `naarchy plugin …`: manage packages locally and signal live daemon reload.
 
 use super::{
-    check_parent_dir, check_root, discover_checked, host, manifest, plugins_dir_checked, sandbox,
-    DISABLED_MARKER,
+    archive, check_parent_dir, check_root, discover_checked, host, manifest, plugins_dir_checked,
+    remote, sandbox, DISABLED_MARKER,
 };
 use manifest::{Permission, SandboxMode};
 use sandbox::{SandboxDecision, SandboxProbe, SandboxRuntime};
@@ -13,11 +13,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const USAGE: &str =
-    "usage: naarchy plugin <list|install DIR [--force]|remove NAME|enable NAME|disable NAME|reload|run NAME|path>";
+    "usage: naarchy plugin <list|install DIR [--force]|install URL --rev SHA [--sha256 HEX] [--force]|remove NAME|enable NAME|disable NAME|reload|run NAME|path>";
+const INSTALL_USAGE: &str =
+    "usage: naarchy plugin install DIR [--force] | naarchy plugin install https://... --rev <40-hex-sha> [--sha256 <64-hex>] [--force]";
 /// Packages are small scripts or binaries plus assets, not datasets.
-const MAX_PACKAGE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_TREE_DEPTH: usize = 16;
-const MAX_PACKAGE_FILES: usize = 4096;
+const MAX_PACKAGE_BYTES: u64 = archive::MAX_PACKAGE_BYTES;
+const MAX_TREE_DEPTH: usize = archive::MAX_TREE_DEPTH;
+const MAX_PACKAGE_FILES: usize = archive::MAX_PACKAGE_FILES;
 const MAX_CONFIG_READ_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +114,8 @@ COMMANDS:
   list                      list installed plugin packages (no daemon)
   path                      print the plugin package directory (no daemon)
   install DIR [--force]     copy a local package into the plugins directory
+  install URL --rev SHA [--sha256 HEX] [--force]
+                            install a commit-pinned https:// Git plugin package
   remove NAME               stop, uninstall, and remove a package's private data
   enable NAME               remove .disabled and notify a running daemon
   disable NAME              mark a package .disabled and notify a running daemon
@@ -120,28 +124,138 @@ COMMANDS:
     );
 }
 
-fn parse_install_args(args: &[String]) -> Result<(&Path, bool), String> {
-    let mut source: Option<&Path> = None;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InstallRequest {
+    Local {
+        dir: PathBuf,
+        force: bool,
+    },
+    Remote {
+        url: String,
+        rev: String,
+        sha256: Option<String>,
+        force: bool,
+    },
+}
+
+fn parse_install_args(args: &[String]) -> Result<InstallRequest, String> {
+    let mut source: Option<&str> = None;
     let mut force = false;
-    for arg in args {
+    let mut rev: Option<&str> = None;
+    let mut sha256: Option<&str> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
         if arg == "--force" {
             if force {
-                return Err("usage: naarchy plugin install DIR [--force]".into());
+                return Err(INSTALL_USAGE.into());
             }
             force = true;
+        } else if arg == "--rev" {
+            if rev.is_some() {
+                return Err("duplicate --rev option".into());
+            }
+            let val = args.get(i + 1).map(String::as_str).ok_or_else(|| {
+                "--rev requires a 40-character hexadecimal Git commit SHA".to_string()
+            })?;
+            if val.starts_with('-') {
+                return Err("--rev must be a 40-character hexadecimal Git commit SHA".into());
+            }
+            rev = Some(val);
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--rev=") {
+            if rev.is_some() {
+                return Err("duplicate --rev option".into());
+            }
+            if val.is_empty() || val.starts_with('-') {
+                return Err("--rev must be a 40-character hexadecimal Git commit SHA".into());
+            }
+            rev = Some(val);
+        } else if arg == "--sha256" {
+            if sha256.is_some() {
+                return Err("duplicate --sha256 option".into());
+            }
+            let val = args.get(i + 1).map(String::as_str).ok_or_else(|| {
+                "--sha256 requires a 64-character hexadecimal SHA-256 digest".to_string()
+            })?;
+            if val.starts_with('-') {
+                return Err("--sha256 must be a 64-character hexadecimal SHA-256 digest".into());
+            }
+            sha256 = Some(val);
+            i += 1;
+        } else if let Some(val) = arg.strip_prefix("--sha256=") {
+            if sha256.is_some() {
+                return Err("duplicate --sha256 option".into());
+            }
+            if val.is_empty() || val.starts_with('-') {
+                return Err("--sha256 must be a 64-character hexadecimal SHA-256 digest".into());
+            }
+            sha256 = Some(val);
         } else if arg.starts_with('-') {
             return Err(format!(
-                "unknown install option '{}'; usage: naarchy plugin install DIR [--force]",
+                "unknown install option '{}'; {INSTALL_USAGE}",
                 sanitize_cli_text(arg)
             ));
         } else if source.is_none() {
-            source = Some(Path::new(arg.as_str()));
+            source = Some(arg);
         } else {
-            return Err("usage: naarchy plugin install DIR [--force]".into());
+            return Err(INSTALL_USAGE.into());
         }
+        i += 1;
     }
-    let dir = source.ok_or_else(|| "usage: naarchy plugin install DIR [--force]".to_string())?;
-    Ok((dir, force))
+
+    let target = source.ok_or_else(|| INSTALL_USAGE.to_string())?;
+    let has_remote_flags = rev.is_some() || sha256.is_some();
+    let looks_remote = remote::looks_like_remote_without_flags(target);
+
+    if has_remote_flags || looks_remote {
+        if has_remote_flags && !looks_remote {
+            return Err(
+                "--rev and --sha256 are only valid with an https:// Git repository URL, not a local directory path"
+                    .into(),
+            );
+        }
+        let url = remote::validate_remote_url(target).map_err(str::to_string)?;
+        let raw_rev = rev.ok_or_else(|| {
+            "remote plugin install requires --rev <40-character-commit-sha>".to_string()
+        })?;
+        let valid_rev = remote::validate_commit_sha(raw_rev).map_err(str::to_string)?;
+        let valid_sha256 = match sha256 {
+            Some(raw_sha) => Some(remote::validate_sha256(raw_sha).map_err(str::to_string)?.1),
+            None => None,
+        };
+        Ok(InstallRequest::Remote {
+            url,
+            rev: valid_rev,
+            sha256: valid_sha256,
+            force,
+        })
+    } else {
+        if target.is_empty() {
+            return Err(INSTALL_USAGE.into());
+        }
+        Ok(InstallRequest::Local {
+            dir: PathBuf::from(target),
+            force,
+        })
+    }
+}
+
+fn finish_install_cli_output(name: &str, root: &Path, preserved_disabled: bool) {
+    if preserved_disabled {
+        println!("Kept {name} disabled (re-enable with: naarchy plugin enable {name})");
+        if let ReloadFeedback::Other(err) = notify_daemon_reload() {
+            println!(
+                "Could not notify running Naarchy ({}); wait for the 2s rescan or restart Naarchy.",
+                sanitize_cli_text(&err)
+            );
+        }
+    } else {
+        print_start_intent_note(name, notify_daemon_reload());
+    }
+    let _ = root;
+    println!("Test output: naarchy plugin run {name}");
 }
 
 fn notify_daemon_reload() -> ReloadFeedback {
@@ -269,25 +383,39 @@ fn dispatch_with_root(args: &[String], root: &Path) -> Result<(), String> {
                 list(root)
             }
         }
-        Some("install") => {
-            let (source, force) = parse_install_args(&args[1..])?;
-            let outcome = install(source, root, force)?;
-            let name = &outcome.name;
-            println!("Installed {name} in {}", root.join(name).display());
-            if outcome.preserved_disabled {
-                println!("Kept {name} disabled (re-enable with: naarchy plugin enable {name})");
-                if let ReloadFeedback::Other(err) = notify_daemon_reload() {
-                    println!(
-                        "Could not notify running Naarchy ({}); wait for the 2s rescan or restart Naarchy.",
-                        sanitize_cli_text(&err)
-                    );
-                }
-            } else {
-                print_start_intent_note(name, notify_daemon_reload());
+        Some("install") => match parse_install_args(&args[1..])? {
+            InstallRequest::Local { dir, force } => {
+                let outcome = install(&dir, root, force)?;
+                println!(
+                    "Installed {} in {}",
+                    outcome.name,
+                    root.join(&outcome.name).display()
+                );
+                finish_install_cli_output(&outcome.name, root, outcome.preserved_disabled);
+                Ok(())
             }
-            println!("Test output: naarchy plugin run {name}");
-            Ok(())
-        }
+            InstallRequest::Remote {
+                url,
+                rev,
+                sha256,
+                force,
+            } => {
+                let outcome = remote::install_remote(&url, &rev, sha256.as_deref(), root, force)?;
+                println!(
+                    "Installed {} in {}",
+                    outcome.name,
+                    root.join(&outcome.name).display()
+                );
+                println!("Revision: {}", outcome.rev);
+                if outcome.sha256_verified {
+                    println!("Archive SHA-256: {} (verified)", outcome.sha256);
+                } else {
+                    println!("Archive SHA-256: {}", outcome.sha256);
+                }
+                finish_install_cli_output(&outcome.name, root, outcome.preserved_disabled);
+                Ok(())
+            }
+        },
         Some("remove" | "uninstall") => match args.get(1) {
             Some(name) if args.len() == 2 => {
                 let data_root = host::data_root_checked().ok_or_else(|| {
@@ -474,7 +602,7 @@ fn installed_dir(name: &str, root: &Path) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn resolve_path(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_path(path: &Path) -> Option<PathBuf> {
     let mut cur = path.to_path_buf();
     let mut tail = Vec::new();
     while !cur.exists() {
@@ -1027,20 +1155,79 @@ mod tests {
     }
 
     #[test]
-    fn parse_install_args_accepts_force_either_side_and_rejects_bad_flags() {
+    fn parse_install_args_accepts_local_and_remote_and_rejects_bad_flags() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let rev_up = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let sha_up = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+        let url = "https://github.com/michaelmonetized/demo.git";
+
+        // Local directory installs remain 100% backward compatible (including `:` / `@` paths).
         assert_eq!(
             parse_install_args(&args(&["./pkg"])),
-            Ok((Path::new("./pkg"), false))
+            Ok(InstallRequest::Local {
+                dir: PathBuf::from("./pkg"),
+                force: false
+            })
         );
         assert_eq!(
             parse_install_args(&args(&["./pkg", "--force"])),
-            Ok((Path::new("./pkg"), true))
+            Ok(InstallRequest::Local {
+                dir: PathBuf::from("./pkg"),
+                force: true
+            })
         );
         assert_eq!(
-            parse_install_args(&args(&["--force", "./pkg"])),
-            Ok((Path::new("./pkg"), true))
+            parse_install_args(&args(&["--force", "./@scope/pkg"])),
+            Ok(InstallRequest::Local {
+                dir: PathBuf::from("./@scope/pkg"),
+                force: true
+            })
         );
+        assert_eq!(
+            parse_install_args(&args(&["2026:10/plug"])),
+            Ok(InstallRequest::Local {
+                dir: PathBuf::from("2026:10/plug"),
+                force: false
+            })
+        );
+        for utf8_dir in ["日本語/plug", "ééé", "plugé"] {
+            assert_eq!(
+                parse_install_args(&args(&[utf8_dir])),
+                Ok(InstallRequest::Local {
+                    dir: PathBuf::from(utf8_dir),
+                    force: false
+                })
+            );
+        }
+
+        // Remote pinned Git-URL installs with flags in any order and `=` syntax.
+        assert_eq!(
+            parse_install_args(&args(&[url, "--rev", rev_up])),
+            Ok(InstallRequest::Remote {
+                url: url.into(),
+                rev: rev.into(),
+                sha256: None,
+                force: false
+            })
+        );
+        assert_eq!(
+            parse_install_args(&args(&[
+                "--force",
+                &format!("--sha256={sha_up}"),
+                &format!("--rev={rev}"),
+                url
+            ])),
+            Ok(InstallRequest::Remote {
+                url: url.into(),
+                rev: rev.into(),
+                sha256: Some(sha.into()),
+                force: true
+            })
+        );
+
+        // Fail closed on missing/bad options, non-https schemes, missing/bad rev, or remote flags on local path.
         for bad in [
             &[][..],
             &["--force"],
@@ -1048,6 +1235,40 @@ mod tests {
             &["./pkg", "--bogus"],
             &["./a", "./b"],
             &["--force", "./pkg", "--force"],
+            &["./pkg", "--rev", rev],
+            &["./pkg", "--sha256", sha],
+            &["./pkg", "--rev", rev, "--sha256", sha],
+            &[url],
+            &[url, "--sha256", sha],
+            &[url, "--rev"],
+            &[url, "--rev="],
+            &[url, "--rev", "--force"],
+            &[url, "--rev", "main"],
+            &[url, "--rev", "HEAD"],
+            &[url, "--rev", "0123456"],
+            &[url, "--rev", rev, "--rev", rev],
+            &[url, "--rev", rev, &format!("--rev={rev}")],
+            &[url, "--rev", rev, "--sha256"],
+            &[url, "--rev", rev, "--sha256="],
+            &[url, "--rev", rev, "--sha256", "deadbeef"],
+            &[
+                url,
+                "--rev",
+                rev,
+                "--sha256",
+                sha,
+                &format!("--sha256={sha}"),
+            ],
+            &["http://github.com/a/b.git", "--rev", rev],
+            &["file:///tmp/repo", "--rev", rev],
+            &["ext::sh -c id", "--rev", rev],
+            &["ssh://git@github.com/a/b.git", "--rev", rev],
+            &["git://github.com/a/b.git", "--rev", rev],
+            &["ftp://example.com/a/b.git", "--rev", rev],
+            &["git@github.com:a/b.git", "--rev", rev],
+            &["file:///tmp/repo"],
+            &["ext::sh -c id"],
+            &["http://github.com/a/b.git"],
         ] {
             assert!(parse_install_args(&args(bad)).is_err(), "{bad:?}");
         }

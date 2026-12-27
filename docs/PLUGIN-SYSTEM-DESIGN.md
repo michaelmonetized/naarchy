@@ -20,7 +20,7 @@ and wire examples (`api = 1` and `api = 2`), see [Plugins](PLUGINS.md) and the
 | Bundled `t3-live` example | **Shipped** | Stdlib Python `api = 2` plugin (`sandbox = "none"`) with read-only `cycle`/`refresh`/`dismiss` click actions in the repository / source archive (`contrib/plugins/t3-live`) |
 | Home widget slot & full activity list view (`api = 2`) | **Shipped** | `slot = "home-widget"` native GTK4 key/value cards on Home (<= 8 bounded plain-text rows, `use_markup = false`, no plugin CSS, optional API 2 actions) + island `+N` / `Plugins` multi-activity drawer sharing `cmp_activity_priority` |
 | Landlock filesystem-only / defense-in-depth tier | **Planned** | Optional kernel Landlock rulesets layered inside `bwrap` or as a separate non-strict filesystem tier |
-| Pinned Git-URL installs (`naarchy plugin install <url>`) | **Planned** | Commit-pinned, SHA-256 verified fetches with pre-checksum Git RCE hardening |
+| Pinned Git-URL installs (`naarchy plugin install <url>`) | **Shipped** | Commit-pinned `https://` bare fetch + `git archive` (zero checkout/hooks/smudge/submodules), constant-time SHA-256 verification before unpack, safe streaming POSIX ustar/PAX tar extractor, `manifest::load`, and atomic swap |
 | Optional D-Bus plugin surface | **Planned** | Alternative transport for long-running desktop services |
 
 ---
@@ -283,7 +283,7 @@ Enforced invariants for `sandbox = "strict"` (**Shipped**):
 
 ---
 
-## 4. Protocol Evolution (`api = 2` Shipped + Planned)
+## 4. Protocol Evolution (`api = 2` & Hardened Installs — Shipped)
 
 API 1 remains supported alongside API 2 (`api = 1` vs `api = 2` in `plugin.toml`).
 The host negotiates each package's declared version via `NAARCHY_API` and the
@@ -391,33 +391,80 @@ Native Preferences includes a **Plugins** section showing each discovered packag
   (ANSI/OSC/bidi/control-char stripped, capped at 160 chars; raw child `stderr`
   remains debug-log only so stack traces and secrets never leak into the UI).
 
-### 4.4 Pinned Git-URL Package Installation (**Planned**, Pre-Checksum RCE Hardening)
+### 4.4 Pinned Git-URL Package Installation (**Shipped**, Pre-Checksum RCE Hardening)
 
-Before supporting `naarchy plugin install https://... --rev <40-hex-sha> [--sha256 <hex>]`,
-the installer must guarantee that fetching untrusted repositories **cannot execute
-arbitrary code prior to hash verification**:
+`naarchy plugin install https://... --rev <40-hex-sha> [--sha256 <hex>] [--force]`
+enforces strict pre-checksum RCE hardening so fetching untrusted repositories
+**cannot execute arbitrary code prior to hash verification**:
 
-1. Validate that the URL uses `https://` (rejecting `file://`, `ext::`, `ssh://`,
-   `git://`, `http://`, and leading `-` option injection), require an immutable
-   40-character commit SHA (`--rev`), and pass `--` before `<url>` on every `git`
-   invocation.
-2. Invoke `git` inside a private `0o700` temporary staging directory outside
-   `plugins/` with a locked-down environment and config allowlist:
-   - `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_SYSTEM=/dev/null`,
-     `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`,
-     `GIT_ALLOW_PROTOCOL=https`, `GIT_SSH=/bin/false`, `GIT_SSH_COMMAND=/bin/false`
-   - `-c protocol.allow=never`, `-c protocol.https.allow=always`,
-     `-c http.followRedirects=initial`, `-c core.hooksPath=/dev/null`,
-     `-c core.symlinks=false`, `-c core.fsmonitor=false`,
-     `-c filter.lfs.smudge=`, `-c filter.lfs.process=`,
-     `-c submodule.recurse=false`
-3. Fetch into a bare temporary repository (`git init --bare`,
-   `git fetch --depth 1 -- <url> <sha>`), produce a deterministic tar stream via
-   `git archive --format=tar <sha>` (never running a working-tree checkout or
-   smudge filter), verify the stream's SHA-256 against `--sha256` (when
-   provided), and unpack via a safe streaming tar extractor that rejects
-   symlinks, hardlinks, special files, path traversal, > 4,096 files, depth > 16,
-   and > 64 MiB tar bombs before running `manifest::load` and atomic swap.
+1. **Strict CLI, URL, revision, and digest validation (`src/plugins/remote.rs` & `src/plugins/cli.rs`):**
+   - Accepts only exact lowercase `https://` Git repository URLs (`<= 2,048` bytes,
+     printable ASCII graphic bytes, no leading `-`, no embedded credentials `@`,
+     no query strings `?` or fragments `#`, valid IPv4 / bracketed IPv6 / RFC 1123
+     hostname rejecting legacy numeric-TLD IPv4 encodings, and a non-empty normalized
+     path without `.`, `..`, empty segments, or percent-encoded control bytes).
+     Rejects `file://`, `ext::`, `ssh://`, `git://`, `http://`, `ftp://`, and
+     SCP-style `git@host:repo` with static errors that never echo credentials.
+   - Requires an immutable 40-character hexadecimal Git commit SHA via `--rev`
+     (normalized to lowercase; rejects branches, tags, `HEAD`, short SHAs, and
+     leading `-`), validates optional `--sha256` (64 hex chars, case-insensitive,
+     normalized to lowercase), and fails closed if `--rev` or `--sha256` is passed
+     with a local directory path.
+   - Passes `--` before `<url>` on `git fetch` and resolves `git` system-first
+     (`/usr/bin/git`, `/bin/git`, then absolute `PATH` segments) with owner and
+     no-`go-w` checks on both the binary and parent directories.
+2. **Isolated private `0o700` workspace & locked-down `git` environment:**
+   - Allocates a CSPRNG-named private `0o700` staging workspace (`O_NOFOLLOW` +
+     `fchmod`) outside `plugins/` (rejecting non-sticky writable `TMPDIR` or
+     anything overlapping `plugins/`), cleaned up via RAII `Drop` on both success
+     and failure (restoring `0o700` on owned read-only subdirs before removal).
+   - Spawns every `git` command with `Command::env_clear()`, `.current_dir` inside
+     an isolated empty `0o700` `HOME`/`XDG_CONFIG_HOME`, `cloexec_inherited_fds()`,
+     `process_group(0)`, wall-clock `SIGKILL` watchdogs (`-pgid` signaled only
+     while unreaped), bounded pipe drainers, and a 128 MiB whole-workspace fetch
+     disk-bomb cap:
+     - Env allowlist: `PATH=/usr/bin:/bin`, isolated `HOME`, `XDG_CONFIG_HOME`,
+       `TMPDIR`, `GIT_CEILING_DIRECTORIES`, `LC_ALL=C`, `TZ=UTC`,
+       `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_SYSTEM=/dev/null`,
+       `GIT_CONFIG_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`,
+       `GIT_ALLOW_PROTOCOL=https`, `GIT_SSH=/bin/false`,
+       `GIT_SSH_COMMAND=/bin/false`, `GIT_ASKPASS=/bin/false`,
+       `GIT_ATTR_NOSYSTEM=1`, `GIT_NO_REPLACE_OBJECTS=1`.
+     - Config allowlist (`--no-pager` plus explicit `-c` flags on every call):
+       `protocol.allow=never`, `protocol.https.allow=always`,
+       `http.followRedirects=initial`, `http.sslVerify=true`,
+       `http.emptyAuth=false`, `http.cookieFile=`, `core.hooksPath=/dev/null`,
+       `core.symlinks=false`, `core.fsmonitor=false`, `core.askPass=/bin/false`,
+       `core.sshCommand=/bin/false`, `core.pager=`, `core.autocrlf=false`,
+       `core.attributesFile=/dev/null`, `filter.lfs.smudge=`,
+       `filter.lfs.process=`, `submodule.recurse=false`,
+       `transfer.fsckObjects=true`, `fetch.fsckObjects=true`,
+       `credential.helper=`, `gc.auto=0`, `maintenance.auto=false`,
+       `maintenance.autoDetach=false`, `fetch.writeCommitGraph=false`,
+       `tar.umask=0002`, `init.defaultBranch=main`.
+3. **Bare fetch, `FETCH_HEAD` verification, pre-unpack SHA-256, and safe tar extraction (`src/plugins/archive.rs`):**
+   - Runs `git init --bare --quiet --template= --object-format=sha1 -- <repo>`,
+     `git --git-dir=<repo> fetch --depth 1 --no-tags --no-recurse-submodules -- <url> <sha>`,
+     and verifies **both** that `FETCH_HEAD` (`O_NOFOLLOW | O_NONBLOCK`, `<= 16 KiB`)
+     contains a single line starting with `<sha>\t` **and** that
+     `git rev-parse --verify --quiet FETCH_HEAD^{commit}` equals `<sha>` (rejecting
+     blobs, trees, and annotated tags).
+   - Streams deterministic `git archive --format=tar <sha>` (never running a
+     working-tree checkout or smudge filter) through a pure-Rust FIPS 180-4
+     `Sha256` hasher into a private `0o600` (`O_CREAT | O_EXCL | O_NOFOLLOW`)
+     staging archive capped at 80 MiB, prints the computed `Archive SHA-256`,
+     and verifies `--sha256` in constant time (`ct_eq_32`) **before** extracting
+     a single byte.
+   - Rewinds the exact same open archive fd and unpacks via a safe streaming
+     POSIX ustar/PAX (`x`/`g`) extractor that rejects symlinks, hardlinks, FIFOs,
+     char/block devices, `GNU.sparse.*` attributes, `linkpath`, global `path`/`size`
+     overrides, absolute/Windows/control/bidi/traversal/`.git` paths, duplicate or
+     colliding entries, truncated/trailing non-zero archives, > 4,096 files,
+     > 4,096 directories, depth > 16, and > 64 MiB tar bombs (checked before
+     reading payload bytes), writing owner-only `0o700`/`0o600` files via
+     `O_NOFOLLOW` + `fchmod`, skipping top-level `.disabled` subtrees, then
+     validating via `manifest::load` and delegating to the existing same-FS
+     atomic swap and `.disabled`-preserving installer.
 
 ---
 

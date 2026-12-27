@@ -28,13 +28,15 @@ naarchy clipboard paste-last
 naarchy timer <30s|25m|1h> | stop
 naarchy quit
 naarchy install-binds [--conf|--lua|--help]
-naarchy plugin <list|install DIR [--force]|remove NAME|enable NAME|disable NAME|reload|run NAME|path>
+naarchy plugin <list|install DIR [--force]|install URL --rev SHA [--sha256 HEX] [--force]|remove NAME|enable NAME|disable NAME|reload|run NAME|path>
 ```
 
 `plugin list`, `path`, and `run` operate locally without the daemon (`plugin list`
 also shows each package's sandbox mode and any policy/runtime blocks; `plugin run`
 enforces `sandbox = "strict"` and `plugins.require_sandbox` fail-closed, exiting
-**2** if refused). `install`,
+**2** if refused). `install` supports both local package directories and
+commit-pinned `https://` Git repositories (`--rev <40-hex-sha>`, optional
+`--sha256 <64-hex>` pre-unpack digest verification). `install`,
 `remove`, `enable`, and `disable` update packages on disk and trigger a
 best-effort live reload if Naarchy is running (still succeeding offline).
 `naarchy plugin reload` talks to the running daemon over IPC and waits

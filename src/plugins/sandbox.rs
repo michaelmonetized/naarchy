@@ -294,7 +294,7 @@ fn resolve_probe_true() -> Option<&'static str> {
 /// Async-signal-safe FD hygiene executed in `CommandExt::pre_exec` right before `execve`.
 /// Marks all inherited FDs `>= 3` with `FD_CLOEXEC` while preserving Rust stdlib's
 /// internal CLOEXEC exec-error pipe until `execve`.
-unsafe fn cloexec_inherited_fds() -> std::io::Result<()> {
+pub(crate) unsafe fn cloexec_inherited_fds() -> std::io::Result<()> {
     extern "C" {
         fn close_range(first: u32, last: u32, flags: u32) -> i32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
@@ -527,7 +527,7 @@ fn run_bwrap_probe(bwrap: &Path, true_bin: &str, disable_userns: bool) -> ProbeA
     }
 }
 
-fn kill_pgrp(pid: u32) {
+pub(crate) fn kill_pgrp(pid: u32) {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }

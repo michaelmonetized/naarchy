@@ -15,7 +15,9 @@ Direction, not promises. Each item links to its tracking issue when one exists.
   `plugins.require_sandbox`), native Preferences per-plugin status/sandbox/toggle/reload UI,
   dynamic hot reload (2 s watcher + `naarchy plugin reload` with synchronous IPC ack +
   live `features.plugins` / `plugins.require_sandbox` toggles), `naarchy doctor` plugin &
-  sandbox diagnostics, and
+  sandbox diagnostics, commit-pinned `https://` Git-URL package installation
+  (`naarchy plugin install <url> --rev <sha> [--sha256 <hex>]` with pre-checksum Git
+  RCE hardening), and
   `naarchy plugin install | list | remove | enable | disable | reload | run`.
   Ships with an API 2 T3 Code live-activities plugin (`contrib/plugins/t3-live`).
   See [docs/PLUGINS.md](docs/PLUGINS.md),
@@ -28,5 +30,5 @@ Direction, not promises. Each item links to its tracking issue when one exists.
 
 ## Later
 
-- Plugin index / `naarchy plugin install <git url>` with pinned revisions and checksums.
+- Curated plugin index / discovery catalog.
 - D-Bus surface for long-running services that prefer it over stdio.

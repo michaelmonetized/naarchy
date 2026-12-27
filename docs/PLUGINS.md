@@ -5,12 +5,12 @@ running timer or the current track already shows. A plugin is a small program
 in any language. Naarchy starts it, it prints JSON lines, the island shows the
 most important one.
 
-> Status: **API 1 & API 2 click actions + `slot = "home-widget"` + `+N` multi-activity drawer + opt-in `bubblewrap` sandboxing + dynamic hot reload + Preferences status UI**.
+> Status: **API 1 & API 2 click actions + `slot = "home-widget"` + `+N` multi-activity drawer + opt-in `bubblewrap` sandboxing + pinned Git-URL installs + dynamic hot reload + Preferences status UI**.
 > Two display slots: `live-activity` (`api = 1` or `2`) and `home-widget` (`api = 2`).
 > The `api` field in `plugin.toml` (`1` or `2`) lets Naarchy negotiate capabilities
 > cleanly and refuse plugins written for an incompatible protocol revision. For
-> architecture, sandbox invariants, and the remaining Landlock/Git-URL roadmap,
-> see [Plugin system design](PLUGIN-SYSTEM-DESIGN.md).
+> architecture, sandbox invariants, pre-checksum Git RCE hardening, and the
+> remaining Landlock/D-Bus roadmap, see [Plugin system design](PLUGIN-SYSTEM-DESIGN.md).
 
 ## Package layout
 
@@ -40,6 +40,8 @@ Unknown manifest keys are errors, so a typo never silently changes behavior.
 ```
 naarchy plugin list                  installed packages, version, state, problems
 naarchy plugin install DIR [--force] copy a local package directory
+naarchy plugin install URL --rev SHA [--sha256 HEX] [--force]
+                                     install a commit-pinned https:// Git plugin package
 naarchy plugin remove NAME           stop, delete the package and its private data
 naarchy plugin disable NAME          keep it installed, stop it and do not start it
 naarchy plugin enable NAME           remove .disabled and start it live
@@ -52,10 +54,16 @@ Install, remove, enable, and disable take effect live on a running Naarchy
 daemon (and trigger a best-effort `reload` automatically; manual filesystem
 changes in `~/.config/naarchy/plugins/` are also picked up within 2 seconds).
 *(If you are still running an older `v0.5.3` daemon binary, restart it with
-`systemctl --user restart naarchy`.)* `install` copies only regular files and
-directories, refuses symlinks and anything over 64 MiB (or > 4,096 files / depth
-> 16), gives the copy owner-only permissions, and preserves `.disabled` on
-`--force` upgrades. Nothing is downloaded.
+`systemctl --user restart naarchy`.)* Local `install DIR` copies only regular
+files and directories without touching the network; remote `install https://... --rev <40-hex-sha> [--sha256 <64-hex>]`
+requires an `https://` URL and an immutable 40-character commit SHA, fetches
+into a private `0o700` bare repository with hooks/smudge/submodules/non-HTTPS
+protocols disabled, streams `git archive --format=tar` through SHA-256
+verification before unpacking (printing `Archive SHA-256` so you can pin
+`--sha256` on subsequent installs), refuses symlinks, hardlinks, special files,
+path traversal, and anything over 64 MiB (or > 4,096 files / > 4,096 dirs /
+depth > 16), gives the installed copy owner-only permissions (`0700`/`0600`),
+and preserves `.disabled` on `--force` upgrades.
 
 Set `features.plugins = false` in [config.toml](CONFIG.md) (or toggle **Plugins**
 in Preferences) to stop all running plugins immediately and pause watching (0 idle

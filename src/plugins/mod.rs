@@ -10,11 +10,13 @@
 //! execute fail-closed inside `bubblewrap` (`bwrap`) with namespace, mount, FD,
 //! and environment isolation (see [`sandbox`]).
 
+pub(crate) mod archive;
 pub mod cli;
 pub mod host;
 pub mod loader;
 pub mod manifest;
 pub mod protocol;
+pub(crate) mod remote;
 pub mod sandbox;
 
 use protocol::{Activity, HomeWidget};

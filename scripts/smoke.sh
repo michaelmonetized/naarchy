@@ -181,7 +181,42 @@ grep -Fq 'ExecStart="/opt/naarchy$$1%%2`x/bin/naarchy" run' \
 rm -rf "$SMOKE_RT/tarball" "$SMOKE_RT/tarball-stage"
 
 # Plugin packages: help, install, list, doctor checks, disable, enable, reload, remove.
-"$BIN" plugin --help >/dev/null
+plugin_help_out="$("$BIN" plugin --help)"
+echo "$plugin_help_out" | grep -Fq -- '--rev'
+echo "$plugin_help_out" | grep -Fq -- '--sha256'
+"$BIN" plugin list | grep -F 'No plugins'
+
+# Pinned Git-URL CLI validation fails closed offline (exit 2) without leaking credentials.
+SMOKE_REV="0123456789abcdef0123456789abcdef01234567"
+SMOKE_SHA256="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+SMOKE_CRED_MARKER="redacted-cred-99"
+SMOKE_CRED_URL="https://alice:${SMOKE_CRED_MARKER}@example.com/owner/repo.git"
+for bad_remote_cmd in \
+  "file:///tmp/repo --rev $SMOKE_REV" \
+  "ext::id --rev $SMOKE_REV" \
+  "http://example.com/a/b.git --rev $SMOKE_REV" \
+  "ssh://git@example.com/a/b.git --rev $SMOKE_REV" \
+  "git://example.com/a/b.git --rev $SMOKE_REV" \
+  "git@example.com:a/b.git --rev $SMOKE_REV" \
+  "--upload-pack=id --rev $SMOKE_REV" \
+  "https://example.com/a/b.git" \
+  "https://example.com/a/b.git --rev main" \
+  "https://example.com/a/b.git --rev 0123456" \
+  "https://example.com/a/b.git --rev $SMOKE_REV --sha256 deadbeef" \
+  "contrib/plugins/t3-live --rev $SMOKE_REV" \
+  "contrib/plugins/t3-live --sha256 $SMOKE_SHA256" \
+  "$SMOKE_CRED_URL --rev $SMOKE_REV"; do
+  set +e
+  # shellcheck disable=SC2086
+  rem_err="$("$BIN" plugin install $bad_remote_cmd 2>&1)"
+  ec=$?
+  set -e
+  [[ "$ec" -eq 2 ]]
+  if echo "$rem_err" | grep -Fq "$SMOKE_CRED_MARKER"; then
+    echo "credential leaked in remote install error: $rem_err" >&2
+    exit 1
+  fi
+done
 "$BIN" plugin list | grep -F 'No plugins'
 "$BIN" plugin install contrib/plugins/t3-live >/dev/null
 "$BIN" plugin list | grep -E '^t3-live +0\.2\.0 +enabled +live-activity +none'
