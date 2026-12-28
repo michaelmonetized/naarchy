@@ -43,6 +43,15 @@ fn read_current() -> Option<RawClip> {
     None
 }
 
+const MAX_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
+const POLLIN: i16 = 0x0001;
+const POLLNVAL: i16 = 0x0020;
+const EBADF: i32 = 9;
+
+fn poll_timeout_ms(remaining: Duration) -> i32 {
+    remaining.as_millis().clamp(1, i32::MAX as u128) as i32
+}
+
 /// Clipboard owners can stop writing without closing their pipe. Poll with a
 /// total deadline so one broken owner cannot permanently stop clipboard history.
 fn read_clipboard(reader: &mut (impl Read + AsRawFd)) -> std::io::Result<Vec<u8>> {
@@ -62,21 +71,34 @@ fn read_clipboard_with_timeout(
     extern "C" {
         fn poll(fds: *mut PollFd, count: usize, timeout_ms: i32) -> i32;
     }
-    let deadline = Instant::now() + timeout;
+    if timeout.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    let raw_fd = reader.as_raw_fd();
+    if raw_fd < 0 {
+        return Err(std::io::Error::from_raw_os_error(EBADF));
+    }
+    let deadline = Instant::now().checked_add(timeout);
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
+        let timeout_ms = match deadline {
+            Some(d) => {
+                let remaining = d.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                poll_timeout_ms(remaining)
+            }
+            None => i32::MAX,
+        };
         let mut fd = PollFd {
-            fd: reader.as_raw_fd(),
-            events: 1,
+            fd: raw_fd,
+            events: POLLIN,
             revents: 0,
         };
         // `fd` is live for the call; count matches the one-element allocation.
-        let ready = unsafe { poll(&mut fd, 1, remaining.as_millis().max(1) as i32) };
+        let ready = unsafe { poll(&mut fd, 1, timeout_ms) };
         if ready < 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::Interrupted {
@@ -85,16 +107,29 @@ fn read_clipboard_with_timeout(
             return Err(error);
         }
         if ready == 0 {
-            return Err(std::io::ErrorKind::TimedOut.into());
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            continue;
+        }
+        if fd.revents & POLLNVAL != 0 {
+            return Err(std::io::Error::from_raw_os_error(EBADF));
         }
         let count = match reader.read(&mut chunk) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue
+            }
             result => result?,
         };
         if count == 0 {
             return Ok(bytes);
         }
-        if bytes.len() + count > 8 * 1024 * 1024 {
+        if bytes.len().saturating_add(count) > MAX_CLIPBOARD_BYTES {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
         bytes.extend_from_slice(&chunk[..count]);
@@ -456,5 +491,131 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::TimedOut
         );
+    }
+
+    #[test]
+    fn poll_timeout_clamps_without_negative_wrap() {
+        assert_eq!(poll_timeout_ms(Duration::ZERO), 1);
+        assert_eq!(poll_timeout_ms(Duration::from_nanos(1)), 1);
+        assert_eq!(poll_timeout_ms(Duration::from_millis(50)), 50);
+        assert_eq!(
+            poll_timeout_ms(Duration::from_millis(i32::MAX as u64)),
+            i32::MAX
+        );
+        assert_eq!(
+            poll_timeout_ms(Duration::from_millis((i32::MAX as u64) + 1)),
+            i32::MAX
+        );
+        assert_eq!(poll_timeout_ms(Duration::MAX), i32::MAX);
+    }
+
+    #[test]
+    fn clipboard_timeout_handles_chunks_hup_stalls_nonblocking_oversize_and_bad_fds() {
+        // 1. Multi-chunk (>16 KiB) read with writer closed before poll (POLLIN | POLLHUP drain).
+        let payload: Vec<u8> = (0..(48 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || {
+            writer.write_all(&payload).unwrap();
+            drop(writer);
+        });
+        assert_eq!(
+            read_clipboard_with_timeout(&mut reader, Duration::from_secs(2)).unwrap(),
+            expected
+        );
+        t.join().unwrap();
+
+        // 2. Partial write followed by stall must return TimedOut (never truncated bytes).
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(b"partial").unwrap();
+        assert_eq!(
+            read_clipboard_with_timeout(&mut reader, Duration::from_millis(50))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        drop(writer);
+
+        // 3. Duration::ZERO times out immediately without blocking.
+        let (mut reader, _writer) = UnixStream::pair().unwrap();
+        assert_eq!(
+            read_clipboard_with_timeout(&mut reader, Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+
+        // 4. Huge durations (both > i32::MAX ms and Duration::MAX) never panic or wrap negative.
+        for huge in [Duration::from_secs(3_000_000), Duration::MAX] {
+            let (mut reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(b"ok").unwrap();
+            drop(writer);
+            assert_eq!(
+                read_clipboard_with_timeout(&mut reader, huge).unwrap(),
+                b"ok"
+            );
+        }
+
+        // 5. Non-blocking UnixStream: delayed write succeeds; stalled writer times out (not WouldBlock).
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            writer.write_all(b"delayed").unwrap();
+        });
+        assert_eq!(
+            read_clipboard_with_timeout(&mut reader, Duration::from_millis(500)).unwrap(),
+            b"delayed"
+        );
+        t.join().unwrap();
+
+        let (mut reader, _writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        assert_eq!(
+            read_clipboard_with_timeout(&mut reader, Duration::from_millis(50))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+
+        // 6. Oversized (>8 MiB) payload returns InvalidData without buffering unbounded bytes.
+        let (mut reader, mut writer) = UnixStream::pair().unwrap();
+        let t = std::thread::spawn(move || {
+            let block = [b'x'; 64 * 1024];
+            let mut sent = 0usize;
+            while sent <= MAX_CLIPBOARD_BYTES + block.len() {
+                if writer.write_all(&block).is_err() {
+                    break;
+                }
+                sent += block.len();
+            }
+        });
+        assert_eq!(
+            read_clipboard_with_timeout(&mut reader, Duration::from_secs(2))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        drop(reader);
+        t.join().unwrap();
+
+        // 7. Invalid / negative FDs fail immediately with EBADF (zero FD-reuse race).
+        struct DummyFd(i32);
+        impl AsRawFd for DummyFd {
+            fn as_raw_fd(&self) -> i32 {
+                self.0
+            }
+        }
+        impl Read for DummyFd {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(EBADF))
+            }
+        }
+        for bad_fd in [-1, i32::MAX] {
+            let mut dummy = DummyFd(bad_fd);
+            let err =
+                read_clipboard_with_timeout(&mut dummy, Duration::from_millis(50)).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(EBADF), "fd={bad_fd}");
+        }
     }
 }

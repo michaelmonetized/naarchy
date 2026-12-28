@@ -1,22 +1,77 @@
 #!/usr/bin/env bash
-set -euo pipefail
+# Scrub any inherited exported shell functions (BASH_FUNC_*) BEFORE enabling
+# shell options or invoking builtins/binaries.
+unset -f command builtin 2>/dev/null || true
+command unset -f builtin unset 2>/dev/null || true
+builtin unset -f command unset compgen read set true 2>/dev/null || true
+while IFS= builtin read -r _fn; do
+  [[ -n "$_fn" ]] && builtin unset -f -- "$_fn"
+done < <(builtin compgen -A function || builtin true)
+builtin unset -v _fn
+builtin set -euo pipefail
 
-unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS \
-  HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
-for _na_var in "${!NAARCHY_@}"; do
+unset CDPATH BASH_ENV ENV GLOBIGNORE \
+  WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS \
+  HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK \
+  HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY \
+  http_proxy https_proxy all_proxy no_proxy
+for _na_var in "${!NAARCHY_@}" "${!PYTHON@}"; do
   unset "$_na_var"
 done
 unset _na_var
+export PYTHONDONTWRITEBYTECODE=1
 
 BIN="${BIN:-${CARGO_TARGET_DIR:-./target}/debug/naarchy}"
-if [[ ! -x "$BIN" ]]; then
+if [[ ! -f "$BIN" || ! -x "$BIN" ]]; then
   cargo build --locked --bins
   BIN="${CARGO_TARGET_DIR:-./target}/debug/naarchy"
 fi
+[[ -f "$BIN" && -x "$BIN" ]] || {
+  printf 'ERROR [smoke]: expected executable binary at %s\n' "$BIN" >&2
+  exit 1
+}
 
 # Isolate from a live user daemon so `toggle` is a negative test.
-SMOKE_RT="$(mktemp -d /tmp/naarchy-smoke-rt.XXXXXX)"
-trap 'rm -rf "$SMOKE_RT"' EXIT
+SMOKE_RT=""
+CLEANUP_DONE=0
+safe_rm_dir() {
+  local d="$1"
+  if [[ -n "$d" && "$d" == /* && "$d" != "/" && ! -L "$d" && -d "$d" ]]; then
+    find "$d" -type d ! -perm -u+rwx -exec chmod u+rwx -- {} \; 2>/dev/null || true
+    rm -rf -- "$d"
+  fi
+}
+cleanup() {
+  local rc=$?
+  if (( CLEANUP_DONE == 1 )); then
+    return "$rc"
+  fi
+  CLEANUP_DONE=1
+  trap '' INT TERM HUP
+  set +e
+  safe_rm_dir "${SMOKE_RT:-}"
+  return "$rc"
+}
+on_signal() {
+  local sig_rc="$1"
+  trap '' INT TERM HUP
+  set +e
+  cleanup
+  exit "$sig_rc"
+}
+trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
+
+old_umask="$(umask)"
+umask 077
+SMOKE_RT="$(mktemp -d -- /tmp/naarchy-smoke-rt.XXXXXX)"
+umask "$old_umask"
+[[ -n "$SMOKE_RT" && "$SMOKE_RT" == /* && "$SMOKE_RT" != "/" && ! -L "$SMOKE_RT" && -d "$SMOKE_RT" ]] || {
+  printf 'ERROR [smoke]: failed to create isolated runtime directory\n' >&2
+  exit 1
+}
 export XDG_RUNTIME_DIR="$SMOKE_RT"
 export XDG_CONFIG_HOME="$SMOKE_RT/config"
 export XDG_DATA_HOME="$SMOKE_RT/data"
@@ -522,23 +577,61 @@ EOF
   rm -rf "$HW_STRICT_SRC"
 fi
 "$BIN" plugin list | grep -F 'No plugins'
+resolve_exec() {
+  local name="$1" p
+  p="$(type -P -- "$name" 2>/dev/null || true)"
+  if [[ -n "$p" && -f "$p" && -x "$p" ]]; then
+    printf '%s' "$p"
+    return 0
+  fi
+  return 1
+}
+
 resolve_python3() {
-  local cand real
-  while IFS= read -r cand; do
-    [[ -n "$cand" && -x "$cand" ]] || continue
-    real="$(readlink -f -- "$cand" 2>/dev/null || printf '%s' "$cand")"
-    if [[ "$(basename -- "$real")" != "mise" ]]; then
-      printf '%s\n' "$cand"
-      return 0
+  local -a dirs=()
+  local d d_norm cand resolved has_readlink=0
+  if resolve_exec readlink >/dev/null; then
+    has_readlink=1
+  fi
+  IFS=':' read -r -a dirs <<< "${PATH:-}"
+  for d in "${dirs[@]+"${dirs[@]}"}"; do
+    [[ -n "$d" && "$d" == /* ]] || continue
+    d_norm="$d"
+    while [[ "$d_norm" != "/" && "$d_norm" == */ ]]; do
+      d_norm="${d_norm%/}"
+    done
+    [[ "$d_norm" != "/" ]] || continue
+    [[ "/$d_norm/" != *"/../"* && "/$d_norm/" != *"/./"* ]] || continue
+    case "$d_norm" in
+      */mise/shims|*/.asdf/shims|*/.vite-plus/bin) continue ;;
+    esac
+    cand="$d_norm/python3"
+    [[ -f "$cand" && -x "$cand" ]] || continue
+    if (( has_readlink == 1 )); then
+      resolved="$(readlink -f -- "$cand" 2>/dev/null || true)"
+      [[ -n "$resolved" && -f "$resolved" && -x "$resolved" ]] || continue
+      case "$resolved" in
+        */mise/shims/*|*/.asdf/shims/*|*/.vite-plus/bin/*) continue ;;
+      esac
+      case "$(basename -- "$resolved")" in
+        mise|asdf|vp) continue ;;
+      esac
+    else
+      [[ ! -L "$cand" ]] || continue
     fi
-  done < <(type -aP python3 2>/dev/null || true)
-  command -v python3 2>/dev/null
+    printf '%s\n' "$cand"
+    return 0
+  done
+  return 1
 }
 
 PYTHON_BIN="$(resolve_python3 || true)"
-if [[ -n "$PYTHON_BIN" ]]; then
-  PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" contrib/plugins/t3-live/test_t3_live.py
-  PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" - <<'PY'
+[[ -n "$PYTHON_BIN" ]] || {
+  printf 'ERROR [smoke]: required non-shim tool not found on PATH: python3\n' >&2
+  exit 1
+}
+PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -I -B contrib/plugins/t3-live/test_t3_live.py
+PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -I -B - <<'PY'
 import pathlib, re, sys
 
 repo = pathlib.Path('.').resolve()
@@ -631,6 +724,5 @@ if issues:
     print('\n'.join(issues), file=sys.stderr)
     sys.exit(1)
 PY
-fi
 
 echo "smoke ok"

@@ -5,8 +5,10 @@ use super::encode_uri_component;
 use crate::timefmt;
 use gtk4::glib::{DateTime, TimeZone};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::services::{Event, EventTx};
 
@@ -37,6 +39,10 @@ fn cache_dir() -> PathBuf {
 }
 
 const FEED_LIMIT: usize = 8 * 1024 * 1024;
+const MAX_CACHED_FEEDS: usize = 64;
+const MAX_CACHED_EVENTS: usize = 2048;
+const RACY_COARSE_MARGIN_NS: i128 = 1_000_000_000;
+const RACY_FINE_MARGIN_NS: i128 = 50_000_000;
 
 fn feed_path(url: &str) -> PathBuf {
     cache_dir().join(format!("{}.ics", crate::util::cache_key(url.as_bytes())))
@@ -55,14 +61,10 @@ pub async fn refresh_feeds(feeds: &[String]) {
                     log::warn!("calendar: feed refresh failed; keeping last cached copy");
                     return;
                 };
-                if std::fs::create_dir_all(cache_dir()).is_err() {
-                    return;
+                if let Err(err) = crate::util::atomic_write_private(&path, body.as_bytes()) {
+                    // Never log feed URL (may contain private tokens).
+                    log::warn!("calendar: failed to save cached feed: {err}");
                 }
-                let pending = path.with_extension("pending");
-                if std::fs::write(&pending, body).is_ok() {
-                    let _ = std::fs::rename(&pending, &path);
-                }
-                let _ = std::fs::remove_file(pending);
             });
         }
         while tasks.join_next().await.is_some() {}
@@ -91,9 +93,6 @@ fn fetch(url: &str) -> Option<String> {
 /// Background service: refresh feeds every `refresh_min`, then emit
 /// `Event::CalendarReload` so the UI re-renders.
 pub async fn run(tx: EventTx, feeds: Vec<String>, refresh_min: u64) {
-    if feeds.is_empty() {
-        return;
-    }
     // Remove caches for calendars no longer configured, including old index-based names.
     // Otherwise deleting/reordering a feed could keep showing its private events forever.
     let keep: std::collections::HashSet<_> = feeds.iter().map(|url| feed_path(url)).collect();
@@ -103,6 +102,10 @@ pub async fn run(tx: EventTx, feeds: Vec<String>, refresh_min: u64) {
                 let _ = std::fs::remove_file(path);
             }
         }
+    }
+    invalidate_today_cache();
+    if feeds.is_empty() {
+        return;
     }
     tx.send(Event::CalendarReload);
     loop {
@@ -119,95 +122,289 @@ pub async fn run(tx: EventTx, feeds: Vec<String>, refresh_min: u64) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FeedStamp {
     path: PathBuf,
-    modified_ns: u128,
+    dev: u64,
+    ino: u64,
     len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl FeedStamp {
+    fn from_meta(path: &Path, meta: &std::fs::Metadata) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+
+    fn timestamp_racy(sec: i64, nsec: i64, wall_now_ns: i128) -> bool {
+        let ts_ns = (sec as i128)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(nsec as i128);
+        if ts_ns > wall_now_ns {
+            return true;
+        }
+        let margin = if nsec == 0 {
+            RACY_COARSE_MARGIN_NS
+        } else {
+            RACY_FINE_MARGIN_NS
+        };
+        wall_now_ns < ts_ns.saturating_add(margin)
+    }
+
+    fn is_racy_at(&self, wall_now_ns: i128) -> bool {
+        Self::timestamp_racy(self.mtime_sec, self.mtime_nsec, wall_now_ns)
+            || Self::timestamp_racy(self.ctime_sec, self.ctime_nsec, wall_now_ns)
+    }
 }
 
 struct TodayCache {
-    day: (i32, u32, u32),
+    dir: PathBuf,
+    day_bounds: (i64, i64),
+    parsed_at_epoch: i64,
+    populated_at_ns: i128,
     stamps: Vec<FeedStamp>,
     events: Vec<CalEvent>,
 }
 
-static TODAY_CACHE: std::sync::Mutex<Option<TodayCache>> = std::sync::Mutex::new(None);
+static TODAY_CACHE: Mutex<Option<TodayCache>> = Mutex::new(None);
 
-fn feed_stamp(path: &std::path::Path) -> Option<FeedStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    let modified_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    Some(FeedStamp {
-        path: path.to_path_buf(),
-        modified_ns,
-        len: meta.len(),
-    })
+fn lock_today_cache(
+    cache: &Mutex<Option<TodayCache>>,
+) -> std::sync::MutexGuard<'_, Option<TodayCache>> {
+    match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            *guard = None;
+            cache.clear_poison();
+            guard
+        }
+    }
 }
 
-fn cached_ics_paths() -> Vec<PathBuf> {
-    let mut entries: Vec<_> = match std::fs::read_dir(cache_dir()) {
-        Ok(d) => d
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "ics"))
-            .collect(),
-        Err(_) => return Vec::new(),
+fn invalidate_today_cache() {
+    let mut guard = lock_today_cache(&TODAY_CACHE);
+    *guard = None;
+}
+
+fn system_now_snapshot() -> (i64, i128) {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(dur) => {
+            let secs = dur.as_secs().min(i64::MAX as u64) as i64;
+            let nanos = (secs as i128)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(dur.subsec_nanos() as i128);
+            (secs, nanos)
+        }
+        Err(err) => {
+            let dur = err.duration();
+            let secs = -((dur.as_secs().min(i64::MAX as u64)) as i64);
+            let nanos = -((dur.as_secs() as i128)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(dur.subsec_nanos() as i128));
+            (secs, nanos)
+        }
+    }
+}
+
+fn local_day_bounds(now: i64) -> Option<(i64, i64)> {
+    let today = DateTime::from_unix_local(now).ok()?;
+    let midnight =
+        DateTime::from_local(today.year(), today.month(), today.day_of_month(), 0, 0, 0.0).ok()?;
+    let tomorrow = midnight.add_days(1).ok()?;
+    Some((midnight.to_unix(), tomorrow.to_unix()))
+}
+
+struct ProbedFeeds {
+    stamps: Vec<FeedStamp>,
+    complete: bool,
+}
+
+fn probe_cached_ics(dir: &Path) -> ProbedFeeds {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(d) => d,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ProbedFeeds {
+                stamps: Vec::new(),
+                complete: true,
+            };
+        }
+        Err(_) => {
+            return ProbedFeeds {
+                stamps: Vec::new(),
+                complete: false,
+            };
+        }
     };
-    entries.sort();
-    entries
+    let mut paths = Vec::new();
+    let mut complete = true;
+    for entry in entries {
+        match entry {
+            Ok(e) => {
+                let p = e.path();
+                if p.extension().is_some_and(|ext| ext == "ics") {
+                    paths.push(p);
+                }
+            }
+            Err(_) => {
+                complete = false;
+            }
+        }
+    }
+    paths.sort();
+
+    let mut stamps = Vec::with_capacity(paths.len());
+    for path in paths {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    log::debug!("calendar: skipping non-regular cache entry");
+                    continue;
+                }
+                stamps.push(FeedStamp::from_meta(&path, &meta));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                complete = false;
+            }
+            Err(_) => {
+                complete = false;
+            }
+        }
+    }
+    ProbedFeeds { stamps, complete }
 }
 
 fn event_expired(event: &CalEvent, now: u64) -> bool {
     !event.all_day && event.start_epoch < now.saturating_sub(3600) && event.end_epoch <= now
 }
 
-fn visible_events(events: &[CalEvent]) -> Vec<CalEvent> {
-    let now = timefmt::now_epoch();
+fn visible_events_at(events: &[CalEvent], now: i64) -> Vec<CalEvent> {
+    let now_u64 = now.max(0) as u64;
     events
         .iter()
-        .filter(|event| !event_expired(event, now))
+        .filter(|event| !event_expired(event, now_u64))
         .cloned()
         .collect()
 }
 
 /// Read every cached feed and return today's meetings, newest source last wins.
 ///
-/// Reuses the last parse when the local date and ICS file stamps are unchanged,
-/// so the 60-second calendar tick does not re-read multi-megabyte feeds.
-/// Expired meetings are still dropped on cache hits.
+/// Reuses the last parse when the local day bounds and ICS file stamps are
+/// unchanged and settled, so the 60-second calendar tick does not re-read
+/// multi-megabyte feeds. Expired meetings are still dropped on cache hits.
 pub fn today_from_cache() -> Vec<CalEvent> {
-    let day = timefmt::today_parts();
-    let paths = cached_ics_paths();
-    let stamps: Vec<FeedStamp> = paths.iter().filter_map(|p| feed_stamp(p)).collect();
-    if let Ok(guard) = TODAY_CACHE.lock() {
-        if let Some(cache) = guard.as_ref() {
-            if cache.day == day && cache.stamps == stamps {
-                return visible_events(&cache.events);
+    let (now_epoch, wall_now_ns) = system_now_snapshot();
+    let dir = cache_dir();
+    let Some(day_bounds) = local_day_bounds(now_epoch) else {
+        invalidate_today_cache();
+        return Vec::new();
+    };
+    let mut parse_count = 0usize;
+    today_from_cache_in(
+        &dir,
+        now_epoch,
+        wall_now_ns,
+        day_bounds,
+        &TODAY_CACHE,
+        &mut parse_count,
+    )
+}
+
+fn today_from_cache_in(
+    dir: &Path,
+    now_epoch: i64,
+    wall_now_ns: i128,
+    day_bounds: (i64, i64),
+    cache: &Mutex<Option<TodayCache>>,
+    parse_count: &mut usize,
+) -> Vec<CalEvent> {
+    let probed = probe_cached_ics(dir);
+    if probed.stamps.is_empty() {
+        let mut guard = lock_today_cache(cache);
+        *guard = None;
+        return Vec::new();
+    }
+
+    if probed.complete {
+        let guard = lock_today_cache(cache);
+        if let Some(entry) = guard.as_ref() {
+            if entry.dir == dir
+                && entry.day_bounds == day_bounds
+                && now_epoch >= entry.parsed_at_epoch
+                && wall_now_ns >= entry.populated_at_ns
+                && entry.stamps == probed.stamps
+            {
+                return visible_events_at(&entry.events, now_epoch);
             }
         }
     }
+
     let mut out = Vec::new();
-    for p in paths {
-        if let Ok(file) = std::fs::File::open(&p) {
-            if let Some(text) = super::read_limited(file, FEED_LIMIT)
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-            {
-                out.extend(parse_ics(&text));
-            }
+    let mut read_stamps = Vec::with_capacity(probed.stamps.len());
+    let mut cacheable = probed.complete && probed.stamps.len() <= MAX_CACHED_FEEDS;
+    for probe_stamp in &probed.stamps {
+        let Ok((bytes, fd_meta)) =
+            crate::util::read_file_limited_with_meta(&probe_stamp.path, FEED_LIMIT, false)
+        else {
+            log::debug!("calendar: skipping unreadable cached feed");
+            cacheable = false;
+            continue;
+        };
+        if bytes.len() as u64 != fd_meta.len() {
+            // File size changed mid-read (in-place truncate/append); skip torn bytes.
+            cacheable = false;
+            continue;
         }
+        let Ok(text) = String::from_utf8(bytes) else {
+            log::debug!("calendar: skipping non-UTF-8 cached feed");
+            cacheable = false;
+            continue;
+        };
+        let fd_stamp = FeedStamp::from_meta(&probe_stamp.path, &fd_meta);
+        let post_matches = std::fs::symlink_metadata(&probe_stamp.path)
+            .ok()
+            .is_some_and(|post_meta| {
+                post_meta.file_type().is_file()
+                    && FeedStamp::from_meta(&probe_stamp.path, &post_meta) == fd_stamp
+            });
+        if fd_stamp != *probe_stamp || !post_matches || fd_stamp.is_racy_at(wall_now_ns) {
+            cacheable = false;
+        }
+        *parse_count += 1;
+        out.extend(parse_ics_at_bounds(&text, now_epoch, day_bounds));
+        read_stamps.push(fd_stamp);
     }
     out.sort_by_key(|e| e.start_epoch);
-    if let Ok(mut guard) = TODAY_CACHE.lock() {
-        *guard = Some(TodayCache {
-            day,
-            stamps,
-            events: out.clone(),
-        });
+
+    {
+        let mut guard = lock_today_cache(cache);
+        if cacheable
+            && !read_stamps.is_empty()
+            && read_stamps.len() <= MAX_CACHED_FEEDS
+            && out.len() <= MAX_CACHED_EVENTS
+        {
+            *guard = Some(TodayCache {
+                dir: dir.to_path_buf(),
+                day_bounds,
+                parsed_at_epoch: now_epoch,
+                populated_at_ns: wall_now_ns,
+                stamps: read_stamps,
+                events: out.clone(),
+            });
+        } else {
+            *guard = None;
+        }
     }
-    visible_events(&out)
+    visible_events_at(&out, now_epoch)
 }
 
 /// Enrich physical-location events with "Leave HH:MM (N min)" via current location.
@@ -241,6 +438,7 @@ pub fn enrich_with_travel(mut events: Vec<CalEvent>) -> Vec<CalEvent> {
 /// Parse an ICS calendar and keep only events on the local "today" (skipping
 /// birthdays / anniversaries — Google emits those with the BIRTHDAY category,
 /// iCloud titles them "...'s Birthday").
+#[cfg(test)]
 pub fn parse_ics(text: &str) -> Vec<CalEvent> {
     parse_ics_at(text, timefmt::now_epoch() as i64)
 }
@@ -274,19 +472,15 @@ fn revision(props: &Properties) -> (u64, &str) {
     )
 }
 
+#[cfg(test)]
 fn parse_ics_at(text: &str, now: i64) -> Vec<CalEvent> {
-    let Ok(today) = DateTime::from_unix_local(now) else {
+    let Some(day_bounds) = local_day_bounds(now) else {
         return vec![];
     };
-    let Ok(midnight) =
-        DateTime::from_local(today.year(), today.month(), today.day_of_month(), 0, 0, 0.0)
-    else {
-        return vec![];
-    };
-    let Ok(tomorrow) = midnight.add_days(1) else {
-        return vec![];
-    };
-    let (begin, end) = (midnight.to_unix(), tomorrow.to_unix());
+    parse_ics_at_bounds(text, now, day_bounds)
+}
+
+fn parse_ics_at_bounds(text: &str, now: i64, (begin, end): (i64, i64)) -> Vec<CalEvent> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut records: BTreeMap<(String, Option<i64>), CalendarRecord> = BTreeMap::new();
     for (index, block) in block_split(text, "BEGIN:VEVENT", "END:VEVENT")
@@ -444,7 +638,7 @@ fn event_for_occurrence(
     if start >= end || (start < begin && finish <= begin) {
         return None;
     }
-    if !all_day && start < now - 3600 && finish <= now {
+    if !all_day && start < now.saturating_sub(3600) && finish <= now {
         return None;
     }
     let local = DateTime::from_unix_local(start).ok()?;
@@ -911,16 +1105,30 @@ mod tests {
     fn unchanged_feed_stamps_match() {
         let stamp = FeedStamp {
             path: PathBuf::from("feed.ics"),
-            modified_ns: 42,
+            dev: 1,
+            ino: 2,
             len: 100,
+            mtime_sec: 42,
+            mtime_nsec: 123,
+            ctime_sec: 42,
+            ctime_nsec: 123,
         };
         assert_eq!(stamp, stamp.clone());
-        let changed = FeedStamp {
-            path: PathBuf::from("feed.ics"),
-            modified_ns: 43,
-            len: 100,
-        };
-        assert_ne!(stamp, changed);
+        let mut changed_mtime = stamp.clone();
+        changed_mtime.mtime_nsec = 124;
+        assert_ne!(stamp, changed_mtime);
+        let mut changed_ctime = stamp.clone();
+        changed_ctime.ctime_nsec = 124;
+        assert_ne!(stamp, changed_ctime);
+        let mut changed_ino = stamp.clone();
+        changed_ino.ino = 3;
+        assert_ne!(stamp, changed_ino);
+        let mut changed_dev = stamp.clone();
+        changed_dev.dev = 9;
+        assert_ne!(stamp, changed_dev);
+        let mut changed_len = stamp.clone();
+        changed_len.len = 101;
+        assert_ne!(stamp, changed_len);
     }
 
     #[test]
@@ -940,5 +1148,422 @@ mod tests {
             ..CalEvent::default()
         };
         assert!(!event_expired(&all_day, 10_000));
+    }
+
+    struct TempCalDir(PathBuf);
+    impl TempCalDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "naarchy-cal-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempCalDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_local_ics(
+        uid: &str,
+        summary: &str,
+        date: &str,
+        start_hms: &str,
+        end_hms: &str,
+    ) -> String {
+        format!(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:{uid}\nSUMMARY:{summary}\nDTSTART:{date}T{start_hms}\nDTEND:{date}T{end_hms}\nEND:VEVENT\nEND:VCALENDAR\n"
+        )
+    }
+
+    fn settled_wall_ns(dir: &Path) -> i128 {
+        let mut max_ns: i128 = 0;
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
+                let m = (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128);
+                let c = (meta.ctime() as i128) * 1_000_000_000 + (meta.ctime_nsec() as i128);
+                max_ns = max_ns.max(m).max(c);
+            }
+        }
+        max_ns + 10_000_000_000
+    }
+
+    fn local_epoch(y: i32, m: i32, d: i32, h: i32, min: i32) -> i64 {
+        DateTime::from_local(y, m, d, h, min, 0.0)
+            .unwrap()
+            .to_unix()
+    }
+
+    #[test]
+    fn cache_hits_drop_expired_and_invalidate_on_day_tz_and_clock_rollback() {
+        let tmp = TempCalDir::new("hits-day-tz");
+        let path = tmp.0.join("a.ics");
+        let ics = "BEGIN:VCALENDAR\n\
+             BEGIN:VEVENT\nUID:e1\nSUMMARY:Morning\nDTSTART:20260905T090000\nDTEND:20260905T093000\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:e2\nSUMMARY:Afternoon\nDTSTART:20260905T150000\nDTEND:20260905T153000\nEND:VEVENT\n\
+             END:VCALENDAR\n";
+        std::fs::write(&path, ics).unwrap();
+        let wall_ns = settled_wall_ns(&tmp.0);
+        let cache = Mutex::new(None);
+        let mut parses = 0;
+
+        let now_0915 = local_epoch(2026, 9, 5, 9, 15);
+        let bounds = local_day_bounds(now_0915).unwrap();
+        let evs = today_from_cache_in(&tmp.0, now_0915, wall_ns, bounds, &cache, &mut parses);
+        assert_eq!(parses, 1);
+        assert_eq!(evs.len(), 2);
+
+        // Advance past Morning's 1h expiry (10:05) — cache hit drops Morning without re-parsing.
+        let now_1005 = local_epoch(2026, 9, 5, 10, 5);
+        let evs2 = today_from_cache_in(&tmp.0, now_1005, wall_ns + 1, bounds, &cache, &mut parses);
+        assert_eq!(parses, 1);
+        assert_eq!(evs2.len(), 1);
+        assert_eq!(evs2[0].summary, "Afternoon");
+
+        // Local day-bounds shift (e.g., timezone/DST offset change at same now_epoch) invalidates.
+        let shifted_bounds = (bounds.0 + 3600, bounds.1 + 3600);
+        let _ = today_from_cache_in(
+            &tmp.0,
+            now_1005,
+            wall_ns + 2,
+            shifted_bounds,
+            &cache,
+            &mut parses,
+        );
+        assert_eq!(parses, 2);
+
+        // Day rollover invalidates cache.
+        let next_day = local_epoch(2026, 9, 6, 9, 0);
+        let next_bounds = local_day_bounds(next_day).unwrap();
+        let evs_next = today_from_cache_in(
+            &tmp.0,
+            next_day,
+            wall_ns + 3,
+            next_bounds,
+            &cache,
+            &mut parses,
+        );
+        assert_eq!(parses, 3);
+        assert!(evs_next.is_empty());
+
+        // Populate cache at 10:05 (Morning already expired during parse), then step clock back to 09:15:
+        // must re-parse so Morning reappears.
+        let evs_late =
+            today_from_cache_in(&tmp.0, now_1005, wall_ns + 4, bounds, &cache, &mut parses);
+        assert_eq!(parses, 4);
+        assert_eq!(evs_late.len(), 1);
+        let evs_back =
+            today_from_cache_in(&tmp.0, now_0915, wall_ns + 5, bounds, &cache, &mut parses);
+        assert_eq!(parses, 5);
+        assert_eq!(evs_back.len(), 2);
+
+        // Sub-second wall-clock step backwards at same now_epoch also invalidates.
+        let _ = today_from_cache_in(&tmp.0, now_0915, wall_ns + 4, bounds, &cache, &mut parses);
+        assert_eq!(parses, 6);
+    }
+
+    #[test]
+    fn cache_invalidates_on_mtime_ctime_size_inode_and_same_tick_edits() {
+        let tmp = TempCalDir::new("invalidation");
+        let path = tmp.0.join("feed.ics");
+        let ics_a = make_local_ics("u1", "Alpha", "20260905", "140000", "143000");
+        let ics_b = make_local_ics("u1", "Bravo", "20260905", "140000", "143000");
+        assert_eq!(ics_a.len(), ics_b.len());
+
+        let now = local_epoch(2026, 9, 5, 12, 0);
+        let bounds = local_day_bounds(now).unwrap();
+        let cache = Mutex::new(None);
+        let mut parses = 0;
+
+        // 1. Same-tick / racy edit: write + read with wall_now_ns within racy margin -> never cached.
+        std::fs::write(&path, &ics_a).unwrap();
+        let meta0 = std::fs::symlink_metadata(&path).unwrap();
+        let file_ns = ((meta0.mtime() as i128) * 1_000_000_000 + (meta0.mtime_nsec() as i128))
+            .max((meta0.ctime() as i128) * 1_000_000_000 + (meta0.ctime_nsec() as i128));
+        let evs = today_from_cache_in(&tmp.0, now, file_ns + 1_000, bounds, &cache, &mut parses);
+        assert_eq!(evs[0].summary, "Alpha");
+        assert!(
+            lock_today_cache(&cache).is_none(),
+            "racy stamp must not be cached"
+        );
+
+        // In-place same-length overwrite right after is immediately visible.
+        std::fs::write(&path, &ics_b).unwrap();
+        let evs = today_from_cache_in(&tmp.0, now, file_ns + 2_000, bounds, &cache, &mut parses);
+        assert_eq!(evs[0].summary, "Bravo");
+        assert_eq!(parses, 2);
+
+        // Future timestamp (file mtime/ctime > wall_now_ns) must never be cached.
+        let _ = today_from_cache_in(
+            &tmp.0,
+            now,
+            file_ns - 1_000_000,
+            bounds,
+            &cache,
+            &mut parses,
+        );
+        assert!(lock_today_cache(&cache).is_none());
+
+        // 2. Settled read caches cleanly.
+        let wall_ns = settled_wall_ns(&tmp.0);
+        let evs = today_from_cache_in(&tmp.0, now, wall_ns, bounds, &cache, &mut parses);
+        assert_eq!(evs[0].summary, "Bravo");
+        let p_after_prime = parses;
+        let _ = today_from_cache_in(&tmp.0, now, wall_ns + 1, bounds, &cache, &mut parses);
+        assert_eq!(
+            parses, p_after_prime,
+            "settled unchanged file should hit cache"
+        );
+
+        // 3. Atomic rename replacement (new inode, identical length & preserved mtime).
+        let replacement = tmp.0.join("feed.new");
+        std::fs::write(&replacement, &ics_a).unwrap();
+        let old_mtime = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let wall_ns2 = settled_wall_ns(&tmp.0);
+        let evs = today_from_cache_in(&tmp.0, now, wall_ns2, bounds, &cache, &mut parses);
+        assert_eq!(parses, p_after_prime + 1);
+        assert_eq!(evs[0].summary, "Alpha");
+
+        // 4. mtime-only change invalidates cache.
+        let p_before_mtime = parses;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let wall_ns3 = settled_wall_ns(&tmp.0);
+        let _ = today_from_cache_in(&tmp.0, now, wall_ns3, bounds, &cache, &mut parses);
+        assert_eq!(parses, p_before_mtime + 1);
+
+        // 5. ctime-only change (chmod) invalidates cache.
+        use std::os::unix::fs::PermissionsExt;
+        let p_before_ctime = parses;
+        let ctime_before = {
+            let m = std::fs::symlink_metadata(&path).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut ctime_after = {
+            let m = std::fs::symlink_metadata(&path).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        if ctime_after == ctime_before {
+            std::thread::sleep(Duration::from_millis(10));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let m = std::fs::symlink_metadata(&path).unwrap();
+            ctime_after = (m.ctime(), m.ctime_nsec());
+        }
+        assert_ne!(ctime_after, ctime_before);
+        let wall_ns4 = settled_wall_ns(&tmp.0);
+        let _ = today_from_cache_in(&tmp.0, now, wall_ns4, bounds, &cache, &mut parses);
+        assert_eq!(parses, p_before_ctime + 1);
+
+        // 6. Deleting all feeds clears cache completely (drops memory) and returns empty.
+        std::fs::remove_file(&path).unwrap();
+        let evs = today_from_cache_in(&tmp.0, now, wall_ns4 + 1, bounds, &cache, &mut parses);
+        assert!(evs.is_empty());
+        assert!(lock_today_cache(&cache).is_none());
+    }
+
+    #[test]
+    fn cache_skips_symlinks_fifos_dirs_and_never_caches_error_paths() {
+        let tmp = TempCalDir::new("safety");
+        let outside = TempCalDir::new("outside");
+        let now = local_epoch(2026, 9, 5, 12, 0);
+        let bounds = local_day_bounds(now).unwrap();
+        let cache = Mutex::new(None);
+        let mut parses = 0;
+
+        // Prime cache with a valid regular feed.
+        let good = tmp.0.join("a.ics");
+        std::fs::write(
+            &good,
+            make_local_ics("g1", "Good", "20260905", "140000", "143000"),
+        )
+        .unwrap();
+        let wall_ns = settled_wall_ns(&tmp.0);
+        let evs = today_from_cache_in(&tmp.0, now, wall_ns, bounds, &cache, &mut parses);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].summary, "Good");
+        assert!(lock_today_cache(&cache).is_some());
+
+        // Add symlink .ics, FIFO .ics, and directory .ics — none may block or be followed.
+        let secret = outside.0.join("secret.ics");
+        std::fs::write(
+            &secret,
+            make_local_ics("s1", "Secret", "20260905", "150000", "153000"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&secret, tmp.0.join("link.ics")).unwrap();
+        std::fs::create_dir(tmp.0.join("subdir.ics")).unwrap();
+        let fifo_path = tmp.0.join("pipe.ics");
+        let fifo_c = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        extern "C" {
+            fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
+        }
+        assert_eq!(unsafe { mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+
+        let evs = today_from_cache_in(&tmp.0, now, wall_ns + 1, bounds, &cache, &mut parses);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].summary, "Good");
+        assert_eq!(
+            parses, 1,
+            "ignored non-regular entries must not invalidate or be opened"
+        );
+
+        // Replace cached regular feed with a symlink -> cache invalidates and drops its events.
+        std::fs::remove_file(&good).unwrap();
+        std::os::unix::fs::symlink(&secret, &good).unwrap();
+        let evs = today_from_cache_in(&tmp.0, now, wall_ns + 2, bounds, &cache, &mut parses);
+        assert!(evs.is_empty());
+        assert!(lock_today_cache(&cache).is_none());
+
+        // Restore good feed, prime cache, then introduce invalid UTF-8 feed -> clears cache and does not cache partial.
+        std::fs::remove_file(&good).unwrap();
+        std::fs::write(
+            &good,
+            make_local_ics("g1", "Good", "20260905", "140000", "143000"),
+        )
+        .unwrap();
+        let wall_ns2 = settled_wall_ns(&tmp.0);
+        let evs = today_from_cache_in(&tmp.0, now, wall_ns2, bounds, &cache, &mut parses);
+        assert_eq!(evs.len(), 1);
+        assert!(lock_today_cache(&cache).is_some());
+
+        let bad_utf8 = tmp.0.join("b.ics");
+        std::fs::write(&bad_utf8, [0xff, 0xfe, 0xfd]).unwrap();
+        let wall_ns3 = settled_wall_ns(&tmp.0);
+        let p_before = parses;
+        let evs = today_from_cache_in(&tmp.0, now, wall_ns3, bounds, &cache, &mut parses);
+        assert_eq!(evs.len(), 1, "healthy feed still returns events");
+        assert!(
+            lock_today_cache(&cache).is_none(),
+            "error path must clear stale cache and not cache partial results"
+        );
+        assert_eq!(parses, p_before + 1);
+        // Subsequent call re-reads because partial error result was not cached.
+        let _ = today_from_cache_in(&tmp.0, now, wall_ns3 + 1, bounds, &cache, &mut parses);
+        assert_eq!(parses, p_before + 2);
+        std::fs::remove_file(&bad_utf8).unwrap();
+
+        // Oversized (>FEED_LIMIT) feed also clears cache and is never cached.
+        let huge = tmp.0.join("huge.ics");
+        {
+            let f = std::fs::File::create(&huge).unwrap();
+            f.set_len((FEED_LIMIT as u64) + 1).unwrap();
+        }
+        let wall_ns4 = settled_wall_ns(&tmp.0);
+        let _ = today_from_cache_in(&tmp.0, now, wall_ns4, bounds, &cache, &mut parses);
+        assert!(lock_today_cache(&cache).is_none());
+        std::fs::remove_file(&huge).unwrap();
+
+        // Unreadable feed (non-root) clears cache and is never cached.
+        if crate::util::current_uid() != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let no_read = tmp.0.join("noread.ics");
+            std::fs::write(&no_read, "BEGIN:VCALENDAR\nEND:VCALENDAR\n").unwrap();
+            std::fs::set_permissions(&no_read, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let wall_ns5 = settled_wall_ns(&tmp.0);
+            let _ = today_from_cache_in(&tmp.0, now, wall_ns5, bounds, &cache, &mut parses);
+            assert!(lock_today_cache(&cache).is_none());
+            std::fs::set_permissions(&no_read, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::remove_file(&no_read).unwrap();
+        }
+    }
+
+    #[test]
+    fn cache_enforces_bounds_and_recovers_from_poisoned_mutex() {
+        let tmp = TempCalDir::new("bounds-poison");
+        let now = local_epoch(2026, 9, 5, 12, 0);
+        let bounds = local_day_bounds(now).unwrap();
+        let cache = Mutex::new(None);
+        let mut parses = 0;
+
+        // Exceeding MAX_CACHED_EVENTS returns events cleanly without pinning unbounded cache.
+        let mut big = String::from("BEGIN:VCALENDAR\n");
+        for i in 0..=MAX_CACHED_EVENTS {
+            big.push_str(&format!(
+                "BEGIN:VEVENT\nUID:e-{i}\nSUMMARY:M{i}\nDTSTART:20260905T140000\nDTEND:20260905T143000\nEND:VEVENT\n"
+            ));
+        }
+        big.push_str("END:VCALENDAR\n");
+        let big_path = tmp.0.join("big.ics");
+        std::fs::write(&big_path, big).unwrap();
+        let wall_ns = settled_wall_ns(&tmp.0);
+        let evs = today_from_cache_in(&tmp.0, now, wall_ns, bounds, &cache, &mut parses);
+        assert_eq!(evs.len(), MAX_CACHED_EVENTS + 1);
+        assert!(lock_today_cache(&cache).is_none());
+        std::fs::remove_file(&big_path).unwrap();
+
+        // Exceeding MAX_CACHED_FEEDS returns events cleanly without caching.
+        for i in 0..=MAX_CACHED_FEEDS {
+            let p = tmp.0.join(format!("f{i:03}.ics"));
+            std::fs::write(
+                &p,
+                make_local_ics(&format!("u{i}"), "Ev", "20260905", "140000", "143000"),
+            )
+            .unwrap();
+        }
+        let wall_ns2 = settled_wall_ns(&tmp.0);
+        let evs = today_from_cache_in(&tmp.0, now, wall_ns2, bounds, &cache, &mut parses);
+        assert_eq!(evs.len(), MAX_CACHED_FEEDS + 1);
+        assert!(lock_today_cache(&cache).is_none());
+
+        // Poisoned mutex recovers cleanly and restores caching for subsequent hits.
+        let poison_dir = TempCalDir::new("poison-rec");
+        let p = poison_dir.0.join("ok.ics");
+        std::fs::write(
+            &p,
+            make_local_ics("p1", "Recovered", "20260905", "140000", "143000"),
+        )
+        .unwrap();
+        let poisoned_cache = std::sync::Arc::new(Mutex::new(None::<TodayCache>));
+        let clone = poisoned_cache.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = clone.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(poisoned_cache.is_poisoned());
+        let wall_ns3 = settled_wall_ns(&poison_dir.0);
+        let mut p_parses = 0;
+        let evs = today_from_cache_in(
+            &poison_dir.0,
+            now,
+            wall_ns3,
+            bounds,
+            &poisoned_cache,
+            &mut p_parses,
+        );
+        assert_eq!(evs.len(), 1);
+        assert_eq!(p_parses, 1);
+        assert!(!poisoned_cache.is_poisoned());
+        let evs2 = today_from_cache_in(
+            &poison_dir.0,
+            now,
+            wall_ns3 + 1,
+            bounds,
+            &poisoned_cache,
+            &mut p_parses,
+        );
+        assert_eq!(evs2.len(), 1);
+        assert_eq!(p_parses, 1, "cache hit must succeed after poison recovery");
     }
 }
