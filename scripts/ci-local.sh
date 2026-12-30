@@ -9,30 +9,87 @@
 # Standalone invocation should serialize heavy Rust builds externally (do NOT
 # self-lock inside this script, or run-ci.sh would deadlock):
 #   flock -o -w 600 /tmp/fleet-ci-heavy.lock nice -n 10 bash scripts/ci-local.sh
-# Scrub any inherited exported shell functions (BASH_FUNC_*) BEFORE enabling
-# shell options or invoking builtins/binaries so callers cannot shadow set,
-# read, builtin, command, unset, compgen, env, find, bash, git, python3, cargo,
-# or gitleaks.
-unset -f command builtin 2>/dev/null || true
-command unset -f builtin unset 2>/dev/null || true
-builtin unset -f command unset compgen read set true 2>/dev/null || true
-while IFS= builtin read -r _fn; do
-  [[ -n "$_fn" ]] && builtin unset -f -- "$_fn"
+# Scrub any inherited exported shell functions (BASH_FUNC_*) and hostile shell
+# options BEFORE enabling strict mode or invoking builtins/binaries so callers
+# cannot shadow set, unset, builtin, command, compgen, read, true, :, shopt,
+# export, exec, env, find, bash, git, python3, cargo, or gitleaks — even under
+# simultaneous shadowing, TMOUT, hostile SHELLOPTS/BASHOPTS, or POSIXLY_CORRECT
+# smuggling.
+POSIXLY_CORRECT=1
+unset -f -- unset builtin command compgen read set true : shopt export exec 2>/dev/null || :
+set +o posix +o errexit +o nounset +o pipefail +o allexport +o noclobber +o noglob +o keyword +o xtrace +o verbose +o monitor +o errtrace +o functrace +o physical +o histexpand
+builtin export -n -- SHELLOPTS BASHOPTS 2>/dev/null || builtin true
+builtin unset -v -- POSIXLY_CORRECT TMOUT BASH_COMPAT PS4 GLOBIGNORE FUNCNEST EXECIGNORE
+builtin shopt -u inherit_errexit nocasematch nocaseglob nullglob failglob dotglob extglob globstar localvar_inherit localvar_unset lastpipe xpg_echo expand_aliases execfail extdebug cdable_vars varredir_close assoc_expand_once array_expand_once compat31 compat32 compat40 compat41 compat42 compat43 compat44 2>/dev/null || builtin true
+# Bash 5.3 closes the descriptor named by BASH_XTRACEFD when unset; preserve
+# any open standard FDs (0/1/2) via plain `exec` (never `builtin exec`, which
+# does not persist {var} redirections) and leave closed FDs closed.
+if [[ -n "${BASH_XTRACEFD+x}" ]]; then
+  _fleet_ci_fd0="" _fleet_ci_fd1="" _fleet_ci_fd2=""
+  if { builtin true 9<&0; } 2>/dev/null; then exec {_fleet_ci_fd0}<&0; fi
+  if { builtin true 9>&1; } 2>/dev/null; then exec {_fleet_ci_fd1}>&1; fi
+  if { builtin true 9>&2; }; then exec {_fleet_ci_fd2}>&2; fi
+  builtin unset -v -- BASH_XTRACEFD
+  if [[ -n "$_fleet_ci_fd0" ]]; then exec 0<&"$_fleet_ci_fd0" {_fleet_ci_fd0}<&-; fi
+  if [[ -n "$_fleet_ci_fd1" ]]; then exec 1>&"$_fleet_ci_fd1" {_fleet_ci_fd1}>&-; fi
+  if [[ -n "$_fleet_ci_fd2" ]]; then exec 2>&"$_fleet_ci_fd2" {_fleet_ci_fd2}>&-; fi
+  builtin unset -v -- _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2
+fi
+while IFS= builtin read -r _fleet_ci_fn; do
+  if [[ -n "$_fleet_ci_fn" ]]; then
+    builtin unset -f -- "$_fleet_ci_fn"
+  fi
 done < <(builtin compgen -A function || builtin true)
-builtin unset -v _fn
+builtin unset -v -- _fleet_ci_fn
+IFS=$' \t\n'
 builtin set -euo pipefail
+_fleet_ci_env_bin=""
+if [[ -f /usr/bin/env && -x /usr/bin/env ]]; then
+  _fleet_ci_env_bin="/usr/bin/env"
+elif [[ -f /bin/env && -x /bin/env ]]; then
+  _fleet_ci_env_bin="/bin/env"
+else
+  _fleet_ci_env_bin="$(builtin type -P -- env 2>/dev/null || builtin true)"
+  if [[ -z "$_fleet_ci_env_bin" || "$_fleet_ci_env_bin" != /* || ! -f "$_fleet_ci_env_bin" || ! -x "$_fleet_ci_env_bin" ]]; then
+    builtin printf 'ERROR [ci-local]: required env binary not found for residual BASH_FUNC_* check\n' >&2
+    builtin exit 1
+  fi
+fi
+while IFS= builtin read -r -d '' _fleet_ci_env || [[ -n "$_fleet_ci_env" ]]; do
+  if [[ "${_fleet_ci_env%%=*}" == BASH_FUNC_* ]]; then
+    builtin printf 'ERROR [ci-local]: refusing residual BASH_FUNC_* environment variable: %s\n' "${_fleet_ci_env%%=*}" >&2
+    builtin exit 1
+  fi
+done < <("$_fleet_ci_env_bin" -0)
+builtin wait "$!"
+builtin unset -v -- _fleet_ci_env _fleet_ci_env_bin _fleet_ci_fn
 
-unset CDPATH BASH_ENV ENV GLOBIGNORE \
+builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST EXECIGNORE \
+  TAR_OPTIONS UNZIP UNZIPOPT GZIP BZIP BZIP2 XZ_OPT XZ_DEFAULTS \
   DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS \
   HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK \
-  XDG_CURRENT_DESKTOP OMARCHY_PATH VISUAL EDITOR BROWSER BIN
+  XDG_CURRENT_DESKTOP OMARCHY_PATH VISUAL EDITOR BROWSER BIN \
+  CARGO RUSTFLAGS RUSTDOCFLAGS RUSTC RUSTDOC RUSTFMT \
+  RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTC_BOOTSTRAP \
+  TMP TEMP CI_TMPDIR CI_WORK TEST_TMPDIR \
+  _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2
 
-# Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, and NAARCHY_* overrides
-# so syntax checks, tests, and secret scans never inherit host session state.
-for _ci_var in "${!GIT_@}" "${!GITLEAKS_@}" "${!PYTHON@}" "${!NAARCHY_@}"; do
-  unset "$_ci_var"
+# Allowlisted Cargo scrub: keep only legitimate build/cache/job overrides
+# (matching fleet-ci/run-ci.sh) and strip execution/config-hijack variables
+# (CARGO_ALIAS_*, CARGO_TARGET_*_RUNNER/LINKER/RUSTFLAGS, CARGO_BUILD_*, etc.).
+for _ci_var in "${!CARGO_@}"; do
+  case "$_ci_var" in
+    CARGO_BUILD_JOBS|CARGO_TARGET_DIR|CARGO_HOME|CARGO_TERM_COLOR|CARGO_INCREMENTAL) ;;
+    *) builtin unset -v -- "$_ci_var" ;;
+  esac
 done
-unset _ci_var
+
+# Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, NAARCHY_*, and CLIPPY_*
+# overrides so syntax checks, tests, and secret scans never inherit host state.
+for _ci_var in "${!GIT_@}" "${!GITLEAKS_@}" "${!PYTHON@}" "${!NAARCHY_@}" "${!CLIPPY_@}"; do
+  builtin unset -v -- "$_ci_var"
+done
+builtin unset -v -- _ci_var
 
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -100,7 +157,8 @@ require_pos_int() {
 }
 
 bootstrap_path() {
-  local new_path="" entry entry_norm home_clean="${HOME:-}"
+  local new_path="" entry entry_norm rest home_clean="${HOME:-}"
+  local caller_valid=0
   while [[ "$home_clean" != "/" && "$home_clean" == */ ]]; do
     home_clean="${home_clean%/}"
   done
@@ -109,10 +167,11 @@ bootstrap_path() {
   if [[ -n "$home_clean" \
     && "$home_clean" == /* \
     && "$home_clean" != "/" \
+    && "$home_clean" != *:* \
     && "$home_clean" != *$'\n'* \
     && "$home_clean" != *$'\r'* \
-    && "$home_clean" != *:* \
-    && "/$home_clean/" != *"/../"* \
+    && "${home_clean}/" != *"/./"* \
+    && "${home_clean}/" != *"/../"* \
     && ! -L "$home_clean" \
     && -d "$home_clean" ]]; then
     preferred=(
@@ -139,27 +198,46 @@ bootstrap_path() {
       fi
     done
   fi
-  local -a old_entries=()
-  IFS=':' read -r -a old_entries <<< "${PATH:-}"
-  for entry in "${old_entries[@]+"${old_entries[@]}"}"; do
-    [[ -n "$entry" ]] || continue
-    entry_norm="$entry"
-    while [[ "$entry_norm" != "/" && "$entry_norm" == */ ]]; do
-      entry_norm="${entry_norm%/}"
+  rest="${PATH:-}"
+  if [[ -n "$rest" ]]; then
+    rest="${rest}:"
+    while [[ -n "$rest" ]]; do
+      entry="${rest%%:*}"
+      rest="${rest#*:}"
+      # Drop empty, relative/CWD, CR/LF, root, or '/.'/'/..' entries so tools
+      # never resolve from CWD or tainted PATH segments.
+      [[ -n "$entry" && "$entry" == /* && "$entry" != *$'\n'* && "$entry" != *$'\r'* ]] || continue
+      entry_norm="$entry"
+      while [[ "$entry_norm" != "/" && "$entry_norm" == */ ]]; do
+        entry_norm="${entry_norm%/}"
+      done
+      [[ "$entry_norm" != "/" \
+        && "${entry_norm}/" != *"/./"* \
+        && "${entry_norm}/" != *"/../"* ]] || continue
+      caller_valid=1
+      case "$entry_norm" in
+        */mise/shims|*/.asdf/shims|*/.vite-plus/bin)
+          deferred_shims+=("$entry_norm")
+          continue
+          ;;
+      esac
+      case ":${new_path}:" in
+        *":$entry_norm:"*) ;;
+        *) new_path="${new_path:+$new_path:}$entry_norm" ;;
+      esac
     done
-    # Drop relative / CWD entries so tools can never resolve from the repo root.
-    [[ "$entry_norm" == /* ]] || continue
-    case "$entry_norm" in
-      */mise/shims|*/.asdf/shims|*/.vite-plus/bin)
-        deferred_shims+=("$entry_norm")
-        continue
-        ;;
-    esac
-    case ":${new_path}:" in
-      *":$entry_norm:"*) ;;
-      *) new_path="${new_path:+$new_path:}$entry_norm" ;;
-    esac
-  done
+  fi
+  # Only fall back to /usr/bin:/bin when caller supplied zero valid absolute PATH
+  # entries, preserving explicit allowlist PATHs while preventing PATH="" (CWD)
+  # or missing core tools (e.g. cat in --help). Append before deferred shims.
+  if (( caller_valid == 0 )); then
+    for entry in /usr/bin /bin; do
+      case ":${new_path}:" in
+        *":$entry:"*) ;;
+        *) new_path="${new_path:+$new_path:}$entry" ;;
+      esac
+    done
+  fi
   for entry in "${deferred_shims[@]+"${deferred_shims[@]}"}"; do
     case ":${new_path}:" in
       *":$entry:"*) ;;
@@ -181,6 +259,10 @@ mem_field_mb() {
 byte_len() {
   (LC_ALL=C; printf '%d\n' "${#1}")
 }
+
+# Sanitize PATH (drop relative/CWD/CR/LF entries, defer shims, guard colon/CR/LF/
+# dot/symlink HOME) before invoking any external binary such as cat (in usage).
+bootstrap_path
 
 # Parse CLI args before validating ambient env vars so --help always exits 0.
 CLI_STRICT=0
@@ -256,8 +338,6 @@ trap cleanup EXIT
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 trap 'on_signal 129' HUP
-
-bootstrap_path
 
 # Resolve an executable regular file (or symlink to one) on PATH.
 # Pairing `type -P` with `-f && -x` rejects non-executable files, directories, and FIFOs.
@@ -406,10 +486,11 @@ SCRIPT_PARENT="$(dirname -- "$SCRIPT_SOURCE")"
 CANON_HOME=""
 REPO_DIR=""
 tmp_canon=""
+_val_read_rc=0
 {
-  IFS= read -r -d '' CANON_HOME
-  IFS= read -r -d '' REPO_DIR
-  IFS= read -r -d '' tmp_canon
+  IFS= read -r -d '' CANON_HOME \
+    && IFS= read -r -d '' REPO_DIR \
+    && IFS= read -r -d '' tmp_canon
 } < <(
   "$PYTHON3_BIN" -I -B - "${HOME:-}" "$SCRIPT_PARENT" "${FLEET_CI_REPO_DIR:-}" "${_NAARCHY_CI_ACTIVE_REPO:-}" "${TMPDIR:-}" <<'PY'
 import os
@@ -508,8 +589,12 @@ if tmp_raw:
 
 sys.stdout.write(f"{canon_home}\0{repo_dir}\0{canon_tmp}\0")
 PY
-)
+) || _val_read_rc=$?
+_val_py_rc=0
+wait "$!" || _val_py_rc=$?
+(( _val_py_rc == 0 && _val_read_rc == 0 )) || exit 1
 [[ -n "$CANON_HOME" && -n "$REPO_DIR" ]] || exit 1
+builtin unset -v -- _val_read_rc _val_py_rc
 export _NAARCHY_CI_ACTIVE_REPO="$REPO_DIR"
 
 # Validate caller TMPDIR BEFORE changing directory. Fail closed on invalid,
