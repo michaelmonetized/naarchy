@@ -6,8 +6,8 @@ POSIXLY_CORRECT=1
 unset -f -- unset builtin command compgen read set true : shopt export exec 2>/dev/null || :
 set +o posix +o errexit +o nounset +o pipefail +o allexport +o noclobber +o noglob +o keyword +o xtrace +o verbose +o monitor +o errtrace +o functrace +o physical +o histexpand
 builtin export -n -- SHELLOPTS BASHOPTS 2>/dev/null || builtin true
-builtin unset -v -- POSIXLY_CORRECT TMOUT BASH_COMPAT PS4 GLOBIGNORE FUNCNEST EXECIGNORE
-builtin shopt -u inherit_errexit nocasematch nocaseglob nullglob failglob dotglob extglob globstar localvar_inherit localvar_unset lastpipe xpg_echo expand_aliases execfail extdebug cdable_vars varredir_close assoc_expand_once array_expand_once compat31 compat32 compat40 compat41 compat42 compat43 compat44 2>/dev/null || builtin true
+builtin unset -v -- POSIXLY_CORRECT TMOUT BASH_COMPAT PS4 GLOBIGNORE FUNCNEST EXECIGNORE _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin
+builtin shopt -u inherit_errexit nocasematch nocaseglob nullglob failglob dotglob extglob globstar localvar_inherit localvar_unset lastpipe xpg_echo expand_aliases execfail extdebug cdable_vars assoc_expand_once array_expand_once varredir_close bash_source_fullpath compat31 compat32 compat40 compat41 compat42 compat43 compat44 2>/dev/null || builtin true
 if [[ -n "${BASH_XTRACEFD+x}" ]]; then
   _fleet_ci_fd0="" _fleet_ci_fd1="" _fleet_ci_fd2=""
   if { builtin true 9<&0; } 2>/dev/null; then exec {_fleet_ci_fd0}<&0; fi
@@ -19,11 +19,14 @@ if [[ -n "${BASH_XTRACEFD+x}" ]]; then
   if [[ -n "$_fleet_ci_fd2" ]]; then exec 2>&"$_fleet_ci_fd2" {_fleet_ci_fd2}>&-; fi
   builtin unset -v -- _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2
 fi
+_fleet_ci_fd2_closed=0
+{ builtin true 9>&2; } || _fleet_ci_fd2_closed=1
 while IFS= builtin read -r _fleet_ci_fn; do
   if [[ -n "$_fleet_ci_fn" ]]; then
     builtin unset -f -- "$_fleet_ci_fn"
   fi
 done < <(builtin compgen -A function || builtin true)
+builtin wait "$!" 2>/dev/null || builtin true
 builtin unset -v -- _fleet_ci_fn
 IFS=$' \t\n'
 builtin set -euo pipefail
@@ -35,27 +38,30 @@ elif [[ -f /bin/env && -x /bin/env ]]; then
 else
   _fleet_ci_env_bin="$(builtin type -P -- env 2>/dev/null || builtin true)"
   if [[ -z "$_fleet_ci_env_bin" || "$_fleet_ci_env_bin" != /* || ! -f "$_fleet_ci_env_bin" || ! -x "$_fleet_ci_env_bin" ]]; then
-    builtin printf 'ERROR [test-ci-local]: required env binary not found for residual BASH_FUNC_* check\n' >&2
+    builtin printf 'ERROR [test-ci-local]: required env binary not found for residual BASH_FUNC_* check\n' >&2 || builtin true
     builtin exit 1
   fi
 fi
 while IFS= builtin read -r -d '' _fleet_ci_env || [[ -n "$_fleet_ci_env" ]]; do
   if [[ "${_fleet_ci_env%%=*}" == BASH_FUNC_* ]]; then
-    builtin printf 'ERROR [test-ci-local]: refusing residual BASH_FUNC_* environment variable: %s\n' "${_fleet_ci_env%%=*}" >&2
+    builtin printf 'ERROR [test-ci-local]: refusing residual BASH_FUNC_* environment variable: %s\n' "${_fleet_ci_env%%=*}" >&2 || builtin true
     builtin exit 1
   fi
 done < <("$_fleet_ci_env_bin" -0)
 builtin wait "$!"
-builtin unset -v -- _fleet_ci_env _fleet_ci_env_bin _fleet_ci_fn
+if (( _fleet_ci_fd2_closed == 1 )); then
+  exec 2>&-
+fi
+builtin unset -v -- _fleet_ci_env _fleet_ci_env_bin _fleet_ci_fn _fleet_ci_fd2_closed
 
 # Capture optional worker count before scrubbing ambient NAARCHY_* overrides.
 # Unset first so a caller-exported _REQ_TEST_JOBS loses its export attribute.
 builtin unset -v -- _REQ_TEST_JOBS
 _REQ_TEST_JOBS="${NAARCHY_CI_TEST_JOBS:-}"
 
-builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST EXECIGNORE \
+builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST EXECIGNORE BASH_COMPAT \
   TAR_OPTIONS UNZIP UNZIPOPT GZIP BZIP BZIP2 XZ_OPT XZ_DEFAULTS \
-  TEST_ROOT ACTIVE_CHILD_PID _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2
+  TEST_ROOT ACTIVE_CHILD_PID _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed
 for _t_var in "${!FLEET_CI_@}" "${!NAARCHY_@}" "${!GIT_@}" "${!GITLEAKS_@}" "${!PYTHON@}"; do
   builtin unset -v -- "$_t_var"
 done
@@ -64,7 +70,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]}"
 [[ -f "$SCRIPT_SOURCE" && ! -L "$SCRIPT_SOURCE" ]] || {
-  printf 'FAIL: missing or symlinked test script: %s\n' "$SCRIPT_SOURCE" >&2
+  printf 'FAIL: missing or symlinked test script: %s\n' "$SCRIPT_SOURCE" >&2 || true
   exit 1
 }
 ROOT="$(CDPATH='' cd -- "$(dirname -- "$SCRIPT_SOURCE")/.." && pwd -P)"
@@ -79,19 +85,19 @@ declare -A ALIVE_WORKERS=()
 safe_rm_dir() {
   local d="$1"
   if [[ -n "$d" && "$d" == /* && "$d" != "/" && ! -L "$d" && -d "$d" ]]; then
-    find "$d" -type d ! -perm -u+rwx -exec chmod u+rwx -- {} \; 2>/dev/null || true
+    find "$d" -type d ! -perm -u+rwx -exec chmod u+rwx -- {} + 2>/dev/null || true
     rm -rf -- "$d"
   fi
 }
 
 cleanup() {
   local rc=$?
+  trap '' INT TERM HUP
+  set +e
   if (( CLEANUP_DONE == 1 )); then
     return "$rc"
   fi
   CLEANUP_DONE=1
-  trap '' INT TERM HUP
-  set +e
   if [[ -n "${ACTIVE_CHILD_PID:-}" ]]; then
     kill -TERM "$ACTIVE_CHILD_PID" 2>/dev/null || true
     wait "$ACTIVE_CHILD_PID" 2>/dev/null || true
@@ -149,7 +155,7 @@ pass() {
 }
 
 fail() {
-  printf 'FAIL: %s\n' "$1" >&2
+  printf 'FAIL: %s\n' "$1" >&2 || true
   exit 1
 }
 
@@ -163,28 +169,37 @@ fi
 resolve_bin_opt() {
   local name="$1"
   local -a dirs=()
-  local d d_norm cand resolved
+  local d d_norm cand resolved home_clean="${HOME:-}"
   IFS=':' read -r -a dirs <<< "${PATH:-}"
-  if [[ -n "${HOME:-}" && "$HOME" == /* && "$HOME" != "/" ]]; then
-    dirs+=("$HOME/.local/bin")
+  while [[ "$home_clean" == *"//"* ]]; do
+    home_clean="${home_clean//\/\//\/}"
+  done
+  while [[ "$home_clean" != "/" && "$home_clean" == */ ]]; do
+    home_clean="${home_clean%/}"
+  done
+  if [[ -n "$home_clean" && "$home_clean" == /* && "$home_clean" != "/" && ! -L "$home_clean" ]]; then
+    dirs+=("$home_clean/.local/bin")
   fi
   for d in "${dirs[@]+"${dirs[@]}"}"; do
     [[ -n "$d" && "$d" == /* ]] || continue
     d_norm="$d"
+    while [[ "$d_norm" == *"//"* ]]; do
+      d_norm="${d_norm//\/\//\/}"
+    done
     while [[ "$d_norm" != "/" && "$d_norm" == */ ]]; do
       d_norm="${d_norm%/}"
     done
     [[ "$d_norm" != "/" ]] || continue
     [[ "/$d_norm/" != *"/../"* && "/$d_norm/" != *"/./"* ]] || continue
     case "$d_norm" in
-      */mise/shims|*/.asdf/shims|*/.vite-plus/bin) continue ;;
+      */mise/shims|*/.asdf/shims|*/asdf/shims|*/.vite-plus/bin) continue ;;
     esac
     cand="$d_norm/$name"
     [[ -f "$cand" && -x "$cand" ]] || continue
     resolved="$(readlink -f -- "$cand" 2>/dev/null || true)"
     [[ -n "$resolved" && -f "$resolved" && -x "$resolved" ]] || continue
     case "$resolved" in
-      */mise/shims/*|*/.asdf/shims/*|*/.vite-plus/bin/*) continue ;;
+      */mise/shims/*|*/.asdf/shims/*|*/asdf/shims/*|*/.vite-plus/bin/*) continue ;;
     esac
     case "$(basename -- "$resolved")" in
       mise|asdf|vp) continue ;;
@@ -209,6 +224,10 @@ REAL_PYTHON3="$(resolve_bin python3)"
 REAL_GIT="$(resolve_bin git)"
 REAL_GITLEAKS="$(resolve_bin gitleaks)"
 REAL_PRINTF="$(resolve_bin printf)"
+REAL_CAT="$(resolve_bin cat)"
+REAL_RM="$(resolve_bin rm)"
+REAL_SLEEP="$(resolve_bin sleep)"
+REAL_MKFIFO="$(resolve_bin mkfifo)"
 
 # Pick a disk-backed scratch parent disjoint from $ROOT (never /tmp tmpfs).
 SCRATCH_PARENT=""
@@ -252,8 +271,9 @@ make_stub_bin() {
   local inc_git="${3:-1}"
   mkdir -p -- "$bin_dir"
 
-  cat > "$bin_dir/cargo" <<'EOF'
-#!/usr/bin/env bash
+  {
+    printf '#!%s\n' "$REAL_BASH"
+    cat <<'EOF'
 set -euo pipefail
 if [[ -n "${STUB_CARGO_LOG:-}" ]]; then
   printf 'cargo %s\n' "$*" >> "$STUB_CARGO_LOG"
@@ -278,10 +298,10 @@ case "${1:-}" in
   build)
     target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
     mkdir -p -- "$target_dir/debug"
-    cat > "$target_dir/debug/naarchy" <<'BIN'
-#!/usr/bin/env bash
-echo "naarchy-stub"
-BIN
+    {
+      printf '#!%s\n' "$BASH"
+      printf 'echo "naarchy-stub"\n'
+    } > "$target_dir/debug/naarchy"
     chmod 0755 "$target_dir/debug/naarchy"
     exit 0
     ;;
@@ -290,7 +310,11 @@ BIN
     ;;
 esac
 EOF
+  } > "$bin_dir/cargo"
   chmod 0755 "$bin_dir/cargo"
+
+  printf '#!%s\necho "rustc 1.85.0-stub"\n' "$REAL_BASH" > "$bin_dir/rustc"
+  chmod 0755 "$bin_dir/rustc"
 
   ln -sf "$REAL_PYTHON3" "$bin_dir/python3"
   if [[ "$inc_gitleaks" == "1" ]]; then
@@ -315,7 +339,7 @@ HOST_TOOL_NAMES=()
 HOST_TOOL_PATHS=()
 for _tool in \
   bash sh find mktemp mkdir rm cp mv chmod dirname basename env awk grep sed \
-  tr cat uname sort tail head ls stat wc readlink; do
+  tr cat uname sort tail head ls stat wc readlink sleep mkfifo; do
   if _resolved="$(resolve_bin_opt "$_tool")"; then
     HOST_TOOL_NAMES+=("$_tool")
     HOST_TOOL_PATHS+=("$_resolved")
@@ -331,7 +355,189 @@ make_stub_bin "$SHARED_BIN_0_1" 0 1
 make_stub_bin "$SHARED_BIN_1_0" 1 0
 chmod 0500 -- \
   "$SHARED_BIN_1_1/cargo" "$SHARED_BIN_0_1/cargo" "$SHARED_BIN_1_0/cargo" \
+  "$SHARED_BIN_1_1/rustc" "$SHARED_BIN_0_1/rustc" "$SHARED_BIN_1_0/rustc" \
   "$SHARED_BIN_1_1" "$SHARED_BIN_0_1" "$SHARED_BIN_1_0"
+
+# Timeout-guarded adversarial launcher with exact close_fd (none|0|1|2) and signal-safe
+# process-group teardown (returns 124 on timeout, never leaves orphaned sessions).
+# Usage: run_adv_impl <mode> <close_fd> <timeout_s> <cwd> <hijack_log> <cap_out> <cap_err> [KEY=VAL ...] -- <cmd> [args...]
+run_adv_impl() {
+  local mode="$1" close_fd="$2" timeout_s="$3" cwd="$4" hlog="$5" cap_out="$6" cap_err="$7"
+  shift 7
+  rm -f -- "$hlog" "$cap_out" "$cap_err"
+  LAST_RC=0
+  "$REAL_PYTHON3" -I -B -c '
+import os, signal, subprocess, sys
+
+mode, close_fd, timeout_s_raw, cwd, hijack_log, printf_bin, out_path, err_path = sys.argv[1:9]
+timeout_s = float(timeout_s_raw)
+rest = sys.argv[9:]
+if "--" not in rest:
+    sys.stderr.write("run_adv_impl internal error: missing --\n")
+    sys.exit(2)
+sep = rest.index("--")
+extra_kvs = rest[:sep]
+cmd = rest[sep + 1 :]
+
+def sh_q(s):
+    return "\x27" + s.replace("\x27", "\x27\"\x27\"\x27") + "\x27"
+
+def mk_fn(name):
+    qn, ql, qp = sh_q(name), sh_q(hijack_log), sh_q(printf_bin)
+    return (
+        f"() {{ {qp} \x27HIJACK_%s\\n\x27 {qn} >> {ql}; "
+        f"{qp} \x27HIJACK_%s\\n\x27 {qn} >&2; return 0; }}"
+    )
+
+env = {"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+fds_to_close = []
+if close_fd in ("0", "1", "2"):
+    fds_to_close.append(int(close_fd))
+elif close_fd != "none":
+    sys.stderr.write(f"run_adv_impl internal error: bad close_fd={close_fd!r}\n")
+    sys.exit(2)
+
+if mode in ("full", "full_closed_stdin"):
+    shadow_names = [
+        "set", "unset", "builtin", "command", "compgen", "read", "true", ":",
+        "shopt", "export", "exec", "printf", "exit", "wait", "env",
+        "readlink", "dirname", "basename", "cat", "find", "type", "mktemp", "rm",
+        "git", "python3", "gitleaks", "cargo", "rustc", "bash",
+        "-f", "--", "-e", "-v", "a:b", "a*b",
+    ]
+    for name in shadow_names:
+        env[f"BASH_FUNC_{name}%%"] = mk_fn(name)
+    if mode == "full_closed_stdin":
+        env["SHELLOPTS"] = "errexit:allexport:noclobber:noglob:keyword"
+        if 0 not in fds_to_close:
+            fds_to_close.append(0)
+    else:
+        env["SHELLOPTS"] = "allexport:noclobber:noglob:keyword"
+    env["BASHOPTS"] = "nocasematch:localvar_inherit:cdable_vars:varredir_close:bash_source_fullpath:assoc_expand_once:array_expand_once"
+    env["TMOUT"] = "1"
+    env["IFS"] = "a:e:"
+    env["GLOBIGNORE"] = "*"
+    env["FUNCNEST"] = "2"
+    env["BASH_COMPAT"] = "4.2"
+    env["BASH_XTRACEFD"] = "2"
+    env["PS4"] = "HOSTILE_PS4+"
+    env["EXECIGNORE"] = "*"
+    env["TAR_OPTIONS"] = "--checkpoint=1 --checkpoint-action=exec=false"
+    env["UNZIP"] = "-Z"
+    env["UNZIPOPT"] = "-Z"
+    env["GZIP"] = "--invalid-hostile-gzip-opt"
+    env["BZIP"] = "--invalid-hostile-bzip-opt"
+    env["BZIP2"] = "--invalid-hostile-bzip2-opt"
+    env["XZ_OPT"] = "--invalid-hostile-xz-opt"
+    env["XZ_DEFAULTS"] = "--invalid-hostile-xz-defaults"
+elif mode == "smuggle_one":
+    env["POSIXLY_CORRECT"] = "1"
+    env["BASH_FUNC_my-cmd%%"] = mk_fn("my-cmd")
+elif mode == "clean":
+    pass
+else:
+    sys.stderr.write(f"run_adv_impl internal error: unknown mode {mode!r}\n")
+    sys.exit(2)
+
+for kv in extra_kvs:
+    k, v = kv.split("=", 1)
+    env[k] = v
+
+proc = None
+def _on_sig(signum, _frame):
+    raise SystemExit(128 + signum)
+
+for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(_sig, _on_sig)
+
+def _preexec():
+    for fd in fds_to_close:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+preexec_cb = _preexec if fds_to_close else None
+
+try:
+    with open(out_path, "wb") as fout, open(err_path, "wb") as ferr:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=fout,
+            stderr=ferr,
+            close_fds=True,
+            start_new_session=True,
+            preexec_fn=preexec_cb,
+        )
+        try:
+            rc = proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            rc = 124
+        proc = None
+    sys.exit(rc if rc >= 0 else 128 + (-rc))
+finally:
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+' "$mode" "$close_fd" "$timeout_s" "$cwd" "$hlog" "$REAL_PRINTF" "$cap_out" "$cap_err" "$@" < /dev/null &
+  ACTIVE_CHILD_PID=$!
+  wait "$ACTIVE_CHILD_PID" || LAST_RC=$?
+  ACTIVE_CHILD_PID=""
+}
+
+run_adv() {
+  local close_fd="$1" timeout_s="$2" cwd="$3" cap_out="$4" cap_err="$5"
+  shift 5
+  run_adv_impl clean "$close_fd" "$timeout_s" "$cwd" "$TEST_ROOT/.no-hijack-${BASHPID}.log" "$cap_out" "$cap_err" "$@"
+}
+
+make_decoy_dir() {
+  local dir="$1" hits_file="$2" tag="$3"
+  shift 3
+  mkdir -p -m 700 -- "$dir"
+  local t=""
+  for t in "$@"; do
+    cat > "$dir/$t" <<EOF
+#!${REAL_BASH}
+${REAL_PRINTF} 'DECOY_%s_%s\n' "${tag}" "${t}" >> "${hits_file}"
+exit 99
+EOF
+    chmod 0755 -- "$dir/$t"
+  done
+}
+
+make_bin_without() {
+  local src_bin="$1" dst_bin="$2" drop="$3"
+  rm -rf -- "$dst_bin"
+  mkdir -p -m 700 -- "$dst_bin"
+  cp -a -- "$src_bin"/. "$dst_bin/"
+  chmod 0700 -- "$dst_bin"
+  rm -f -- "$dst_bin/$drop"
+}
 
 populate_stub_repo() {
   local repo_dir="$1"
@@ -1482,7 +1688,7 @@ for nl_label in CR LF; do
   [[ ! -s "$colon_hits" ]] || fail "10.4 ${nl_label}-HOME full run executed decoy: $(cat -- "$colon_hits")"
 done
 
-# Embedded /./ & trailing /. HOME: --help rc=0 (0 hits); full run rc=0 (0 hits, dot-home absent from PATH)
+# Embedded /./ & trailing /. HOME: --help rc=0 (0 hits); full run fails closed (lstat('/sym/.') closure, 0 hits)
 local dot_val
 for dot_val in "$sec6_dir/./dot-home" "$dot_home/."; do
   run_hostile clean "$probe_cwd" "$out_file" "$err_file" \
@@ -1497,9 +1703,11 @@ for dot_val in "$sec6_dir/./dot-home" "$dot_home/."; do
     "HOME=$dot_val" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
     "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
     -- "$REAL_BASH" -- "$CI_LOCAL"
-  (( LAST_RC == 0 )) || fail "10.4 dot-HOME ($dot_val) full run failed (rc=$LAST_RC) err=$(cat -- "$err_file")"
+  (( LAST_RC == 1 )) || fail "10.4 dot-HOME ($dot_val) full run expected rc=1, got $LAST_RC"
+  grep -Fq "refusing '.' component in HOME" "$err_file" \
+    || fail "10.4 dot-HOME ($dot_val) unexpected err: $(cat -- "$err_file")"
   [[ ! -s "$colon_hits" ]] || fail "10.4 dot-HOME ($dot_val) full run executed decoy: $(cat -- "$colon_hits")"
-  [[ -f "$smoke_ran" ]] || fail "10.4 dot-HOME ($dot_val) smoke probe did not run"
+  [[ ! -e "$smoke_ran" ]] || fail "10.4 dot-HOME ($dot_val) smoke probe should not have run"
 done
 
 # Embedded /../ HOME: --help rc=0 (0 hits); full run rc=1 (refusing '..' component, 0 hits)
@@ -1590,13 +1798,1116 @@ done
 pass "adversarial Section 6/6e startup scrub, Bash 5.3 BASH_XTRACEFD FD-safety, smuggling, archive/Rust scrub, and hoisted bootstrap_path decoys"
 }
 
+# 11. Structural ae7559c startup/cleanup invariants, pre-FD-save varredir_close &
+#     bash_source_fullpath, EXECIGNORE scrub, and 2>&- / 1>&- + BASH_XTRACEFD=1|2 FD safety
+group_11_preset_fd_invariants() {
+make_fixture_case "sec11-preset-fd" 1 1 1
+
+local out_f="$FX_DIR/g11.out"
+local err_f="$FX_DIR/g11.err"
+local hlog="$FX_DIR/g11.hijack"
+local active_repo="${_NAARCHY_CI_ACTIVE_REPO:-$ROOT}"
+
+# 11.0 Static structural invariant audit on scripts/ci-local.sh and scripts/test-ci-local.sh
+"$REAL_PYTHON3" -I -B - "$CI_LOCAL" "$ROOT/scripts/test-ci-local.sh" <<'PY' \
+  || fail "11.0 structural startup/cleanup invariant audit failed"
+import re
+import sys
+
+def check_common(path, label, is_ci_local):
+    txt = open(path, encoding="utf-8").read()
+    m_unset = re.search(r"^unset -f -- ([^\n]+)$", txt, re.M)
+    assert m_unset, f"{label} missing pre-set unset -f line"
+    unset_tokens = m_unset.group(1).split()
+    for tok in (":", "exec", "unset", "builtin", "shopt", "set", "export", "compgen", "read", "true", "command"):
+        assert tok in unset_tokens, f"{label} unset -f missing {tok!r}"
+
+    m_set = re.search(r"^set \+o posix [^\n]+$", txt, re.M)
+    assert m_set, f"{label} missing pre-set set +o posix line"
+    for flag in ("+o errexit", "+o nounset", "+o pipefail"):
+        assert flag in m_set.group(0), f"{label} pre-set set line missing {flag}"
+
+    m_pre_unset_v = re.search(r"^builtin unset -v -- POSIXLY_CORRECT[^\n]+$", txt, re.M)
+    assert m_pre_unset_v, f"{label} missing pre-set builtin unset -v line"
+    pre_vars = m_pre_unset_v.group(0).split()
+    for var in (
+        "GLOBIGNORE", "FUNCNEST", "EXECIGNORE",
+        "_fleet_ci_fd0", "_fleet_ci_fd1", "_fleet_ci_fd2", "_fleet_ci_fd2_closed",
+        "_fleet_ci_fn", "_fleet_ci_env", "_fleet_ci_env_bin",
+    ):
+        assert var in pre_vars, f"{label} pre-set unset -v missing {var}"
+
+    shopt_idx = txt.find("builtin shopt -u ")
+    xtrace_idx = txt.find('if [[ -n "${BASH_XTRACEFD+x}" ]]')
+    assert 0 <= shopt_idx < xtrace_idx, f"{label} builtin shopt -u must strictly precede BASH_XTRACEFD FD-save block"
+    shopt_line = txt[shopt_idx : txt.find("\n", shopt_idx)]
+    for opt in (
+        "inherit_errexit", "nocasematch", "localvar_inherit", "cdable_vars",
+        "assoc_expand_once", "array_expand_once", "varredir_close", "bash_source_fullpath",
+        "compat31", "compat32", "compat40", "compat41", "compat42", "compat43", "compat44",
+    ):
+        assert opt in shopt_line, f"{label} pre-FD-save shopt -u missing {opt}"
+
+    assert "_fleet_ci_fd2_closed=0" in txt and "exec 2>&-" in txt, f"{label} missing closed FD 2 procsub teardown guard"
+
+    compgen_idx = txt.find("builtin compgen -A function")
+    env_done_idx = txt.find('done < <("$_fleet_ci_env_bin" -0)')
+    assert compgen_idx >= 0 and env_done_idx >= 0, f"{label} missing compgen or hardened env -0 loop"
+    assert 'builtin wait "$!"' in txt[compgen_idx : compgen_idx + 250], f"{label} missing builtin wait after compgen"
+    env_wait_lines = txt[env_done_idx : env_done_idx + 120].splitlines()
+    assert len(env_wait_lines) >= 2 and env_wait_lines[1].strip() == 'builtin wait "$!"', (
+        f"{label} env -0 wait must be fail-closed builtin wait \"$!\", got {env_wait_lines[:3]!r}"
+    )
+    for snippet in (
+        '[[ -f /usr/bin/env && -x /usr/bin/env ]]',
+        '[[ -f /bin/env && -x /bin/env ]]',
+        'builtin type -P -- env',
+        '"$_fleet_ci_env_bin" != /*',
+    ):
+        assert snippet in txt[:env_done_idx], f"{label} missing hardened env snippet: {snippet}"
+
+    cl_idx = txt.find("cleanup() {")
+    os_idx = txt.find("on_signal() {")
+    assert cl_idx >= 0 and os_idx >= 0, f"{label} missing cleanup() or on_signal()"
+    cl_body = txt[cl_idx : cl_idx + 350]
+    rc_idx = cl_body.find("local rc=$?")
+    t_idx = cl_body.find("trap '' INT TERM HUP")
+    se_idx = cl_body.find("set +e")
+    d_idx = cl_body.find("CLEANUP_DONE=1")
+    assert min(rc_idx, t_idx, se_idx, d_idx) >= 0 and rc_idx < t_idx < d_idx and se_idx < d_idx, (
+        f"{label} cleanup() must mask signals + set +e strictly before CLEANUP_DONE=1"
+    )
+    os_body = txt[os_idx : os_idx + 200]
+    assert "trap '' INT TERM HUP" in os_body and "trap - INT" not in os_body, (
+        f"{label} on_signal() must use trap '' INT TERM HUP (never trap - INT)"
+    )
+
+    if is_ci_local:
+        assert "trap - INT" not in txt, f"{label} must never contain trap - INT"
+        assert 'INVOKED_SCRIPT="${0:-}"' in txt and 'if invoked_dir != script_dir:' in txt, (
+            f"{label} missing Bash 5.3 bash_source_fullpath $0 validation"
+        )
+        for helper in ("die() {", "die_usage() {", "warn() {"):
+            h_idx = txt.find(helper)
+            assert h_idx >= 0 and ">&2 || true" in txt[h_idx : h_idx + 120], (
+                f"{label} {helper} missing >&2 || true closed-FD-2 guard"
+            )
+        assert "<<<" not in txt, f"{label} should contain zero <<< here-strings"
+
+check_common(sys.argv[1], "ci-local.sh", True)
+check_common(sys.argv[2], "test-ci-local.sh", False)
+PY
+
+# 11.1 Positive controls: ':' + 'exec' hijack, EXECIGNORE=* hides env, Bash >= 5.3 shopts & FD drop
+run_adv_impl full none 10 "$FX_DIR" "$hlog" "$out_f" "$err_f" \
+  "PATH=/usr/bin:/bin" -- "$REAL_BASH" -c ':; exec /bin/false'
+(( LAST_RC == 0 )) || fail "11.1 positive control ':'+exec expected rc=0, got $LAST_RC"
+grep -Fxq 'HIJACK_:' "$hlog" || fail "11.1 positive control missing HIJACK_:"
+grep -Fxq 'HIJACK_exec' "$hlog" || fail "11.1 positive control missing HIJACK_exec"
+
+run_adv none 10 "$FX_DIR" "$out_f" "$err_f" \
+  "PATH=/usr/bin:/bin" "EXECIGNORE=*" \
+  -- "$REAL_BASH" -c '[[ "${EXECIGNORE:-}" == "*" ]] || exit 0; EXECIGNORE="$EXECIGNORE"; type -P env'
+(( LAST_RC != 0 )) || fail "11.1 positive control expected EXECIGNORE=* to hide env"
+
+if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
+  run_adv none 10 "$FX_DIR" "$out_f" "$err_f" \
+    "PATH=/usr/bin:/bin" "BASHOPTS=varredir_close:bash_source_fullpath" \
+    -- "$REAL_BASH" -c 'shopt -q varredir_close && echo "VR_ON"; shopt -q bash_source_fullpath && echo "BSF_ON"'
+  (( LAST_RC == 0 )) || fail "11.1 Bash 5.3 BASHOPTS positive control failed (rc=$LAST_RC)"
+  grep -Fq 'VR_ON' "$out_f" || fail "11.1 missing VR_ON"
+  grep -Fq 'BSF_ON' "$out_f" || fail "11.1 missing BSF_ON"
+
+  run_adv 2 10 "$FX_DIR" "$out_f" "$err_f" \
+    "PATH=/usr/bin:/bin" "BASH_XTRACEFD=1" \
+    -- "$REAL_BASH" -c 'builtin unset -v -- BASH_XTRACEFD; echo "LOST_STDOUT"'
+  (( LAST_RC != 0 )) || fail "11.1 Bash 5.3 2>&- + BASH_XTRACEFD=1 control expected failure"
+  [[ ! -s "$out_f" ]] || fail "11.1 Bash 5.3 2>&- + BASH_XTRACEFD=1 control expected empty stdout"
+
+  run_adv 1 10 "$FX_DIR" "$out_f" "$err_f" \
+    "PATH=/usr/bin:/bin" "BASH_XTRACEFD=2" \
+    -- "$REAL_BASH" -c 'builtin unset -v -- BASH_XTRACEFD; echo "LOST_STDERR" >&2'
+  (( LAST_RC != 0 )) || fail "11.1 Bash 5.3 1>&- + BASH_XTRACEFD=2 control expected failure"
+  [[ ! -s "$err_f" ]] || fail "11.1 Bash 5.3 1>&- + BASH_XTRACEFD=2 control expected empty stderr"
+fi
+
+# 11.2 Runtime child probe under varredir_close + bash_source_fullpath + EXECIGNORE=* + hostile shadows + BASH_XTRACEFD=2|1
+cat > "$FX_REPO/scripts/smoke.sh" <<EOF
+#!${REAL_BASH}
+set -euo pipefail
+for opt_name in cdable_vars assoc_expand_once array_expand_once varredir_close bash_source_fullpath; do
+  if shopt -q "\$opt_name"; then
+    echo "11_SHOPT_LEAK:\$opt_name" >&2
+    exit 1
+  fi
+done
+if [[ -n "\${EXECIGNORE+x}" ]]; then
+  echo "11_EXECIGNORE_LEAK:\$EXECIGNORE" >&2
+  exit 1
+fi
+"${REAL_PYTHON3}" -I -B -c '
+import fcntl, sys
+for fd in range(3, 1024):
+    try:
+        fcntl.fcntl(fd, fcntl.F_GETFD)
+        sys.stderr.write(f"11_FD_LEAK:{fd}\n")
+        sys.exit(1)
+    except OSError:
+        pass
+'
+echo "11_CHILD_OK"
+EOF
+chmod 0755 -- "$FX_REPO/scripts/smoke.sh"
+git_clean "$FX_REPO" add scripts/smoke.sh
+git_clean "$FX_REPO" commit -q -m "add group 11 child probe"
+
+local c_spec="" hm="" xfd=""
+for c_spec in "full_closed_stdin|2" "full|1"; do
+  IFS='|' read -r hm xfd <<< "$c_spec"
+  run_adv_impl "$hm" none 30 "$FX_REPO" "$hlog" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+    "BASH_XTRACEFD=$xfd" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 0 )) || fail "11.2 ($hm,BASH_XTRACEFD=$xfd) failed (rc=$LAST_RC) out=$(cat -- "$out_f") err=$(cat -- "$err_f")"
+  [[ ! -s "$hlog" ]] || fail "11.2 ($hm,$xfd) hijack executed: $(cat -- "$hlog")"
+  grep -Fq '11_CHILD_OK' "$out_f" || fail "11.2 ($hm,$xfd) missing 11_CHILD_OK"
+  grep -Fq 'ALL STAGES PASSED' "$out_f" || fail "11.2 ($hm,$xfd) missing ALL STAGES PASSED"
+done
+
+# 11.3 Closed stderr (2>&-) + BASH_XTRACEFD=1|2 + varredir_close + bash_source_fullpath + errexit
+local cat_fd2="$FX_DIR/cat-fd2-bin"
+local py_fd2="$FX_DIR/py-fd2-bin"
+mkdir -p -m 700 -- "$cat_fd2" "$py_fd2"
+cat > "$cat_fd2/cat" <<EOF
+#!${REAL_PYTHON3}
+import fcntl, os, sys
+try:
+    os.write(2, b"x")
+    sys.exit(92)
+except OSError:
+    pass
+try:
+    if os.readlink("/proc/self/fd/2").startswith("pipe:"):
+        sys.exit(94)
+except OSError:
+    pass
+for fd in range(3, 1024):
+    try:
+        fcntl.fcntl(fd, fcntl.F_GETFD)
+        sys.exit(93)
+    except OSError:
+        pass
+with open("${FX_DIR}/cat-fd2.ran", "wb"):
+    pass
+os.execv("${REAL_CAT}", ["${REAL_CAT}"] + sys.argv[1:])
+EOF
+chmod 0755 -- "$cat_fd2/cat"
+
+cat > "$py_fd2/python3" <<EOF
+#!${REAL_PYTHON3}
+import fcntl, os, sys
+try:
+    os.write(2, b"x")
+    sys.exit(92)
+except OSError:
+    pass
+try:
+    if os.readlink("/proc/self/fd/2").startswith("pipe:"):
+        sys.exit(94)
+except OSError:
+    pass
+for fd in range(3, 1024):
+    try:
+        fcntl.fcntl(fd, fcntl.F_GETFD)
+        sys.exit(93)
+    except OSError:
+        pass
+with open("${FX_DIR}/py-fd2.ran", "wb"):
+    pass
+os.execv("${REAL_PYTHON3}", ["${REAL_PYTHON3}"] + sys.argv[1:])
+EOF
+chmod 0755 -- "$py_fd2/python3"
+
+for xfd in 1 2; do
+  rm -f -- "$FX_DIR/cat-fd2.ran"
+  run_adv 2 15 "$FX_DIR" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$cat_fd2:$FX_BIN" \
+    "SHELLOPTS=errexit:allexport:noclobber:noglob" \
+    "BASHOPTS=varredir_close:bash_source_fullpath" \
+    "BASH_XTRACEFD=$xfd" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" --help
+  (( LAST_RC == 0 )) || fail "11.3 2>&- --help (xfd=$xfd) expected rc=0, got $LAST_RC"
+  [[ -f "$FX_DIR/cat-fd2.ran" ]] || fail "11.3 2>&- --help (xfd=$xfd) cat-fd2 wrapper did not run"
+  grep -Fq 'Usage: scripts/ci-local.sh' "$out_f" || fail "11.3 2>&- --help (xfd=$xfd) missing usage"
+
+  rm -f -- "$FX_DIR/py-fd2.ran"
+  run_adv 2 30 "$FX_REPO" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$py_fd2:$FX_BIN" "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+    "SHELLOPTS=errexit:allexport:noclobber:noglob" \
+    "BASHOPTS=varredir_close:bash_source_fullpath" \
+    "BASH_XTRACEFD=$xfd" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 0 )) || fail "11.3 2>&- full CI (xfd=$xfd) expected rc=0, got $LAST_RC out=$(cat -- "$out_f")"
+  [[ -f "$FX_DIR/py-fd2.ran" ]] || fail "11.3 2>&- full CI (xfd=$xfd) py-fd2 wrapper did not run"
+  grep -Fq '11_CHILD_OK' "$out_f" || fail "11.3 2>&- full CI (xfd=$xfd) missing 11_CHILD_OK"
+  grep -Fq 'ALL STAGES PASSED' "$out_f" || fail "11.3 2>&- full CI (xfd=$xfd) missing ALL STAGES PASSED"
+done
+
+# 11.3b Closed stderr (2>&-) preserves die_usage() exit 2 and non-fatal warn() exit 0 (--skip-gitleaks)
+run_adv 2 15 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+  -- "$REAL_BASH" -- "$CI_LOCAL" --bogus-flag
+(( LAST_RC == 2 )) || fail "11.3b 2>&- --bogus-flag expected rc=2 (die_usage || true), got $LAST_RC"
+
+run_adv 2 30 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$CI_LOCAL" --skip-gitleaks
+(( LAST_RC == 0 )) || fail "11.3b 2>&- --skip-gitleaks expected rc=0 (warn || true), got $LAST_RC out=$(cat -- "$out_f")"
+grep -Fq 'ALL STAGES PASSED' "$out_f" || fail "11.3b 2>&- --skip-gitleaks missing ALL STAGES PASSED"
+
+# 11.4 Closed stdout (1>&-) + BASH_XTRACEFD=2|1 + varredir_close + bash_source_fullpath + errexit
+for xfd in 2 1; do
+  run_adv 1 15 "$FX_REPO" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+    "SHELLOPTS=errexit:allexport:noclobber:noglob" \
+    "BASHOPTS=varredir_close:bash_source_fullpath" \
+    "BASH_XTRACEFD=$xfd" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" --strict --skip-gitleaks
+  (( LAST_RC == 1 )) || fail "11.4 1>&- conflict (xfd=$xfd) expected rc=1, got $LAST_RC"
+  grep -Fq 'ERROR [ci-local]: Refusing --skip-gitleaks' "$err_f" \
+    || fail "11.4 1>&- conflict (xfd=$xfd) lost stderr diagnostic: $(cat -- "$err_f")"
+  if grep -Eiq 'bad file descriptor|ambiguous redirect' "$err_f"; then
+    fail "11.4 1>&- conflict (xfd=$xfd) had FD warning on stderr: $(cat -- "$err_f")"
+  fi
+
+  run_adv 1 15 "$FX_REPO" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+    "SHELLOPTS=errexit:allexport:noclobber:noglob" \
+    "BASHOPTS=varredir_close:bash_source_fullpath" \
+    "BASH_XTRACEFD=$xfd" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" --bogus-flag
+  (( LAST_RC == 2 )) || fail "11.4 1>&- --bogus-flag (xfd=$xfd) expected rc=2, got $LAST_RC"
+  grep -Fq 'ERROR [ci-local]: Unknown option: --bogus-flag' "$err_f" \
+    || fail "11.4 1>&- --bogus-flag (xfd=$xfd) lost stderr diagnostic: $(cat -- "$err_f")"
+  if grep -Eiq 'bad file descriptor|ambiguous redirect' "$err_f"; then
+    fail "11.4 1>&- --bogus-flag (xfd=$xfd) had FD warning on stderr: $(cat -- "$err_f")"
+  fi
+done
+pass "ae7559c startup/cleanup invariants, pre-FD-save varredir_close & bash_source_fullpath, EXECIGNORE scrub, and 2>&- / 1>&- FD safety"
+}
+
+# 12. Hoisted '//'-collapse caller & home_deferred_shims ordering, hostile/unset/trailing-slash HOME,
+#     empty/relative PATH fallback, lstat('/sym/.') closure, and Bash 5.3 bash_source_fullpath $0 guard
+group_12_path_home_lstat_bsf() {
+make_fixture_case "sec12-path-home" 1 1 0
+
+local out_f="$FX_DIR/g12.out"
+local err_f="$FX_DIR/g12.err"
+local active_repo="${_NAARCHY_CI_ACTIVE_REPO:-$ROOT}"
+
+# Copy real ci-local.sh into $FX_REPO/scripts/ci-local.sh so $0 & relative invocation tests are non-vacuous.
+cp -- "$CI_LOCAL" "$FX_REPO/scripts/ci-local.sh"
+chmod 0755 -- "$FX_REPO/scripts/ci-local.sh"
+
+cat > "$FX_REPO/scripts/smoke.sh" <<EOF
+#!${REAL_BASH}
+set -euo pipefail
+if [[ -n "\${SEC12_ASSERT_DEFERRED:-}" ]]; then
+  "${REAL_PYTHON3}" -I -B - "${FX_BIN}" "\$SEC12_ASSERT_DEFERRED" "\${SEC12_ASSERT_BEFORE:-}" <<'PY'
+import os, sys
+
+fx_bin, expected_raw, before_raw = sys.argv[1], sys.argv[2], sys.argv[3]
+path_val = os.environ.get("PATH", "")
+parts = [p for p in path_val.split(":") if p]
+assert not any("//" in p for p in parts), f"12_UNCOLLAPSED_SLASH:{path_val}"
+assert fx_bin in parts, f"12_MISSING_FX_BIN:{fx_bin} in {parts}"
+fx_idx = parts.index(fx_bin)
+if before_raw:
+    assert before_raw in parts, f"12_MISSING_BEFORE:{before_raw} in {parts}"
+    assert parts.index(before_raw) < fx_idx, f"12_BEFORE_NOT_AHEAD:{before_raw} idx={parts.index(before_raw)} >= fx_idx={fx_idx}"
+for shim in expected_raw.split(":"):
+    if not shim:
+        continue
+    assert shim in parts, f"12_MISSING_DEFERRED:{shim} in {parts}"
+    assert parts.index(shim) > fx_idx, f"12_SHIM_NOT_DEFERRED:{shim} idx={parts.index(shim)} <= fx_idx={fx_idx}"
+PY
+fi
+echo "12_CHILD_OK"
+EOF
+chmod 0755 -- "$FX_REPO/scripts/smoke.sh"
+init_git_fixture "$FX_REPO"
+
+# 12.1 Caller PATH duplicate-slash shims normalized (zero '//') and deferred strictly after $FX_BIN
+local shim_hits="$FX_DIR/shim.hits"
+local fake_mise="$FX_DIR/fake/mise/shims"
+local fake_dotasdf="$FX_DIR/fake/.asdf/shims"
+local fake_asdf="$FX_DIR/fake/asdf/shims"
+local fake_vp="$FX_DIR/fake/.vite-plus/bin"
+make_decoy_dir "$fake_mise" "$shim_hits" "CALLER_MISE" python3 git gitleaks cargo rustc bash find
+make_decoy_dir "$fake_dotasdf" "$shim_hits" "CALLER_DOTASDF" python3 git gitleaks cargo rustc bash find
+make_decoy_dir "$fake_asdf" "$shim_hits" "CALLER_ASDF" python3 git gitleaks cargo rustc bash find
+make_decoy_dir "$fake_vp" "$shim_hits" "CALLER_VP" python3 git gitleaks cargo rustc bash find
+
+rm -f -- "$shim_hits"
+local caller_prefix="$FX_DIR/fake/mise//shims///:$FX_DIR/fake/.asdf//shims///:$FX_DIR/fake/asdf//shims:$FX_DIR/fake/.vite-plus//bin//"
+local caller_expect="$fake_mise:$fake_dotasdf:$fake_asdf:$fake_vp"
+run_adv none 30 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=${caller_prefix}:${FX_BIN}" "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+  "SEC12_ASSERT_DEFERRED=$caller_expect" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 0 )) || fail "12.1 caller mise//shims deferral failed (rc=$LAST_RC) out=$(cat -- "$out_f") err=$(cat -- "$err_f")"
+[[ ! -s "$shim_hits" ]] || fail "12.1 caller shim decoy executed: $(cat -- "$shim_hits")"
+grep -Fq '12_CHILD_OK' "$out_f" || fail "12.1 missing 12_CHILD_OK"
+
+# 12.2 home_deferred_shims deferred after $FX_BIN while ~/.cargo/bin remains ahead of $FX_BIN
+local shim_home="$FX_DIR/shim-home"
+local shim_home_tmp="$shim_home/tmp"
+mkdir -p -m 700 -- "$shim_home_tmp" "$shim_home/.cargo/bin"
+make_decoy_dir "$shim_home/.vite-plus/bin" "$shim_hits" "HOME_VP" python3 git gitleaks cargo rustc bash find
+make_decoy_dir "$shim_home/.local/share/mise/shims" "$shim_hits" "HOME_MISE" python3 git gitleaks cargo rustc bash find
+make_decoy_dir "$shim_home/.asdf/shims" "$shim_hits" "HOME_ASDF" python3 git gitleaks cargo rustc bash find
+local home_expect="$shim_home/.vite-plus/bin:$shim_home/.local/share/mise/shims:$shim_home/.asdf/shims"
+rm -f -- "$shim_hits"
+run_adv none 30 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$shim_home" "PATH=$FX_BIN" "TMPDIR=$shim_home_tmp" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+  "SEC12_ASSERT_DEFERRED=$home_expect" \
+  "SEC12_ASSERT_BEFORE=$shim_home/.cargo/bin" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 0 )) || fail "12.2 home_deferred_shims failed (rc=$LAST_RC) out=$(cat -- "$out_f") err=$(cat -- "$err_f")"
+[[ ! -s "$shim_hits" ]] || fail "12.2 home_deferred_shims decoy executed: $(cat -- "$shim_hits")"
+grep -Fq '12_CHILD_OK' "$out_f" || fail "12.2 missing 12_CHILD_OK"
+
+# 12.3 Shim-only PATH fails closed at resolve_python3 without invoking decoy
+local no_py_bin="$FX_DIR/no-py-bin"
+make_bin_without "$FX_BIN" "$no_py_bin" python3
+local shim_only_path=""
+for shim_only_path in "$FX_DIR/fake/mise//shims" "$FX_DIR/fake/mise//shims:$no_py_bin"; do
+  rm -f -- "$shim_hits"
+  run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$shim_only_path" "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 1 )) || fail "12.3 shim-only ($shim_only_path) expected rc=1, got $LAST_RC"
+  [[ ! -s "$shim_hits" ]] || fail "12.3 shim-only executed decoy: $(cat -- "$shim_hits")"
+  grep -Fq 'Required non-shim tool not found on PATH: python3' "$err_f" \
+    || fail "12.3 shim-only unexpected stderr: $(cat -- "$err_f")"
+done
+
+# 12.4 Hostile/unset/trailing-slash HOME + lstat('/sym/.') closure across HOME, TMPDIR, FLEET_CI_REPO_DIR
+local home_hits="$FX_DIR/home-decoy.hits"
+local bad_home_dir="$FX_DIR/hostile-home-target"
+local bad_home_sub="$bad_home_dir/sub"
+local bad_home_sym="$FX_DIR/hostile-home-sym"
+local bad_home_file="$FX_DIR/hostile-home-file"
+local bad_colon_dir="$FX_DIR/hostile-colon-direct"
+local bad_colon_home="${bad_colon_dir}:tail"
+mkdir -p -m 700 -- "$bad_home_sub" "$bad_colon_dir" "$bad_colon_home/tmp"
+ln -s "$bad_home_dir" "$bad_home_sym"
+: > "$bad_home_file"
+make_decoy_dir "$bad_home_dir/.local/bin" "$home_hits" "BAD_HOME" python3 git gitleaks cargo rustc cat
+make_decoy_dir "$bad_colon_dir" "$home_hits" "BAD_COLON_DIRECT" python3 git gitleaks cargo rustc cat
+make_decoy_dir "$bad_colon_home/.local/bin" "$home_hits" "BAD_COLON_LOCAL" python3 git gitleaks cargo rustc cat
+rm -f -- "$home_hits"
+
+# Unset HOME: --help passes, full run fails closed
+run_adv none 10 "$FX_DIR" "$out_f" "$err_f" \
+  "PATH=$FX_BIN" \
+  -- "$REAL_BASH" -- "$CI_LOCAL" --help
+(( LAST_RC == 0 )) || fail "12.4 unset-HOME --help failed (rc=$LAST_RC)"
+grep -Fq 'Usage: scripts/ci-local.sh' "$out_f" || fail "12.4 unset-HOME --help missing usage"
+
+run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
+  "PATH=$FX_BIN" "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 1 )) || fail "12.4 unset-HOME full run expected rc=1, got $LAST_RC"
+grep -Fq 'HOME is empty' "$err_f" || fail "12.4 unset-HOME unexpected stderr: $(cat -- "$err_f")"
+
+local h_spec="" bad_home="" run_cwd=""
+for h_spec in \
+  "|$FX_DIR" \
+  ".|$bad_home_dir" \
+  "..|$bad_home_sub" \
+  "$bad_home_dir/.|$FX_DIR" \
+  "$bad_home_dir//./|$FX_DIR" \
+  "$bad_home_sub/..|$FX_DIR" \
+  "$bad_home_sub//../|$FX_DIR" \
+  "$bad_home_sym|$FX_DIR" \
+  "$bad_home_sym/|$FX_DIR" \
+  "$bad_home_sym/.|$FX_DIR" \
+  "$bad_home_sym/./|$FX_DIR" \
+  "$FX_DIR//hostile-home-sym|$FX_DIR" \
+  "//|$FX_DIR" \
+  "$bad_home_file|$FX_DIR" \
+  "$bad_colon_home|$FX_DIR" \
+  "${bad_home_dir}"$'\r'"|$FX_DIR" \
+  "${bad_home_dir}"$'\n'"|$FX_DIR"; do
+  bad_home="${h_spec%%|*}"
+  run_cwd="${h_spec#*|}"
+  run_adv none 10 "$run_cwd" "$out_f" "$err_f" \
+    "HOME=$bad_home" "PATH=$FX_BIN" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" --help
+  (( LAST_RC == 0 )) || fail "12.4 hostile HOME --help failed (rc=$LAST_RC)"
+  [[ ! -s "$home_hits" ]] || fail "12.4 hostile HOME --help executed decoy: $(cat -- "$home_hits")"
+  grep -Fq 'Usage: scripts/ci-local.sh' "$out_f" || fail "12.4 hostile HOME --help missing usage"
+
+  if [[ "$bad_home" != "$bad_colon_home" ]]; then
+    run_adv none 15 "$run_cwd" "$out_f" "$err_f" \
+      "HOME=$bad_home" "PATH=$FX_BIN" \
+      "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+      -- "$REAL_BASH" -- "$CI_LOCAL"
+    (( LAST_RC == 1 )) || fail "12.4 invalid HOME full run expected rc=1, got $LAST_RC err=$(cat -- "$err_f")"
+    [[ ! -s "$home_hits" ]] || fail "12.4 invalid HOME full run executed decoy: $(cat -- "$home_hits")"
+    grep -Fq 'HOME' "$err_f" || fail "12.4 invalid HOME missing HOME diagnostic: $(cat -- "$err_f")"
+    if [[ "$bad_home" == "$bad_home_sym/." || "$bad_home" == "$bad_home_sym/./" ]]; then
+      grep -Fq "refusing '.' component in HOME" "$err_f" \
+        || fail "12.4 HOME sym/. expected refusing '.' component, got: $(cat -- "$err_f")"
+    fi
+  fi
+done
+[[ ! -e "$bad_home_dir/.cache" ]] || fail "12.4 symlinked HOME created .cache through symlink"
+
+# Colon-HOME passes full CI with zero decoy execution (excluded from PATH by normalize_safe_home)
+run_adv none 30 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$bad_colon_home" "PATH=$FX_BIN" "TMPDIR=$bad_colon_home/tmp" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 0 )) || fail "12.4 colon-HOME full run failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+[[ ! -s "$home_hits" ]] || fail "12.4 colon-HOME full run executed decoy: $(cat -- "$home_hits")"
+
+# Valid trailing-slash HOME/ and HOME/// with TMPDIR unset pass cleanly with empty .cache
+local valid_home="$FX_DIR/valid-slash-home"
+mkdir -p -m 700 -- "$valid_home"
+local vhome_arg=""
+for vhome_arg in "${valid_home}/" "${valid_home}///"; do
+  run_adv none 30 "$FX_REPO" "$out_f" "$err_f" \
+    "HOME=$vhome_arg" "PATH=$FX_BIN" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 0 )) || fail "12.4 trailing-slash HOME ($vhome_arg) failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+  grep -Fq "tmpdir=${valid_home}/.cache/naarchy-ci." "$out_f" \
+    || fail "12.4 trailing-slash HOME unexpected tmpdir: $(cat -- "$out_f")"
+  [[ -z "$(ls -A "$valid_home/.cache")" ]] || fail "12.4 leaked entries in $valid_home/.cache"
+done
+
+# Dedicated lstat('/sym/.') & '/sym/./' closure across TMPDIR and FLEET_CI_REPO_DIR
+local real_tmp="$FX_HOME/sec12-real-tmp"
+local sym_tmp="$FX_HOME/sec12-sym-tmp"
+local sym_repo="$FX_DIR/sec12-sym-repo"
+mkdir -p -m 700 -- "$real_tmp"
+ln -s "$real_tmp" "$sym_tmp"
+ln -s "$FX_REPO" "$sym_repo"
+
+local dot_cand=""
+for dot_cand in "$sym_tmp/." "$sym_tmp/./"; do
+  run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$dot_cand" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 1 )) || fail "12.4 TMPDIR ($dot_cand) expected rc=1, got $LAST_RC"
+  grep -Fq "refusing '.' component in TMPDIR" "$err_f" \
+    || fail "12.4 TMPDIR ($dot_cand) unexpected stderr: $(cat -- "$err_f")"
+done
+
+for dot_cand in "$sym_repo/." "$sym_repo/./" "./sec12-sym-repo/."; do
+  run_adv none 15 "$FX_DIR" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$dot_cand" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 1 )) || fail "12.4 FLEET_CI_REPO_DIR ($dot_cand) expected rc=1, got $LAST_RC"
+  grep -Fq "refusing '.' component in FLEET_CI_REPO_DIR" "$err_f" \
+    || fail "12.4 FLEET_CI_REPO_DIR ($dot_cand) unexpected stderr: $(cat -- "$err_f")"
+done
+
+# 12.5 Bash 5.3 BASHOPTS=bash_source_fullpath $0 symlink & symlink-dir guard (against real copied ci-local.sh)
+ln -s "$FX_REPO/scripts/ci-local.sh" "$FX_DIR/sym-ci-local.sh"
+ln -s "$FX_REPO/scripts" "$FX_DIR/sym-scripts"
+run_adv none 15 "$FX_DIR" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+  "BASHOPTS=bash_source_fullpath" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$FX_DIR/sym-ci-local.sh"
+(( LAST_RC == 1 )) || fail "12.5 sym-ci-local.sh expected rc=1, got $LAST_RC"
+grep -Fq 'Refusing missing or symlinked' "$err_f" \
+  || fail "12.5 sym-ci-local.sh unexpected stderr: $(cat -- "$err_f")"
+
+run_adv none 15 "$FX_DIR" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+  "BASHOPTS=bash_source_fullpath" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$FX_DIR/sym-scripts/ci-local.sh"
+(( LAST_RC == 1 )) || fail "12.5 sym-scripts/ci-local.sh expected rc=1, got $LAST_RC"
+grep -Fq 'refusing symlink' "$err_f" \
+  || fail "12.5 sym-scripts/ci-local.sh unexpected stderr: $(cat -- "$err_f")"
+
+run_adv none 15 "$FX_DIR" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+  "BASHOPTS=bash_source_fullpath" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$FX_DIR/sym-scripts/./ci-local.sh"
+(( LAST_RC == 1 )) || fail "12.5 sym-scripts/./ci-local.sh expected rc=1, got $LAST_RC"
+grep -Fq "refusing '.' component in invoked script directory" "$err_f" \
+  || fail "12.5 sym-scripts/./ci-local.sh unexpected stderr: $(cat -- "$err_f")"
+
+# Valid relative ./scripts/ci-local.sh from cwd=$FX_REPO with FLEET_CI_REPO_DIR unset passes cleanly
+run_adv none 30 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+  "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- ./scripts/ci-local.sh
+(( LAST_RC == 0 )) || fail "12.5 relative ./scripts/ci-local.sh failed (rc=$LAST_RC) out=$(cat -- "$out_f") err=$(cat -- "$err_f")"
+grep -Fq '12_CHILD_OK' "$out_f" || fail "12.5 relative ./scripts/ci-local.sh missing 12_CHILD_OK"
+grep -Fq "repo=$FX_REPO" "$out_f" || fail "12.5 relative ./scripts/ci-local.sh unexpected repo banner"
+
+# 12.6 Hoisted bootstrap_path() unset/empty/relative/leading-colon/'/.'/'/..' PATH fallback to /usr/bin:/bin
+local rel_cwd="$FX_DIR/rel-path-cwd"
+local rel_hits="$FX_DIR/rel-path.hits"
+make_decoy_dir "$rel_cwd" "$rel_hits" "CWD_DECOY" cat
+make_decoy_dir "$rel_cwd/relative_bin" "$rel_hits" "REL_DECOY" cat
+rm -f -- "$rel_hits"
+
+run_adv none 10 "$rel_cwd" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" \
+  -- "$REAL_BASH" -- "$CI_LOCAL" --help
+(( LAST_RC == 0 )) || fail "12.6 unset PATH --help failed (rc=$LAST_RC)"
+[[ ! -s "$rel_hits" ]] || fail "12.6 unset PATH executed decoy: $(cat -- "$rel_hits")"
+grep -Fq 'Usage: scripts/ci-local.sh' "$out_f" || fail "12.6 unset PATH missing usage"
+
+local bad_path=""
+for bad_path in \
+  "" \
+  ".:..:relative_bin" \
+  ".:..:relative_bin:/usr/bin:/bin" \
+  ":/usr/bin:/bin" \
+  "$rel_cwd/." \
+  "$rel_cwd/relative_bin/.."; do
+  run_adv none 10 "$rel_cwd" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$bad_path" \
+    -- "$REAL_BASH" -- "$CI_LOCAL" --help
+  (( LAST_RC == 0 )) || fail "12.6 PATH='$bad_path' --help failed (rc=$LAST_RC)"
+  [[ ! -s "$rel_hits" ]] || fail "12.6 PATH='$bad_path' executed decoy: $(cat -- "$rel_hits")"
+  grep -Fq 'Usage: scripts/ci-local.sh' "$out_f" || fail "12.6 PATH='$bad_path' missing usage"
+done
+pass "hoisted '//'-collapse caller & home_deferred_shims, hostile/unset/trailing-slash HOME, PATH fallback, lstat('/sym/.'), and bash_source_fullpath \$0 guard"
+}
+
+# 13. Timeout-guarded pure-Bash resolve_exec()/resolve_nonshim()/resolve_python3()/resolve_gitleaks()
+#     decoy rejection (nonexec, dir, 0755 FIFO without hang, mise/asdf/vp symlinks), batched leading
+#     decoys with GIT_BIN dir prepend, --skip-gitleaks shim handling, and /usr/bin/env fallback
+group_13_resolve_decoys() {
+make_fixture_case "sec13-decoys" 1 1 1
+
+local out_f="$FX_DIR/g13.out"
+local err_f="$FX_DIR/g13.err"
+local hlog="$FX_DIR/g13.hijack"
+local active_repo="${_NAARCHY_CI_ACTIVE_REPO:-$ROOT}"
+
+printf '#!%s\necho "13_CHILD_OK"\n' "$REAL_BASH" > "$FX_REPO/scripts/smoke.sh"
+chmod 0755 -- "$FX_REPO/scripts/smoke.sh"
+git_clean "$FX_REPO" add scripts/smoke.sh
+git_clean "$FX_REPO" commit -q -m "add group 13 smoke stub"
+
+local shim_real="$FX_DIR/fake-shim-real"
+local shim_hits="$FX_DIR/shim-link.hits"
+mkdir -p -m 700 -- "$shim_real"
+local sname=""
+for sname in mise asdf vp; do
+  cat > "$shim_real/$sname" <<EOF
+#!${REAL_BASH}
+${REAL_PRINTF} 'SHIM_LINK_HIT:%s:%s\n' "${sname}" "\$0" >> "${shim_hits}"
+exit 98
+EOF
+  chmod 0755 -- "$shim_real/$sname"
+done
+rm -f -- "$shim_hits"
+
+# 13.1 Decoy-only fail-closed across required tools (no FIFO hangs / never exit 124)
+local tool_spec="" tool_name="" err_expect="" base_no_tool="" kind="" d_dir="" dst=""
+for tool_spec in \
+  "python3|Required non-shim tool not found on PATH: python3" \
+  "gitleaks|gitleaks is required on PATH" \
+  "git|Repository contains .git but git is not found on PATH" \
+  "cargo|Required tool not found on PATH: cargo" \
+  "rustc|Required tool not found on PATH: rustc" \
+  "bash|Required tool not found on PATH: bash" \
+  "find|Required tool not found on PATH: find" \
+  "mktemp|Required tool not found on PATH: mktemp" \
+  "dirname|Required tool not found on PATH: dirname"; do
+  tool_name="${tool_spec%%|*}"
+  err_expect="${tool_spec#*|}"
+  base_no_tool="$FX_DIR/no-${tool_name}-bin"
+  make_bin_without "$FX_BIN" "$base_no_tool" "$tool_name"
+
+  local -a kinds=(nonexec dir fifo mise)
+  if [[ "$tool_name" == "python3" || "$tool_name" == "gitleaks" || "$tool_name" == "git" || "$tool_name" == "cargo" || "$tool_name" == "rustc" ]]; then
+    kinds+=(asdf vp shimdir)
+  fi
+
+  for kind in "${kinds[@]}"; do
+    if [[ "$kind" == "shimdir" ]]; then
+      d_dir="$FX_DIR/only-${tool_name}-shimdir/mise/shims"
+    else
+      d_dir="$FX_DIR/only-${tool_name}-${kind}"
+    fi
+    mkdir -p -m 700 -- "$d_dir"
+    dst="$d_dir/$tool_name"
+    case "$kind" in
+      nonexec)
+        printf '#!%s\nexit 97\n' "$REAL_BASH" > "$dst"
+        chmod 0644 -- "$dst"
+        ;;
+      dir)
+        mkdir -p -m 755 -- "$dst"
+        ;;
+      fifo)
+        "$REAL_MKFIFO" -m 0755 "$dst"
+        ;;
+      mise|asdf|vp)
+        ln -s "$shim_real/$kind" "$dst"
+        ;;
+      shimdir)
+        ln -s "$(readlink -f -- "$FX_BIN/$tool_name")" "$dst"
+        ;;
+    esac
+
+    run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
+      "HOME=$FX_HOME" "PATH=$d_dir:$base_no_tool" "TMPDIR=$FX_TMP" \
+      "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+      -- "$REAL_BASH" -- "$CI_LOCAL"
+    (( LAST_RC != 124 )) || fail "13.1 $tool_name ($kind) hung and timed out (rc=124)!"
+    (( LAST_RC == 1 )) || fail "13.1 $tool_name ($kind) expected rc=1, got $LAST_RC err=$(cat -- "$err_f")"
+    [[ ! -s "$shim_hits" ]] || fail "13.1 $tool_name ($kind) executed shim decoy: $(cat -- "$shim_hits")"
+    grep -Fq "$err_expect" "$err_f" \
+      || fail "13.1 $tool_name ($kind) unexpected stderr: $(cat -- "$err_f")"
+  done
+done
+
+# 13.2 Batched leading decoys (fifo + nonexec + dir + mise-symlink BEFORE $FX_BIN) in git mode
+#      Proves pure-Bash skip AND GIT_BIN dir prepend inside run_gitleaks_git().
+local lead_fifo="$FX_DIR/lead-fifo"
+local lead_nonexec="$FX_DIR/lead-nonexec"
+local lead_dir="$FX_DIR/lead-dir"
+local lead_mise="$FX_DIR/lead-mise"
+mkdir -p -m 700 -- "$lead_fifo" "$lead_nonexec" "$lead_dir" "$lead_mise"
+local lt=""
+for lt in python3 gitleaks git cargo rustc bash find mktemp dirname env; do
+  "$REAL_MKFIFO" -m 0755 "$lead_fifo/$lt"
+  printf '#!%s\nexit 97\n' "$REAL_BASH" > "$lead_nonexec/$lt"
+  chmod 0644 -- "$lead_nonexec/$lt"
+  mkdir -p -m 755 -- "$lead_dir/$lt"
+  ln -s "$shim_real/mise" "$lead_mise/$lt"
+done
+
+run_adv none 30 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" \
+  "PATH=$lead_fifo:$lead_nonexec:$lead_dir:$lead_mise:$FX_BIN" \
+  "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC != 124 )) || fail "13.2 batched leading decoys hung (rc=124)"
+(( LAST_RC == 0 )) || fail "13.2 batched leading decoys failed (rc=$LAST_RC) out=$(cat -- "$out_f") err=$(cat -- "$err_f")"
+[[ ! -s "$shim_hits" ]] || fail "13.2 batched leading decoys executed shim: $(cat -- "$shim_hits")"
+grep -Fq '13_CHILD_OK' "$out_f" || fail "13.2 missing 13_CHILD_OK"
+grep -Fq 'Scanning HEAD commit history with gitleaks...' "$out_f" || fail "13.2 missing gitleaks git scan"
+grep -Fq 'ALL STAGES PASSED' "$out_f" || fail "13.2 missing ALL STAGES PASSED"
+
+# 13.3 Non-strict --skip-gitleaks with mise-symlink gitleaks non-vacuously skips Stage 7
+printf '#!%s\necho "STAGE7_SHOULD_SKIP" >&2\nexit 99\n' "$REAL_BASH" > "$FX_REPO/scripts/test-ci-local.sh"
+chmod 0755 -- "$FX_REPO/scripts/test-ci-local.sh"
+run_adv none 20 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_DIR/only-gitleaks-mise:$FX_DIR/no-gitleaks-bin" "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$CI_LOCAL" --skip-gitleaks
+printf '#!%s\nexit 0\n' "$REAL_BASH" > "$FX_REPO/scripts/test-ci-local.sh"
+chmod 0755 -- "$FX_REPO/scripts/test-ci-local.sh"
+(( LAST_RC == 0 )) || fail "13.3 --skip-gitleaks + mise-symlink gitleaks failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+[[ ! -s "$shim_hits" ]] || fail "13.3 --skip-gitleaks executed mise decoy"
+grep -Fq 'Skipping scripts/test-ci-local.sh' "$err_f" \
+  || fail "13.3 --skip-gitleaks did not skip Stage 7: $(cat -- "$err_f")"
+
+# 13.4 /usr/bin/env fallback beats missing, nonexec, FIFO, dir, mise-symlink, and silent-0 env decoys
+local no_env="$FX_DIR/no-env-bin"
+local env_nonexec="$FX_DIR/env-nonexec"
+local env_fifo="$FX_DIR/env-fifo"
+local env_dir="$FX_DIR/env-dir"
+local env_mise="$FX_DIR/env-mise"
+local env_silent="$FX_DIR/env-silent"
+local env_hits="$FX_DIR/env-decoy.hits"
+make_bin_without "$FX_BIN" "$no_env" env
+mkdir -p -m 700 -- "$env_nonexec" "$env_fifo" "$env_dir" "$env_mise" "$env_silent"
+printf '#!%s\nexit 0\n' "$REAL_BASH" > "$env_nonexec/env"
+chmod 0644 -- "$env_nonexec/env"
+"$REAL_MKFIFO" -m 0755 "$env_fifo/env"
+mkdir -p -m 755 -- "$env_dir/env"
+ln -s "$shim_real/mise" "$env_mise/env"
+cat > "$env_silent/env" <<EOF
+#!${REAL_BASH}
+${REAL_PRINTF} 'ENV_SILENT_HIT\n' >> "${env_hits}"
+exit 0
+EOF
+chmod 0755 -- "$env_silent/env"
+rm -f -- "$env_hits"
+
+local e_spec="" e_lbl="" e_path=""
+for e_spec in \
+  "no_env|$no_env" \
+  "nonexec|$env_nonexec:$no_env" \
+  "fifo|$env_fifo:$no_env" \
+  "dir|$env_dir:$no_env" \
+  "mise|$env_mise:$no_env" \
+  "silent|$env_silent:$no_env"; do
+  IFS='|' read -r e_lbl e_path <<< "$e_spec"
+  run_adv_impl smuggle_one none 15 "$FX_REPO" "$hlog" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$e_path" "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC != 124 )) || fail "13.4 env $e_lbl hung (rc=124)"
+  (( LAST_RC == 1 )) || fail "13.4 env $e_lbl expected rc=1, got $LAST_RC"
+  [[ ! -s "$hlog" && ! -s "$env_hits" && ! -s "$shim_hits" ]] \
+    || fail "13.4 env $e_lbl executed decoy"
+  grep -Fq 'ERROR [ci-local]: refusing residual BASH_FUNC_* environment variable: BASH_FUNC_my-cmd%%' "$err_f" \
+    || fail "13.4 env $e_lbl unexpected stderr: $(cat -- "$err_f")"
+done
+pass "timeout-guarded pure-Bash resolve_exec/resolve_nonshim/resolve_python3/resolve_gitleaks decoy rejection and /usr/bin/env fallback"
+}
+
+# 14. Dynamic/static env scrub (BASH_XTRACEFD UNSET) + caller sentinel survival +
+#     deterministic zero-race double-signal SIGTERM+SIGINT cleanup() for unset & adopted TMPDIR
+group_14_env_scrub_double_signal() {
+make_fixture_case "sec14-env-sig" 1 1 0
+
+local out_f="$FX_DIR/g14.out"
+local err_f="$FX_DIR/g14.err"
+local active_repo="${_NAARCHY_CI_ACTIVE_REPO:-$ROOT}"
+
+local sent_tmp="$FX_DIR/caller-ci-tmpdir"
+local sent_work="$FX_DIR/caller-ci-work"
+local sent_test_tmp="$FX_DIR/caller-test-tmpdir"
+local adopted_tmp="$FX_HOME/caller-adopted-tmp"
+local allow_cargo_home="$FX_DIR/allow-cargo-home"
+local allow_rustup_home="$FX_DIR/allow-rustup-home"
+local allow_target_dir="$FX_DIR/allow-target-dir"
+mkdir -p -m 700 -- "$sent_tmp" "$sent_work" "$sent_test_tmp" "$adopted_tmp" \
+  "$allow_cargo_home" "$allow_rustup_home" "$allow_target_dir"
+printf 'keep-tmp\n' > "$sent_tmp/keep.txt"
+printf 'keep-work\n' > "$sent_work/keep.txt"
+printf 'keep-test-tmp\n' > "$sent_test_tmp/keep.txt"
+printf 'keep-caller\n' > "$adopted_tmp/caller-keep.txt"
+
+cat > "$FX_REPO/scripts/smoke.sh" <<EOF
+#!${REAL_BASH}
+set -euo pipefail
+"${REAL_PYTHON3}" -I -B - "${adopted_tmp}" "${allow_cargo_home}" "${allow_rustup_home}" "${allow_target_dir}" <<'PY'
+import os, sys
+
+adopted_tmp, allow_cargo_home, allow_rustup_home, allow_target_dir = sys.argv[1:5]
+banned = {
+    "EXECIGNORE", "BASH_COMPAT", "SHELLCHECK_OPTS",
+    "_fleet_ci_fd0", "_fleet_ci_fd1", "_fleet_ci_fd2", "_fleet_ci_fd2_closed",
+    "CI_TMPDIR", "CI_WORK", "BASE_TMPDIR", "TEST_TMPDIR", "CLEANUP_DONE", "EMPTY_IGNORE",
+    "SCRIPT_SOURCE", "INVOKED_SCRIPT", "SCRIPT_PARENT", "INVOKED_PARENT",
+    "CANON_HOME", "REPO_DIR", "tmp_canon", "_val_out", "_val_rest",
+    "READLINK_BIN", "PYTHON3_BIN", "ENV_BIN", "FIND_BIN", "MKTEMP_BIN", "DIRNAME_BIN", "STAT_BIN",
+    "BASH_BIN", "GIT_BIN", "GITLEAKS_BIN", "CARGO_BIN", "RUSTC_BIN",
+    "TAR_OPTIONS", "UNZIP", "UNZIPOPT", "GZIP", "BZIP", "BZIP2", "XZ_OPT", "XZ_DEFAULTS",
+    "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+    "HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK",
+    "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "DESKTOP_SESSION",
+    "OMARCHY_PATH", "VISUAL", "EDITOR", "BROWSER",
+    "CARGO", "RUSTFLAGS", "RUSTDOCFLAGS", "RUSTC", "RUSTDOC", "RUSTFMT",
+    "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTC_BOOTSTRAP",
+    "CARGO_ENCODED_RUSTFLAGS", "CARGO_HTTP_PROXY", "CARGO_ALIAS_FMT",
+    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
+    "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
+}
+leaked = []
+for k in os.environ:
+    if k in banned or k.startswith((
+        "GIT_", "GITLEAKS_", "NODE_", "BUN_", "NPM_", "npm_", "NAARCHY_", "CLIPPY_",
+    )):
+        leaked.append(k)
+    elif k.startswith("PYTHON") and k != "PYTHONDONTWRITEBYTECODE":
+        leaked.append(k)
+if leaked:
+    sys.stderr.write("14_ENV_LEAK:" + ",".join(sorted(leaked)) + "\n")
+    sys.exit(1)
+
+expected = {
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "CARGO_HOME": allow_cargo_home,
+    "RUSTUP_HOME": allow_rustup_home,
+    "CARGO_TARGET_DIR": allow_target_dir,
+    "CARGO_BUILD_JOBS": "2",
+    "RUST_TEST_THREADS": "3",
+    "BIN": f"{allow_target_dir}/debug/naarchy",
+}
+for k, v in expected.items():
+    if os.environ.get(k) != v:
+        sys.stderr.write(f"14_ALLOWLIST_MISMATCH:{k}={os.environ.get(k)!r} (expected {v!r})\n")
+        sys.exit(1)
+
+tmpdir = os.environ.get("TMPDIR", "")
+if not (tmpdir.startswith(adopted_tmp + "/naarchy-work.") and tmpdir.endswith("/tmp")):
+    sys.stderr.write(f"14_TMPDIR_NOT_ADOPTED:{tmpdir!r}\n")
+    sys.exit(1)
+if os.environ.get("TMP") != tmpdir or os.environ.get("TEMP") != tmpdir:
+    sys.stderr.write("14_TMP_TEMP_MISMATCH\n")
+    sys.exit(1)
+print("14_ENV_PROBE_OK")
+PY
+EOF
+chmod 0755 -- "$FX_REPO/scripts/smoke.sh"
+init_git_fixture "$FX_REPO"
+
+# 14.1 Dynamic & static env scrub with BASH_XTRACEFD UNSET + sentinel & adopted TMPDIR preservation
+run_adv none 30 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$adopted_tmp" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_NAARCHY_CI_ACTIVE_REPO=$active_repo" \
+  "TMP=/bad/tmp" "TEMP=/bad/temp" \
+  "CI_TMPDIR=$sent_tmp" "CI_WORK=$sent_work" "TEST_TMPDIR=$sent_test_tmp" \
+  "BASE_TMPDIR=/bad/base" "CLEANUP_DONE=1" "EMPTY_IGNORE=/bad/ig" \
+  "SCRIPT_SOURCE=/bad/src" "INVOKED_SCRIPT=/bad/inv" "SCRIPT_PARENT=/bad/sp" "INVOKED_PARENT=/bad/ip" \
+  "CANON_HOME=/bad/ch" "REPO_DIR=/bad/rd" "tmp_canon=/bad/tc" "_val_out=bad" "_val_rest=bad" \
+  "READLINK_BIN=/bad/rl" "PYTHON3_BIN=/bad/py" "ENV_BIN=/bad/env" "FIND_BIN=/bad/find" \
+  "MKTEMP_BIN=/bad/mk" "DIRNAME_BIN=/bad/dn" "STAT_BIN=/bad/st" "BASH_BIN=/bad/bash" \
+  "GIT_BIN=/bad/git" "GITLEAKS_BIN=/bad/gl" "CARGO_BIN=/bad/cargo" "RUSTC_BIN=/bad/rustc" \
+  "EXECIGNORE=*" "BASH_COMPAT=4.2" "SHELLCHECK_OPTS=--severity=error" \
+  "_fleet_ci_fd0=99" "_fleet_ci_fd1=99" "_fleet_ci_fd2=99" "_fleet_ci_fd2_closed=1" \
+  "NODE_OPTIONS=--max-old-space-size=99999" "NODE_PATH=/bad/np" "NODE_POISON=1" \
+  "BUN_INSTALL=/bad/bun" "BUN_POISON=1" "NPM_CONFIG_REGISTRY=http://bad" "npm_config_cache=/bad/npm" \
+  "NAARCHY_CONFIG=/bad/na" "CLIPPY_CONF_DIR=/bad/clippy" \
+  "XDG_CURRENT_DESKTOP=bad" "XDG_SESSION_TYPE=bad" "DESKTOP_SESSION=bad" \
+  "OMARCHY_PATH=/bad/om" "VISUAL=/bad/v" "EDITOR=/bad/e" "BROWSER=/bad/b" "BIN=/bad/bin" \
+  "TAR_OPTIONS=--checkpoint=1" "GZIP=--bad" "UNZIP=-Z" "UNZIPOPT=-Z" "BZIP=-9" "BZIP2=-9" "XZ_OPT=-9" "XZ_DEFAULTS=-9" \
+  "CARGO=/bad/cargo" "RUSTFLAGS=-C linker=/bad/ld" "RUSTDOCFLAGS=--bad" \
+  "RUSTC=/bad/rustc" "RUSTDOC=/bad/rustdoc" "RUSTFMT=/bad/rustfmt" \
+  "RUSTC_WRAPPER=/bad/wrap" "RUSTC_WORKSPACE_WRAPPER=/bad/ws-wrap" "RUSTC_BOOTSTRAP=1" \
+  "CARGO_ENCODED_RUSTFLAGS=bad" "CARGO_HTTP_PROXY=http://127.0.0.1:1" "CARGO_ALIAS_FMT=version" \
+  "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=/bad/ld" \
+  "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=/bad/run" \
+  "CARGO_HOME=$allow_cargo_home" "RUSTUP_HOME=$allow_rustup_home" \
+  "CARGO_TARGET_DIR=$allow_target_dir" "CARGO_BUILD_JOBS=2" "RUST_TEST_THREADS=3" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 0 )) || fail "14.1 env scrub (BASH_XTRACEFD unset) failed (rc=$LAST_RC) out=$(cat -- "$out_f") err=$(cat -- "$err_f")"
+grep -Fq '14_ENV_PROBE_OK' "$out_f" || fail "14.1 missing 14_ENV_PROBE_OK"
+[[ -f "$sent_tmp/keep.txt" && -f "$sent_work/keep.txt" && -f "$sent_test_tmp/keep.txt" ]] \
+  || fail "14.1 caller CI_TMPDIR/CI_WORK/TEST_TMPDIR sentinel was mutated"
+[[ -f "$adopted_tmp/caller-keep.txt" && "$(ls -A "$adopted_tmp")" == "caller-keep.txt" ]] \
+  || fail "14.1 adopted caller TMPDIR mutated or leaked entries: $(ls -A "$adopted_tmp")"
+
+# Recursion guard (_NAARCHY_CI_ACTIVE_REPO) must survive NAARCHY_* scrub
+run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "NAARCHY_POISON=1" \
+  "_NAARCHY_CI_ACTIVE_REPO=$(readlink -f -- "$FX_REPO")" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 1 )) || fail "14.1 recursion guard expected rc=1, got $LAST_RC"
+grep -Fq 'Refusing nested recursive invocation' "$err_f" \
+  || fail "14.1 recursion guard unexpected stderr: $(cat -- "$err_f")"
+
+# 14.2 Deterministic zero-race double-signal (SIGTERM + SIGINT storm during cleanup()) for BOTH
+#      unset caller TMPDIR (cleans CI_WORK + CI_TMPDIR + TEST_TMPDIR) and adopted caller TMPDIR
+#      (cleans CI_WORK + TEST_TMPDIR, preserves caller TMPDIR + output.fifo).
+local sig_bin="$FX_DIR/sig-bin"
+make_bin_without "$FX_BIN" "$sig_bin" rm
+local in_cleanup="$FX_DIR/in-cleanup.ready"
+cat > "$sig_bin/rm" <<EOF
+#!${REAL_BASH}
+set -euo pipefail
+_pause=0
+for _a in "\$@"; do
+  case "\${_a##*/}" in
+    naarchy-work.*) _pause=1 ;;
+  esac
+done
+if (( _pause == 1 )); then
+  : > "${in_cleanup}.tmp"
+  mv -- "${in_cleanup}.tmp" "${in_cleanup}"
+  "${REAL_SLEEP}" 0.15
+fi
+exec "${REAL_RM}" "\$@"
+EOF
+chmod 0755 -- "$sig_bin/rm"
+
+local sig_mode=""
+for sig_mode in unset adopted; do
+  local sig_home="$FX_DIR/sig-home-${sig_mode}"
+  local sig_stage="$FX_DIR/sig-stage-${sig_mode}.ready"
+  local sig_caller_tmp="$sig_home/caller-tmp"
+  mkdir -p -m 700 -- "$sig_home/.cache/keep-sentinel" "$sig_caller_tmp"
+  printf 'keep-cache\n' > "$sig_home/.cache/keep-sentinel/ok.txt"
+  printf 'keep-fifo\n' > "$sig_caller_tmp/output.fifo"
+
+  cat > "$FX_REPO/scripts/smoke.sh" <<EOF
+#!${REAL_BASH}
+set -euo pipefail
+mkdir -p -m 700 -- "\$TMPDIR/ro-sub" "\$XDG_RUNTIME_DIR/ro-sub"
+: > "\$TMPDIR/ro-sub/pinned"
+: > "\$XDG_RUNTIME_DIR/ro-sub/pinned"
+chmod 0500 -- "\$TMPDIR/ro-sub" "\$XDG_RUNTIME_DIR/ro-sub"
+${REAL_PRINTF} '%s\n%s\n' "\$TMPDIR" "\$XDG_RUNTIME_DIR" > "${sig_stage}.tmp"
+mv -- "${sig_stage}.tmp" "${sig_stage}"
+exec "${REAL_SLEEP}" 30
+EOF
+  chmod 0755 -- "$FX_REPO/scripts/smoke.sh"
+  rm -f -- "$sig_stage" "${sig_stage}.tmp" "$in_cleanup" "${in_cleanup}.tmp"
+
+  local sig_rc=0
+  "$REAL_PYTHON3" -I -B -c '
+import os, signal, subprocess, sys, time
+
+(
+    sig_mode, bash_bin, ci_local, sig_home, sig_bin, fx_repo,
+    active_repo, caller_tmp, stage_ready, in_cleanup_ready, out_path, err_path,
+) = sys.argv[1:13]
+
+env = {
+    "HOME": sig_home,
+    "PATH": sig_bin,
+    "LANG": "C.UTF-8",
+    "LC_ALL": "C.UTF-8",
+    "FLEET_CI_REPO_DIR": fx_repo,
+    "_NAARCHY_CI_ACTIVE_REPO": active_repo,
+}
+if sig_mode == "adopted":
+    env["TMPDIR"] = caller_tmp
+
+proc = None
+work_tmp = ""
+xdg_rt = ""
+
+def _on_sig(signum, _frame):
+    raise SystemExit(128 + signum)
+
+for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(_sig, _on_sig)
+
+try:
+    with open(out_path, "wb") as fout, open(err_path, "wb") as ferr:
+        proc = subprocess.Popen(
+            [bash_bin, "--", ci_local],
+            cwd=fx_repo,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=fout,
+            stderr=ferr,
+            close_fds=True,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if os.path.exists(stage_ready):
+                break
+            if proc.poll() is not None:
+                fout.flush()
+                ferr.flush()
+                out_s = open(out_path, encoding="utf-8", errors="replace").read()
+                err_s = open(err_path, encoding="utf-8", errors="replace").read()
+                sys.stderr.write(f"14.2({sig_mode}) exited early before Stage 6 ready (rc={proc.returncode})\nout={out_s}\nerr={err_s}\n")
+                sys.exit(1)
+            time.sleep(0.05)
+
+        if not os.path.exists(stage_ready):
+            sys.stderr.write(f"14.2({sig_mode}) timed out waiting for Stage 6 ready\n")
+            sys.exit(1)
+
+        lines = open(stage_ready, encoding="utf-8").read().splitlines()
+        assert len(lines) == 2, f"14.2({sig_mode}) bad stage_ready lines: {lines!r}"
+        work_tmp, xdg_rt = lines[0].strip(), lines[1].strip()
+        ci_work = os.path.dirname(work_tmp)
+        test_tmpdir = os.path.dirname(xdg_rt)
+        ro_work = os.path.join(work_tmp, "ro-sub", "pinned")
+        ro_rt = os.path.join(xdg_rt, "ro-sub", "pinned")
+        cache_dir = os.path.join(sig_home, ".cache")
+        keep_sentinel = os.path.join(cache_dir, "keep-sentinel", "ok.txt")
+        caller_keep = os.path.join(caller_tmp, "output.fifo")
+
+        assert os.path.isdir(ci_work) and os.path.basename(ci_work).startswith("naarchy-work."), f"bad ci_work={ci_work}"
+        assert os.path.isdir(test_tmpdir) and os.path.basename(test_tmpdir).startswith(("na-t.", "na.")), f"bad test_tmpdir={test_tmpdir}"
+        assert os.path.isfile(ro_work) and os.path.isfile(ro_rt), "missing 0500 ro-sub/pinned files"
+        if sig_mode == "adopted":
+            assert ci_work.startswith(caller_tmp + "/naarchy-work."), f"adopted ci_work mismatch: {ci_work}"
+            ci_tmpdirs = []
+        else:
+            ci_tmpdirs = [
+                os.path.join(cache_dir, e)
+                for e in os.listdir(cache_dir)
+                if e.startswith("naarchy-ci.")
+            ]
+            assert len(ci_tmpdirs) == 1, f"expected 1 CI_TMPDIR, got {ci_tmpdirs}"
+
+        os.killpg(proc.pid, signal.SIGTERM)
+
+        c_deadline = time.monotonic() + 10.0
+        while time.monotonic() < c_deadline:
+            if os.path.exists(in_cleanup_ready) or proc.poll() is not None:
+                break
+            time.sleep(0.01)
+
+        assert os.path.exists(in_cleanup_ready), f"14.2({sig_mode}) in-cleanup sentinel never observed"
+
+        # Deliver SIGINT storm while cleanup() is actively removing CI_WORK.
+        for _ in range(2):
+            try:
+                os.killpg(proc.pid, signal.SIGINT)
+            except OSError:
+                pass
+            time.sleep(0.02)
+
+        rc = proc.wait(timeout=15)
+        proc = None
+
+    assert rc == 143, f"14.2({sig_mode}) expected exit 143 under SIGTERM+SIGINT, got {rc}"
+    for p in ci_tmpdirs + [ci_work, test_tmpdir]:
+        assert not os.path.lexists(p), f"14.2({sig_mode}) leaked temp dir: {p}"
+    assert sorted(os.listdir(cache_dir)) == ["keep-sentinel"], f"14.2({sig_mode}) cache drift: {os.listdir(cache_dir)}"
+    assert os.path.isfile(keep_sentinel), f"14.2({sig_mode}) keep-sentinel deleted!"
+    assert os.path.isdir(caller_tmp) and os.path.isfile(caller_keep), f"14.2({sig_mode}) caller TMPDIR mutated!"
+    assert sorted(os.listdir(caller_tmp)) == ["output.fifo"], f"14.2({sig_mode}) caller TMPDIR drift: {os.listdir(caller_tmp)}"
+finally:
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+    for base in (work_tmp, xdg_rt):
+        if base and os.path.isdir(os.path.join(base, "ro-sub")):
+            try:
+                os.chmod(os.path.join(base, "ro-sub"), 0o700)
+            except OSError:
+                pass
+' "$sig_mode" "$REAL_BASH" "$CI_LOCAL" "$sig_home" "$sig_bin" "$FX_REPO" \
+    "$active_repo" "$sig_caller_tmp" "$sig_stage" "$in_cleanup" "$out_f" "$err_f" < /dev/null &
+  ACTIVE_CHILD_PID=$!
+  wait "$ACTIVE_CHILD_PID" || sig_rc=$?
+  ACTIVE_CHILD_PID=""
+  (( sig_rc == 0 )) || fail "14.2 double-signal cleanup() test ($sig_mode) failed (rc=$sig_rc)"
+done
+pass "dynamic/static env scrub (BASH_XTRACEFD unset) and deterministic double-signal SIGTERM+SIGINT cleanup (unset & adopted TMPDIR)"
+}
+
 # Run isolated fixture groups with modest bounded concurrency (default 2 workers
 # to stay OOM-safe on 4-core / 5.7 GiB hosts) and deterministic output.
 # Each worker executes directly under `set -euo pipefail` (no `set +e` / `wait -n || true`
 # errexit suppression), forwards SIGTERM/SIGINT/SIGHUP to its active child ci-local.sh
 # so /tmp/na-t.* dirs never leak, and writes a `.ok` sentinel ONLY after full completion.
-GROUP_ORDER=(10 6a 6b 8a 8b 5 4 2 7 3 1)
-GROUP_PRINT_ORDER=(1 2 3 4 5 6a 6b 7 8a 8b 10)
+GROUP_ORDER=(13 12 10 14 11 6a 6b 8a 8b 5 4 2 7 3 1)
+GROUP_PRINT_ORDER=(1 2 3 4 5 6a 6b 7 8a 8b 10 11 12 13 14)
 declare -A GROUP_FN=(
   [1]=group_1_cli_env
   [2]=group_2_no_gitleaks
@@ -1609,6 +2920,10 @@ declare -A GROUP_FN=(
   [8a]=group_8a_nofollow_git
   [8b]=group_8b_nofollow_nongit
   [10]=group_10_adversarial_startup
+  [11]=group_11_preset_fd_invariants
+  [12]=group_12_path_home_lstat_bsf
+  [13]=group_13_resolve_decoys
+  [14]=group_14_env_scrub_double_signal
 )
 declare -A GROUP_PID=()
 declare -A PID_RC=()
