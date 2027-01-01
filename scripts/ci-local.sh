@@ -12,15 +12,33 @@
 # Scrub any inherited exported shell functions (BASH_FUNC_*) and hostile shell
 # options BEFORE enabling strict mode or invoking builtins/binaries so callers
 # cannot shadow set, unset, builtin, command, compgen, read, true, :, shopt,
-# export, exec, env, find, mktemp, dirname, stat, bash, git, python3, cargo,
-# rustc, or gitleaks — even under simultaneous shadowing, TMOUT, hostile
+# export, exec, break, env, find, mktemp, dirname, stat, bash, git, python3,
+# cargo, rustc, or gitleaks — even under simultaneous shadowing, TMOUT, hostile
 # SHELLOPTS/BASHOPTS, or POSIXLY_CORRECT smuggling.
 POSIXLY_CORRECT=1
-unset -f -- unset builtin command compgen read set true : shopt export exec 2>/dev/null || :
+unset -f -- unset builtin command compgen read set true : shopt export exec break 2>/dev/null || :
 set +o posix +o errexit +o nounset +o pipefail +o allexport +o noclobber +o noglob +o keyword +o xtrace +o verbose +o monitor +o errtrace +o functrace +o physical +o histexpand
 builtin export -n -- SHELLOPTS BASHOPTS 2>/dev/null || builtin true
 builtin unset -v -- POSIXLY_CORRECT TMOUT BASH_COMPAT PS4 GLOBIGNORE FUNCNEST EXECIGNORE _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin
 builtin shopt -u inherit_errexit nocasematch nocaseglob nullglob failglob dotglob extglob globstar localvar_inherit localvar_unset lastpipe xpg_echo expand_aliases execfail extdebug cdable_vars assoc_expand_once array_expand_once varredir_close bash_source_fullpath compat31 compat32 compat40 compat41 compat42 compat43 compat44 2>/dev/null || builtin true
+# Track whether FD 2 started closed (or Bash 5.3 opened the script file O_RDONLY
+# onto a closed FD 2) so BASH_XTRACEFD restore and procsub teardown never leave
+# an O_RDONLY script or pipe descriptor attached to FD 2.
+_fleet_ci_fd2_closed=0
+if ! { builtin true 9>&2; }; then
+  _fleet_ci_fd2_closed=1
+elif [[ -r /proc/self/fdinfo/2 ]]; then
+  while IFS=$' \t' builtin read -r _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin; do
+    if [[ "$_fleet_ci_fn" == "flags:" ]]; then
+      case "$_fleet_ci_env" in
+        ''|*[!0-7]*) ;;
+        *) if (( (8#"$_fleet_ci_env" & 3) == 0 )); then _fleet_ci_fd2_closed=1; fi ;;
+      esac
+      builtin break
+    fi
+  done < /proc/self/fdinfo/2
+  builtin unset -v -- _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin
+fi
 # Bash 5.3 closes the descriptor named by BASH_XTRACEFD when unset; preserve
 # any open standard FDs (0/1/2) via plain `exec` (never `builtin exec`, which
 # does not persist {var} redirections) and leave closed FDs closed.
@@ -28,17 +46,13 @@ if [[ -n "${BASH_XTRACEFD+x}" ]]; then
   _fleet_ci_fd0="" _fleet_ci_fd1="" _fleet_ci_fd2=""
   if { builtin true 9<&0; } 2>/dev/null; then exec {_fleet_ci_fd0}<&0; fi
   if { builtin true 9>&1; } 2>/dev/null; then exec {_fleet_ci_fd1}>&1; fi
-  if { builtin true 9>&2; }; then exec {_fleet_ci_fd2}>&2; fi
+  if (( _fleet_ci_fd2_closed == 0 )) && { builtin true 9>&2; }; then exec {_fleet_ci_fd2}>&2; fi
   builtin unset -v -- BASH_XTRACEFD
   if [[ -n "$_fleet_ci_fd0" ]]; then exec 0<&"$_fleet_ci_fd0" {_fleet_ci_fd0}<&-; fi
   if [[ -n "$_fleet_ci_fd1" ]]; then exec 1>&"$_fleet_ci_fd1" {_fleet_ci_fd1}>&-; fi
   if [[ -n "$_fleet_ci_fd2" ]]; then exec 2>&"$_fleet_ci_fd2" {_fleet_ci_fd2}>&-; fi
   builtin unset -v -- _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2
 fi
-# Track whether FD 2 started closed so Bash 5.3 procsub pipes cannot leave an
-# O_RDONLY pipe attached to FD 2 after compgen / env -0 teardown.
-_fleet_ci_fd2_closed=0
-{ builtin true 9>&2; } || _fleet_ci_fd2_closed=1
 while IFS= builtin read -r _fleet_ci_fn; do
   if [[ -n "$_fleet_ci_fn" ]]; then
     builtin unset -f -- "$_fleet_ci_fn"
@@ -46,6 +60,7 @@ while IFS= builtin read -r _fleet_ci_fn; do
 done < <(builtin compgen -A function || builtin true)
 builtin wait "$!" 2>/dev/null || builtin true
 builtin unset -v -- _fleet_ci_fn
+builtin export -n -- IFS 2>/dev/null || builtin true
 IFS=$' \t\n'
 builtin set -euo pipefail
 _fleet_ci_env_bin=""
@@ -80,11 +95,14 @@ builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST EXECIGNORE BASH_COMP
   XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DESKTOP_SESSION \
   OMARCHY_PATH VISUAL EDITOR BROWSER BIN \
   TMP TEMP CI_TMPDIR CI_WORK BASE_TMPDIR TEST_TMPDIR CLEANUP_DONE EMPTY_IGNORE \
-  SCRIPT_SOURCE INVOKED_SCRIPT SCRIPT_PARENT INVOKED_PARENT \
-  CANON_HOME REPO_DIR tmp_canon _val_out _val_rest \
+  SCRIPT_SOURCE INVOKED_SCRIPT SCRIPT_FILE INVOKED_FILE SCRIPT_PARENT INVOKED_PARENT \
+  SCRIPT_DIR INVOKED_DIR SCRIPT_REPO_PARENT SCRIPT_REPO_DIR \
+  CANON_HOME REPO_DIR tmp_canon _active_norm _test_parent _test_prefix \
   READLINK_BIN PYTHON3_BIN ENV_BIN FIND_BIN MKTEMP_BIN DIRNAME_BIN STAT_BIN \
   BASH_BIN GIT_BIN GITLEAKS_BIN CARGO_BIN RUSTC_BIN \
-  _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed
+  _mk_dir _mk_rc _mk_canon _py_rc \
+  _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed \
+  _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin
 
 # Allowlisted Cargo/Rust scrub: keep only legitimate build/cache/job overrides
 # (matching fleet-ci/run-ci.sh) and strip execution/config-hijack variables
@@ -555,8 +573,9 @@ MKTEMP_BIN="$(resolve_nonshim mktemp)" || die "Required tool not found on PATH: 
 DIRNAME_BIN="$(resolve_nonshim dirname)" || die "Required tool not found on PATH: dirname"
 STAT_BIN="$(resolve_nonshim stat || true)"
 
-# Validate directory paths via Python (trailing-slash, lstat('/sym/.'), newline,
-# writability, and ancestor-symlink safe).
+# Validate directory paths via Python (trailing-slash, lstat('/sym/.'), '..'
+# symlink-traversal, newline, writability, ancestor-symlink, and CPython 120
+# direct-FD-2 safe).
 validate_dir_py() {
   local mode="$1" raw="$2" label="$3"
   "$PYTHON3_BIN" -I -B - "$mode" "$raw" "$label" <<'PY'
@@ -564,30 +583,42 @@ import os
 import stat
 import sys
 
+
+def err_write(msg):
+    try:
+        view = memoryview(msg.encode("utf-8", "replace"))
+        while view:
+            n = os.write(2, view)
+            if n <= 0:
+                break
+            view = view[n:]
+    except OSError:
+        pass
+
+
+def fail(msg):
+    err_write(f"ERROR [ci-local]: {msg}\n")
+    sys.exit(1)
+
+
 mode, raw, label = sys.argv[1], sys.argv[2], sys.argv[3]
 if not raw:
-    sys.stderr.write(f"ERROR [ci-local]: {label} is empty\n")
-    sys.exit(1)
+    fail(f"{label} is empty")
 if "\n" in raw or "\r" in raw:
-    sys.stderr.write(f"ERROR [ci-local]: refusing newline in {label}\n")
-    sys.exit(1)
+    fail(f"refusing newline in {label}")
 
 trimmed = raw.rstrip("/") or "/"
 if trimmed == "/":
-    sys.stderr.write(f"ERROR [ci-local]: refusing root directory as {label}\n")
-    sys.exit(1)
+    fail(f"refusing root directory as {label}")
 
 if mode == "tmpdir":
     if not os.path.isabs(trimmed):
-        sys.stderr.write(f"ERROR [ci-local]: {label} must be an absolute path: {raw}\n")
-        sys.exit(1)
+        fail(f"{label} must be an absolute path: {raw}")
     parts = [p for p in trimmed.split("/") if p]
     if "." in parts:
-        sys.stderr.write(f"ERROR [ci-local]: refusing '.' component in {label}: {raw}\n")
-        sys.exit(1)
+        fail(f"refusing '.' component in {label}: {raw}")
     if ".." in parts:
-        sys.stderr.write(f"ERROR [ci-local]: refusing '..' component in {label}: {raw}\n")
-        sys.exit(1)
+        fail(f"refusing '..' component in {label}: {raw}")
     cur = ""
     st = None
     for part in parts:
@@ -595,77 +626,158 @@ if mode == "tmpdir":
         try:
             st = os.lstat(cur)
         except OSError as exc:
-            sys.stderr.write(f"ERROR [ci-local]: {label} path inaccessible ({cur}): {exc}\n")
-            sys.exit(1)
+            fail(f"{label} path inaccessible ({cur}): {exc}")
         if stat.S_ISLNK(st.st_mode):
-            sys.stderr.write(f"ERROR [ci-local]: refusing symlinked {label} or symlink component: {raw} ({cur})\n")
-            sys.exit(1)
+            fail(f"refusing symlinked {label} or symlink component: {raw} ({cur})")
     if st is None or not stat.S_ISDIR(st.st_mode):
-        sys.stderr.write(f"ERROR [ci-local]: {label} is not a directory: {raw}\n")
-        sys.exit(1)
+        fail(f"{label} is not a directory: {raw}")
     try:
         canon = os.path.realpath(trimmed, strict=True)
     except OSError as exc:
-        sys.stderr.write(f"ERROR [ci-local]: failed to canonicalize {label}: {raw} ({exc})\n")
-        sys.exit(1)
+        fail(f"failed to canonicalize {label}: {raw} ({exc})")
     norm = os.path.normpath(trimmed)
     if "\n" in canon or "\r" in canon:
-        sys.stderr.write(f"ERROR [ci-local]: refusing newline in canonical {label}\n")
-        sys.exit(1)
+        fail(f"refusing newline in canonical {label}")
     if canon != norm or canon == "/":
-        sys.stderr.write(f"ERROR [ci-local]: refusing {label} resolving through symlink or root: {raw} -> {canon}\n")
-        sys.exit(1)
+        fail(f"refusing {label} resolving through symlink or root: {raw} -> {canon}")
     if not os.access(canon, os.R_OK | os.W_OK | os.X_OK):
-        sys.stderr.write(f"ERROR [ci-local]: {label} is not readable/writable/searchable: {raw}\n")
-        sys.exit(1)
+        fail(f"{label} is not readable/writable/searchable: {raw}")
     sys.stdout.write(canon)
 elif mode in ("absdir", "dir"):
     parts = [p for p in trimmed.split("/") if p]
     if mode == "absdir":
         if not os.path.isabs(trimmed):
-            sys.stderr.write(f"ERROR [ci-local]: {label} must be an absolute path: {raw}\n")
-            sys.exit(1)
+            fail(f"{label} must be an absolute path: {raw}")
         if "." in parts:
-            sys.stderr.write(f"ERROR [ci-local]: refusing '.' component in {label}: {raw}\n")
-            sys.exit(1)
+            fail(f"refusing '.' component in {label}: {raw}")
         if ".." in parts:
-            sys.stderr.write(f"ERROR [ci-local]: refusing '..' component in {label}: {raw}\n")
-            sys.exit(1)
+            fail(f"refusing '..' component in {label}: {raw}")
     else:
         if os.path.isabs(trimmed):
             if "." in parts:
-                sys.stderr.write(f"ERROR [ci-local]: refusing '.' component in {label}: {raw}\n")
-                sys.exit(1)
+                fail(f"refusing '.' component in {label}: {raw}")
+            if ".." in parts:
+                fail(f"refusing '..' component in {label}: {raw}")
         elif trimmed != ".":
             check_parts = parts[1:] if parts and parts[0] == "." else parts
             if "." in check_parts:
-                sys.stderr.write(f"ERROR [ci-local]: refusing '.' component in {label}: {raw}\n")
-                sys.exit(1)
+                fail(f"refusing '.' component in {label}: {raw}")
+            seen_non_dotdot = False
+            for part in check_parts:
+                if part == "..":
+                    if seen_non_dotdot:
+                        fail(f"refusing '..' component in {label}: {raw}")
+                else:
+                    seen_non_dotdot = True
     try:
         st = os.lstat(trimmed)
     except OSError as exc:
-        sys.stderr.write(f"ERROR [ci-local]: {label} does not exist: {raw} ({exc})\n")
-        sys.exit(1)
+        fail(f"{label} does not exist: {raw} ({exc})")
     if stat.S_ISLNK(st.st_mode):
-        sys.stderr.write(f"ERROR [ci-local]: refusing symlink {label}: {raw}\n")
-        sys.exit(1)
+        fail(f"refusing symlink {label}: {raw}")
     if not stat.S_ISDIR(st.st_mode):
-        sys.stderr.write(f"ERROR [ci-local]: {label} is not a directory: {raw}\n")
-        sys.exit(1)
+        fail(f"{label} is not a directory: {raw}")
     try:
         canon = os.path.realpath(trimmed, strict=True)
     except OSError as exc:
-        sys.stderr.write(f"ERROR [ci-local]: failed to canonicalize {label}: {raw} ({exc})\n")
-        sys.exit(1)
+        fail(f"failed to canonicalize {label}: {raw} ({exc})")
     if "\n" in canon or "\r" in canon or canon == "/":
-        sys.stderr.write(f"ERROR [ci-local]: refusing invalid canonical {label}\n")
-        sys.exit(1)
+        fail(f"refusing invalid canonical {label}")
     sys.stdout.write(canon)
 else:
-    sys.stderr.write(f"ERROR [ci-local]: unknown validation mode: {mode}\n")
-    sys.exit(1)
+    fail(f"unknown validation mode: {mode}")
 PY
 }
+
+validate_regular_file_py() {
+  local raw="$1" label="$2"
+  "$PYTHON3_BIN" -I -B - "$raw" "$label" <<'PY'
+import os
+import stat
+import sys
+
+
+def err_write(msg):
+    try:
+        view = memoryview(msg.encode("utf-8", "replace"))
+        while view:
+            n = os.write(2, view)
+            if n <= 0:
+                break
+            view = view[n:]
+    except OSError:
+        pass
+
+
+raw, label = sys.argv[1], sys.argv[2]
+
+
+def fail(msg):
+    err_write(f"ERROR [ci-local]: {msg}\n")
+    sys.exit(1)
+
+
+if not raw:
+    fail(f"{label} is empty")
+if "\n" in raw or "\r" in raw:
+    fail(f"refusing newline in {label}")
+if raw.endswith("/"):
+    fail(f"{label} must be an existing regular non-symlink file: {raw}")
+
+parent = os.path.dirname(raw) or "."
+base = os.path.basename(raw)
+if base in ("", ".", ".."):
+    fail(f"refusing unsafe filename in {label}: {raw}")
+
+p_trimmed = parent.rstrip("/") or "/"
+if p_trimmed != "/":
+    p_parts = [p for p in p_trimmed.split("/") if p]
+    if os.path.isabs(p_trimmed):
+        if "." in p_parts:
+            fail(f"refusing '.' component in {label} parent directory: {raw}")
+        if ".." in p_parts:
+            fail(f"refusing '..' component in {label} parent directory: {raw}")
+    elif p_trimmed != ".":
+        check_parts = p_parts[1:] if p_parts and p_parts[0] == "." else p_parts
+        if "." in check_parts:
+            fail(f"refusing '.' component in {label} parent directory: {raw}")
+        seen_non_dotdot = False
+        for part in check_parts:
+            if part == "..":
+                if seen_non_dotdot:
+                    fail(f"refusing '..' component in {label} parent directory: {raw}")
+            else:
+                seen_non_dotdot = True
+    try:
+        pst = os.lstat(p_trimmed)
+    except OSError as exc:
+        fail(f"{label} parent directory inaccessible: {raw} ({exc})")
+    if stat.S_ISLNK(pst.st_mode):
+        fail(f"refusing symlink parent directory for {label}: {raw}")
+    if not stat.S_ISDIR(pst.st_mode):
+        fail(f"{label} parent is not a directory: {raw}")
+
+try:
+    st = os.lstat(raw)
+except OSError as exc:
+    fail(f"{label} must be an existing regular non-symlink file: {raw} ({exc})")
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    fail(f"{label} must be an existing regular non-symlink file: {raw}")
+
+try:
+    canon = os.path.realpath(raw, strict=True)
+except OSError as exc:
+    fail(f"failed to canonicalize {label}: {raw} ({exc})")
+if "\n" in canon or "\r" in canon:
+    fail(f"refusing newline in canonical {label}")
+sys.stdout.write(canon)
+PY
+}
+
+CANON_HOME=""
+_py_rc=0
+CANON_HOME="$(validate_dir_py absdir "${HOME:-}" "HOME")" || _py_rc=$?
+(( _py_rc == 0 )) || exit "$_py_rc"
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
 [[ -n "$SCRIPT_SOURCE" \
@@ -674,7 +786,13 @@ SCRIPT_SOURCE="${BASH_SOURCE[0]:-}"
   && "$SCRIPT_SOURCE" != */ \
   && -f "$SCRIPT_SOURCE" \
   && ! -L "$SCRIPT_SOURCE" ]] || die "Refusing missing or symlinked script path: $SCRIPT_SOURCE"
+_py_rc=0
+SCRIPT_FILE="$(validate_regular_file_py "$SCRIPT_SOURCE" "script path")" || _py_rc=$?
+(( _py_rc == 0 )) || exit "$_py_rc"
 SCRIPT_PARENT="$("$DIRNAME_BIN" -- "$SCRIPT_SOURCE")"
+_py_rc=0
+SCRIPT_DIR="$(validate_dir_py dir "$SCRIPT_PARENT" "script directory")" || _py_rc=$?
+(( _py_rc == 0 )) || exit "$_py_rc"
 
 # Bash 5.3's BASHOPTS=bash_source_fullpath pre-dereferences BASH_SOURCE[0]
 # before line 1 executes, whereas $0 retains the un-dereferenced invoked path.
@@ -685,161 +803,59 @@ INVOKED_SCRIPT="${0:-}"
   && "$INVOKED_SCRIPT" != */ \
   && -f "$INVOKED_SCRIPT" \
   && ! -L "$INVOKED_SCRIPT" ]] || die "Refusing missing or symlinked invoked script path: $INVOKED_SCRIPT"
+_py_rc=0
+INVOKED_FILE="$(validate_regular_file_py "$INVOKED_SCRIPT" "invoked script path")" || _py_rc=$?
+(( _py_rc == 0 )) || exit "$_py_rc"
 INVOKED_PARENT="$("$DIRNAME_BIN" -- "$INVOKED_SCRIPT")"
+_py_rc=0
+INVOKED_DIR="$(validate_dir_py dir "$INVOKED_PARENT" "invoked script directory")" || _py_rc=$?
+(( _py_rc == 0 )) || exit "$_py_rc"
+[[ "$INVOKED_DIR" == "$SCRIPT_DIR" && "$INVOKED_FILE" == "$SCRIPT_FILE" ]] \
+  || die "Invoked script ($INVOKED_FILE / $INVOKED_DIR) does not match script ($SCRIPT_FILE / $SCRIPT_DIR)"
 
-# Validate HOME, script dir, invoked dir ($0), repo dir, recursion guard, and
-# optional TMPDIR in one zero-procsub python3 -I -B call.
-CANON_HOME=""
+SCRIPT_REPO_PARENT="$("$DIRNAME_BIN" -- "$SCRIPT_DIR")"
+_py_rc=0
+SCRIPT_REPO_DIR="$(validate_dir_py dir "$SCRIPT_REPO_PARENT" "script repository directory")" || _py_rc=$?
+(( _py_rc == 0 )) || exit "$_py_rc"
+
 REPO_DIR=""
-tmp_canon=""
-_val_out="$("$PYTHON3_BIN" -I -B - "${HOME:-}" "$SCRIPT_PARENT" "$INVOKED_PARENT" "${FLEET_CI_REPO_DIR:-}" "${_NAARCHY_CI_ACTIVE_REPO:-}" "${TMPDIR:-}" <<'PY'
-import os
-import stat
-import sys
+if [[ -n "${FLEET_CI_REPO_DIR:-}" ]]; then
+  _py_rc=0
+  REPO_DIR="$(validate_dir_py dir "$FLEET_CI_REPO_DIR" "FLEET_CI_REPO_DIR")" || _py_rc=$?
+  (( _py_rc == 0 )) || exit "$_py_rc"
+else
+  REPO_DIR="$SCRIPT_REPO_DIR"
+fi
 
-def validate_dir(mode, raw, label):
-    if not raw:
-        sys.stderr.write(f"ERROR [ci-local]: {label} is empty\n")
-        sys.exit(1)
-    if "\n" in raw or "\r" in raw:
-        sys.stderr.write(f"ERROR [ci-local]: refusing newline in {label}\n")
-        sys.exit(1)
-
-    trimmed = raw.rstrip("/") or "/"
-    if trimmed == "/":
-        sys.stderr.write(f"ERROR [ci-local]: refusing root directory as {label}\n")
-        sys.exit(1)
-
-    if mode == "tmpdir":
-        if not os.path.isabs(trimmed):
-            sys.stderr.write(f"ERROR [ci-local]: {label} must be an absolute path: {raw}\n")
-            sys.exit(1)
-        parts = [p for p in trimmed.split("/") if p]
-        if "." in parts:
-            sys.stderr.write(f"ERROR [ci-local]: refusing '.' component in {label}: {raw}\n")
-            sys.exit(1)
-        if ".." in parts:
-            sys.stderr.write(f"ERROR [ci-local]: refusing '..' component in {label}: {raw}\n")
-            sys.exit(1)
-        cur = ""
-        st = None
-        for part in parts:
-            cur = f"{cur}/{part}"
-            try:
-                st = os.lstat(cur)
-            except OSError as exc:
-                sys.stderr.write(f"ERROR [ci-local]: {label} path inaccessible ({cur}): {exc}\n")
-                sys.exit(1)
-            if stat.S_ISLNK(st.st_mode):
-                sys.stderr.write(f"ERROR [ci-local]: refusing symlinked {label} or symlink component: {raw} ({cur})\n")
-                sys.exit(1)
-        if st is None or not stat.S_ISDIR(st.st_mode):
-            sys.stderr.write(f"ERROR [ci-local]: {label} is not a directory: {raw}\n")
-            sys.exit(1)
-        try:
-            canon = os.path.realpath(trimmed, strict=True)
-        except OSError as exc:
-            sys.stderr.write(f"ERROR [ci-local]: failed to canonicalize {label}: {raw} ({exc})\n")
-            sys.exit(1)
-        norm = os.path.normpath(trimmed)
-        if "\n" in canon or "\r" in canon:
-            sys.stderr.write(f"ERROR [ci-local]: refusing newline in canonical {label}\n")
-            sys.exit(1)
-        if canon != norm or canon == "/":
-            sys.stderr.write(f"ERROR [ci-local]: refusing {label} resolving through symlink or root: {raw} -> {canon}\n")
-            sys.exit(1)
-        if not os.access(canon, os.R_OK | os.W_OK | os.X_OK):
-            sys.stderr.write(f"ERROR [ci-local]: {label} is not readable/writable/searchable: {raw}\n")
-            sys.exit(1)
-        return canon
-
-    parts = [p for p in trimmed.split("/") if p]
-    if mode == "absdir":
-        if not os.path.isabs(trimmed):
-            sys.stderr.write(f"ERROR [ci-local]: {label} must be an absolute path: {raw}\n")
-            sys.exit(1)
-        if "." in parts:
-            sys.stderr.write(f"ERROR [ci-local]: refusing '.' component in {label}: {raw}\n")
-            sys.exit(1)
-        if ".." in parts:
-            sys.stderr.write(f"ERROR [ci-local]: refusing '..' component in {label}: {raw}\n")
-            sys.exit(1)
-    else:
-        if os.path.isabs(trimmed):
-            if "." in parts:
-                sys.stderr.write(f"ERROR [ci-local]: refusing '.' component in {label}: {raw}\n")
-                sys.exit(1)
-        elif trimmed != ".":
-            check_parts = parts[1:] if parts and parts[0] == "." else parts
-            if "." in check_parts:
-                sys.stderr.write(f"ERROR [ci-local]: refusing '.' component in {label}: {raw}\n")
-                sys.exit(1)
-    try:
-        st = os.lstat(trimmed)
-    except OSError as exc:
-        sys.stderr.write(f"ERROR [ci-local]: {label} does not exist: {raw} ({exc})\n")
-        sys.exit(1)
-    if stat.S_ISLNK(st.st_mode):
-        sys.stderr.write(f"ERROR [ci-local]: refusing symlink {label}: {raw}\n")
-        sys.exit(1)
-    if not stat.S_ISDIR(st.st_mode):
-        sys.stderr.write(f"ERROR [ci-local]: {label} is not a directory: {raw}\n")
-        sys.exit(1)
-    try:
-        canon = os.path.realpath(trimmed, strict=True)
-    except OSError as exc:
-        sys.stderr.write(f"ERROR [ci-local]: failed to canonicalize {label}: {raw} ({exc})\n")
-        sys.exit(1)
-    if "\n" in canon or "\r" in canon or canon == "/":
-        sys.stderr.write(f"ERROR [ci-local]: refusing invalid canonical {label}\n")
-        sys.exit(1)
-    return canon
-
-home_raw, script_parent, invoked_parent, fleet_repo, active_repo, tmp_raw = sys.argv[1:7]
-canon_home = validate_dir("absdir", home_raw, "HOME")
-script_dir = validate_dir("dir", script_parent, "script directory")
-invoked_dir = validate_dir("dir", invoked_parent, "invoked script directory")
-if invoked_dir != script_dir:
-    sys.stderr.write(f"ERROR [ci-local]: Invoked script directory ({invoked_dir}) does not match script directory ({script_dir})\n")
-    sys.exit(1)
-script_repo_dir = validate_dir("dir", os.path.dirname(script_dir), "script repository directory")
-repo_dir = validate_dir("dir", fleet_repo, "FLEET_CI_REPO_DIR") if fleet_repo else script_repo_dir
-
-if active_repo:
-    active_norm = os.path.normpath(active_repo.rstrip("/") or "/")
-    if active_norm == repo_dir:
-        sys.stderr.write(f"ERROR [ci-local]: Refusing nested recursive invocation on {repo_dir}\n")
-        sys.exit(1)
-
-canon_tmp = ""
-if tmp_raw:
-    canon_tmp = validate_dir("tmpdir", tmp_raw, "TMPDIR")
-    if canon_tmp == repo_dir or canon_tmp.startswith(repo_dir + "/"):
-        sys.stderr.write(f"ERROR [ci-local]: Refusing TMPDIR inside repository directory: {canon_tmp} (repo: {repo_dir})\n")
-        sys.exit(1)
-
-sys.stdout.write(f"{canon_home}\n{repo_dir}\n{canon_tmp}\nEND\n")
-PY
-)"
-_val_rest="$_val_out"
-[[ "$_val_rest" == *$'\n'* ]] || die "Unexpected startup path validation output"
-CANON_HOME="${_val_rest%%$'\n'*}"
-_val_rest="${_val_rest#*$'\n'}"
-[[ "$_val_rest" == *$'\n'* ]] || die "Unexpected startup path validation output"
-REPO_DIR="${_val_rest%%$'\n'*}"
-_val_rest="${_val_rest#*$'\n'}"
-[[ "$_val_rest" == *$'\n'* ]] || die "Unexpected startup path validation output"
-tmp_canon="${_val_rest%%$'\n'*}"
-_val_rest="${_val_rest#*$'\n'}"
-[[ "$_val_rest" == "END" && "$CANON_HOME" == /* && "$REPO_DIR" == /* && ( -z "$tmp_canon" || "$tmp_canon" == /* ) ]] \
-  || die "Unexpected startup path validation output"
-builtin unset -v -- _val_out _val_rest
+if [[ -n "${_NAARCHY_CI_ACTIVE_REPO:-}" ]]; then
+  _active_norm="$_NAARCHY_CI_ACTIVE_REPO"
+  while [[ "$_active_norm" == *"//"* ]]; do
+    _active_norm="${_active_norm//\/\//\/}"
+  done
+  while [[ "$_active_norm" != "/" && "$_active_norm" == */ ]]; do
+    _active_norm="${_active_norm%/}"
+  done
+  if [[ "$_active_norm" == "$REPO_DIR" ]]; then
+    die "Refusing nested recursive invocation on $REPO_DIR"
+  fi
+  builtin unset -v -- _active_norm
+fi
 export _NAARCHY_CI_ACTIVE_REPO="$REPO_DIR"
 
 # Validate caller TMPDIR BEFORE changing directory. Fail closed on invalid,
 # symlinked, ancestor-symlinked, relative, '..', '/', unwritable, or in-repo TMPDIR.
 # Adopt caller TMPDIR directly (never deleting it on exit) only when disk-backed
 # inside canonical $HOME; otherwise upgrade cleanly to a private 0700 dir under $CANON_HOME/.cache.
+tmp_canon=""
+if [[ -n "${TMPDIR:-}" ]]; then
+  _py_rc=0
+  tmp_canon="$(validate_dir_py tmpdir "$TMPDIR" "TMPDIR")" || _py_rc=$?
+  (( _py_rc == 0 )) || exit "$_py_rc"
+  if [[ "$tmp_canon" == "$REPO_DIR" || "$tmp_canon" == "$REPO_DIR/"* ]]; then
+    die "Refusing TMPDIR inside repository directory: $tmp_canon (repo: $REPO_DIR)"
+  fi
+fi
+
 use_caller_tmp=0
 cache_canon=""
 if [[ -n "$tmp_canon" ]]; then
@@ -862,15 +878,37 @@ if (( use_caller_tmp == 0 )); then
     die "Cache path exists and is not a directory: $cache_dir"
   fi
   mkdir -p -- "$cache_dir"
-  cache_canon="$(validate_dir_py tmpdir "$cache_dir" "cache directory")"
+  _py_rc=0
+  cache_canon="$(validate_dir_py tmpdir "$cache_dir" "cache directory")" || _py_rc=$?
+  (( _py_rc == 0 )) || exit "$_py_rc"
   if [[ "$cache_canon" == "$REPO_DIR" || "$cache_canon" == "$REPO_DIR/"* ]]; then
     die "Refusing cache directory inside repository directory: $cache_canon"
   fi
   old_umask="$(umask)"
   umask 077
-  CI_TMPDIR="$("$MKTEMP_BIN" -d -- "$cache_canon/naarchy-ci.XXXXXX")"
+  _mk_rc=0
+  _mk_dir="$("$MKTEMP_BIN" -d -- "$cache_canon/naarchy-ci.XXXXXX")" || _mk_rc=$?
   umask "$old_umask"
-  [[ -d "$CI_TMPDIR" && ! -L "$CI_TMPDIR" ]] || die "Failed to create private temporary directory"
+  if (( _mk_rc != 0 )) \
+    || [[ -z "$_mk_dir" \
+    || "$_mk_dir" == *$'\n'* \
+    || "$_mk_dir" == *$'\r'* \
+    || "$_mk_dir" != "$cache_canon/naarchy-ci."?* \
+    || "${_mk_dir#"$cache_canon/"}" == */* \
+    || "$_mk_dir" == "/" \
+    || ! -d "$_mk_dir" \
+    || -L "$_mk_dir" ]]; then
+    die "Failed to create private temporary directory"
+  fi
+  _py_rc=0
+  _mk_canon="$(validate_dir_py tmpdir "$_mk_dir" "temporary directory")" || _py_rc=$?
+  (( _py_rc == 0 )) || exit "$_py_rc"
+  [[ "$_mk_canon" == "$_mk_dir" ]] || die "Failed to validate private temporary directory: $_mk_dir"
+  if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* || "$REPO_DIR" == "$_mk_dir/"* ]]; then
+    die "Refusing TMPDIR overlapping repository directory: $_mk_dir (repo: $REPO_DIR)"
+  fi
+  CI_TMPDIR="$_mk_dir"
+  builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc
   BASE_TMPDIR="$CI_TMPDIR"
 fi
 if [[ "$BASE_TMPDIR" == "$REPO_DIR" || "$BASE_TMPDIR" == "$REPO_DIR/"* ]]; then
@@ -879,11 +917,36 @@ fi
 
 old_umask="$(umask)"
 umask 077
-CI_WORK="$("$MKTEMP_BIN" -d -- "$BASE_TMPDIR/naarchy-work.XXXXXX")"
-[[ -d "$CI_WORK" && ! -L "$CI_WORK" ]] || die "Failed to create private CI work directory"
-if [[ "$CI_WORK" == "$REPO_DIR" || "$CI_WORK" == "$REPO_DIR/"* ]]; then
-  die "Refusing CI work directory inside repository directory: $CI_WORK (repo: $REPO_DIR)"
+_mk_rc=0
+_mk_dir="$("$MKTEMP_BIN" -d -- "$BASE_TMPDIR/naarchy-work.XXXXXX")" || _mk_rc=$?
+if (( _mk_rc != 0 )) \
+  || [[ -z "$_mk_dir" \
+  || "$_mk_dir" == *$'\n'* \
+  || "$_mk_dir" == *$'\r'* \
+  || "$_mk_dir" != "$BASE_TMPDIR/naarchy-work."?* \
+  || "${_mk_dir#"$BASE_TMPDIR/"}" == */* \
+  || "$_mk_dir" == "/" \
+  || ! -d "$_mk_dir" \
+  || -L "$_mk_dir" ]]; then
+  umask "$old_umask"
+  die "Failed to create private CI work directory"
 fi
+_py_rc=0
+_mk_canon="$(validate_dir_py tmpdir "$_mk_dir" "CI work directory")" || _py_rc=$?
+if (( _py_rc != 0 )); then
+  umask "$old_umask"
+  exit "$_py_rc"
+fi
+if [[ "$_mk_canon" != "$_mk_dir" ]]; then
+  umask "$old_umask"
+  die "Failed to validate private CI work directory: $_mk_dir"
+fi
+if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* || "$REPO_DIR" == "$_mk_dir/"* ]]; then
+  umask "$old_umask"
+  die "Refusing CI work directory overlapping repository directory: $_mk_dir (repo: $REPO_DIR)"
+fi
+CI_WORK="$_mk_dir"
+builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc
 mkdir -p -m 700 -- \
   "$CI_WORK/tmp" \
   "$CI_WORK/wt-scan" \
@@ -894,6 +957,7 @@ mkdir -p -m 700 -- \
 EMPTY_IGNORE="$CI_WORK/empty.gitleaksignore"
 : > "$EMPTY_IGNORE"
 chmod 600 -- "$EMPTY_IGNORE"
+umask "$old_umask"
 
 # Keep Unix-domain socket paths in src/ipc.rs unit tests well under Linux's
 # 108-byte SUN_LEN limit. Prefer a fresh private subdir under a short validated
@@ -909,7 +973,9 @@ elif (( use_caller_tmp == 1 )) && (( $(byte_len "$CANON_HOME") + 17 <= 32 )); th
   if [[ "$short_cache" != "$REPO_DIR" && "$short_cache" != "$REPO_DIR/"* && ! -L "$short_cache" ]]; then
     if [[ ! -e "$short_cache" || -d "$short_cache" ]]; then
       mkdir -p -- "$short_cache"
-      short_cache_canon="$(validate_dir_py tmpdir "$short_cache" "cache directory")"
+      _py_rc=0
+      short_cache_canon="$(validate_dir_py tmpdir "$short_cache" "cache directory")" || _py_rc=$?
+      (( _py_rc == 0 )) || exit "$_py_rc"
       if [[ "$short_cache_canon" != "$REPO_DIR" && "$short_cache_canon" != "$REPO_DIR/"* ]]; then
         short_parent="$short_cache_canon"
       fi
@@ -917,19 +983,58 @@ elif (( use_caller_tmp == 1 )) && (( $(byte_len "$CANON_HOME") + 17 <= 32 )); th
   fi
 fi
 
+_test_parent=""
+_test_prefix=""
 if [[ -n "$short_parent" ]]; then
-  TEST_TMPDIR="$("$MKTEMP_BIN" -d -- "$short_parent/na.XXXXXX")"
+  _test_parent="$short_parent"
+  _test_prefix="na."
 else
-  sys_tmp_canon="$(validate_dir_py tmpdir "/tmp" "/tmp")"
+  _py_rc=0
+  sys_tmp_canon="$(validate_dir_py tmpdir "/tmp" "/tmp")" || _py_rc=$?
+  (( _py_rc == 0 )) || exit "$_py_rc"
   if [[ "$sys_tmp_canon" == "$REPO_DIR" || "$sys_tmp_canon" == "$REPO_DIR/"* ]]; then
     die "Refusing TEST_TMPDIR inside repository directory: $sys_tmp_canon"
   fi
-  TEST_TMPDIR="$("$MKTEMP_BIN" -d -- "$sys_tmp_canon/na-t.XXXXXX")"
+  _test_parent="$sys_tmp_canon"
+  _test_prefix="na-t."
 fi
-[[ -d "$TEST_TMPDIR" && ! -L "$TEST_TMPDIR" ]] || die "Failed to create private test temporary directory"
-if [[ "$TEST_TMPDIR" == "$REPO_DIR" || "$TEST_TMPDIR" == "$REPO_DIR/"* ]]; then
-  die "Refusing TEST_TMPDIR inside repository directory: $TEST_TMPDIR"
+
+old_umask="$(umask)"
+umask 077
+_mk_rc=0
+_mk_dir="$("$MKTEMP_BIN" -d -- "$_test_parent/${_test_prefix}XXXXXX")" || _mk_rc=$?
+if (( _mk_rc != 0 )) \
+  || [[ -z "$_mk_dir" \
+  || "$_mk_dir" == *$'\n'* \
+  || "$_mk_dir" == *$'\r'* \
+  || "$_mk_dir" != "$_test_parent/${_test_prefix}"?* \
+  || "${_mk_dir#"$_test_parent/"}" == */* \
+  || "$_mk_dir" == "/" \
+  || ! -d "$_mk_dir" \
+  || -L "$_mk_dir" ]]; then
+  umask "$old_umask"
+  die "Failed to create private test temporary directory"
 fi
+if (( $(byte_len "$_mk_dir") > 32 )); then
+  umask "$old_umask"
+  die "Refusing overlong private test temporary directory: $_mk_dir"
+fi
+_py_rc=0
+_mk_canon="$(validate_dir_py tmpdir "$_mk_dir" "test temporary directory")" || _py_rc=$?
+if (( _py_rc != 0 )); then
+  umask "$old_umask"
+  exit "$_py_rc"
+fi
+if [[ "$_mk_canon" != "$_mk_dir" ]]; then
+  umask "$old_umask"
+  die "Failed to validate private test temporary directory: $_mk_dir"
+fi
+if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* || "$REPO_DIR" == "$_mk_dir/"* ]]; then
+  umask "$old_umask"
+  die "Refusing TEST_TMPDIR overlapping repository directory: $_mk_dir (repo: $REPO_DIR)"
+fi
+TEST_TMPDIR="$_mk_dir"
+builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc _test_parent _test_prefix
 mkdir -p -m 700 -- "$TEST_TMPDIR/rt"
 umask "$old_umask"
 
@@ -968,13 +1073,10 @@ detect_git_repo() {
     [[ ! -L "$REPO_DIR/.git" ]] || die "Refusing symlinked .git in repository root: $REPO_DIR/.git"
     [[ -d "$REPO_DIR/.git" || -f "$REPO_DIR/.git" ]] || die "Refusing non-regular/non-directory .git in repository root: $REPO_DIR/.git"
     GIT_BIN="$(resolve_nonshim git)" || die "Repository contains .git but git is not found on PATH"
-    local git_top canon_top
+    local git_top canon_top _py_rc=0
     git_top="$("$GIT_BIN" rev-parse --show-toplevel)" || die "Failed to inspect git repository at $REPO_DIR"
-    if [[ "$git_top" == "$REPO_DIR" ]]; then
-      canon_top="$REPO_DIR"
-    else
-      canon_top="$(validate_dir_py dir "$git_top" "git toplevel")"
-    fi
+    canon_top="$(validate_dir_py dir "$git_top" "git toplevel")" || _py_rc=$?
+    (( _py_rc == 0 )) || return "$_py_rc"
     [[ "$canon_top" == "$REPO_DIR" ]] || die "git toplevel ($canon_top) does not match repository root ($REPO_DIR)"
     IN_GIT_REPO=1
   fi
@@ -991,7 +1093,8 @@ check_no_gitleaks_overrides() {
   local nested_file="$CI_WORK/gitleaks-overrides.nul"
   "$FIND_BIN" . \
     \( -type d \( -name '.git' -o -path './target' -o -path './launch/video/node_modules' -o -path './launch/artifacts' \) -prune \) \
-    -o \( -name '.gitleaks.toml' -o -name '.gitleaksignore' \) -print0 > "$nested_file"
+    -o \( -name '.gitleaks.toml' -o -name '.gitleaksignore' \) -print0 > "$nested_file" \
+    || die "find failed while checking gitleaks overrides"
   if [[ -s "$nested_file" ]]; then
     printf 'ERROR [ci-local]: Unexpected gitleaks override file in repository:\n' >&2 || true
     local _ov=""
@@ -1041,9 +1144,26 @@ import shutil
 import stat
 import sys
 
-if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NONBLOCK")):
-    sys.stderr.write("ERROR [ci-local]: os.O_NOFOLLOW/O_DIRECTORY/O_NONBLOCK are required for safe secret-scan staging\n")
+
+def err_write(msg):
+    try:
+        view = memoryview(msg.encode("utf-8", "replace"))
+        while view:
+            n = os.write(2, view)
+            if n <= 0:
+                break
+            view = view[n:]
+    except OSError:
+        pass
+
+
+def fail(msg):
+    err_write(f"ERROR [ci-local]: {msg}\n")
     sys.exit(1)
+
+
+if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NONBLOCK")):
+    fail("os.O_NOFOLLOW/O_DIRECTORY/O_NONBLOCK are required for safe secret-scan staging")
 
 mode, repo_dir, scan_dir, tracked_path, untracked_path = sys.argv[1:6]
 repo_prefix = repo_dir + os.sep
@@ -1056,8 +1176,11 @@ override_names = {".gitleaks.toml", ".gitleaksignore"}
 def read_nul_paths(path):
     if not path:
         return []
-    with open(path, "rb") as f:
-        raw = f.read()
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as exc:
+        fail(f"failed to read secret-scan path list ({path}): {exc}")
     out = []
     for item in raw.split(b"\0"):
         if not item:
@@ -1066,8 +1189,7 @@ def read_nul_paths(path):
         if rel.startswith("./"):
             rel = rel[2:]
         if not rel:
-            sys.stderr.write("ERROR [ci-local]: refusing empty relative path during secret scan\n")
-            sys.exit(1)
+            fail("refusing empty relative path during secret scan")
         out.append(rel)
     return out
 
@@ -1089,15 +1211,12 @@ dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "
 
 def stage_one(root_fd, scan_root_fd, rel):
     if not rel or rel.startswith("/") or rel == ".":
-        sys.stderr.write(f"ERROR [ci-local]: refusing unsafe relative path during secret scan: {rel}\n")
-        sys.exit(1)
+        fail(f"refusing unsafe relative path during secret scan: {rel}")
     parts = rel.split("/")
     if any(p in ("", ".", "..") for p in parts):
-        sys.stderr.write(f"ERROR [ci-local]: refusing unsafe path component during secret scan: {rel}\n")
-        sys.exit(1)
+        fail(f"refusing unsafe path component during secret scan: {rel}")
     if any(p in override_names for p in parts):
-        sys.stderr.write(f"ERROR [ci-local]: refusing gitleaks override file during secret scan: {rel}\n")
-        sys.exit(1)
+        fail(f"refusing gitleaks override file during secret scan: {rel}")
 
     cur_fd = root_fd
     dst_cur_fd = scan_root_fd
@@ -1108,10 +1227,7 @@ def stage_one(root_fd, scan_root_fd, rel):
             try:
                 next_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
             except OSError as exc:
-                sys.stderr.write(
-                    f"ERROR [ci-local]: refusing unsafe or symlinked directory component '{comp}' in {rel}: {exc}\n"
-                )
-                sys.exit(1)
+                fail(f"refusing unsafe or symlinked directory component '{comp}' in {rel}: {exc}")
             if cur_fd != root_fd:
                 os.close(cur_fd)
             cur_fd = next_fd
@@ -1119,52 +1235,53 @@ def stage_one(root_fd, scan_root_fd, rel):
         try:
             leaf_fd = os.open(parts[-1], leaf_flags, dir_fd=cur_fd)
         except OSError as exc:
-            sys.stderr.write(
-                f"ERROR [ci-local]: refusing symlink or unreadable file during secret scan: {rel} ({exc})\n"
-            )
-            sys.exit(1)
+            fail(f"refusing symlink or unreadable file during secret scan: {rel} ({exc})")
 
-        st_fd = os.fstat(leaf_fd)
+        try:
+            st_fd = os.fstat(leaf_fd)
+        except OSError as exc:
+            fail(f"failed to stat opened file during secret scan: {rel} ({exc})")
         if not stat.S_ISREG(st_fd.st_mode):
-            sys.stderr.write(f"ERROR [ci-local]: refusing non-regular file during secret scan: {rel}\n")
-            sys.exit(1)
+            fail(f"refusing non-regular file during secret scan: {rel}")
 
         full = os.path.join(repo_dir, *parts)
         try:
             canon = os.path.realpath(full, strict=True)
             st_canon = os.lstat(canon)
         except OSError as exc:
-            sys.stderr.write(
-                f"ERROR [ci-local]: failed to canonicalize file during secret scan: {rel} ({exc})\n"
-            )
-            sys.exit(1)
+            fail(f"failed to canonicalize file during secret scan: {rel} ({exc})")
         if canon != os.path.normpath(full) or not canon.startswith(repo_prefix):
-            sys.stderr.write(
-                f"ERROR [ci-local]: refusing file resolving outside repo or via symlink: {rel} -> {canon}\n"
-            )
-            sys.exit(1)
+            fail(f"refusing file resolving outside repo or via symlink: {rel} -> {canon}")
         if (st_fd.st_dev, st_fd.st_ino) != (st_canon.st_dev, st_canon.st_ino):
-            sys.stderr.write(
-                f"ERROR [ci-local]: refusing file whose inode changed during secret scan: {rel}\n"
-            )
-            sys.exit(1)
+            fail(f"refusing file whose inode changed during secret scan: {rel}")
 
         for comp in parts[:-1]:
             try:
                 os.mkdir(comp, 0o700, dir_fd=dst_cur_fd)
             except FileExistsError:
                 pass
-            next_dst_fd = os.open(comp, dir_flags, dir_fd=dst_cur_fd)
+            except OSError as exc:
+                fail(f"failed to create staging directory '{comp}' for {rel}: {exc}")
+            try:
+                next_dst_fd = os.open(comp, dir_flags, dir_fd=dst_cur_fd)
+            except OSError as exc:
+                fail(f"failed to open staging directory '{comp}' for {rel}: {exc}")
             if dst_cur_fd != scan_root_fd:
                 os.close(dst_cur_fd)
             dst_cur_fd = next_dst_fd
 
-        dst_fd = os.open(parts[-1], dst_flags, 0o600, dir_fd=dst_cur_fd)
-        with os.fdopen(leaf_fd, "rb", closefd=True) as src:
-            leaf_fd = -1
-            with os.fdopen(dst_fd, "wb", closefd=True) as dst:
-                dst_fd = -1
-                shutil.copyfileobj(src, dst, length=1024 * 1024)
+        try:
+            dst_fd = os.open(parts[-1], dst_flags, 0o600, dir_fd=dst_cur_fd)
+        except OSError as exc:
+            fail(f"failed to create staged file for secret scan: {rel} ({exc})")
+        try:
+            with os.fdopen(leaf_fd, "rb", closefd=True) as src:
+                leaf_fd = -1
+                with os.fdopen(dst_fd, "wb", closefd=True) as dst:
+                    dst_fd = -1
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+        except OSError as exc:
+            fail(f"failed to copy file during secret scan: {rel} ({exc})")
         return True
     finally:
         if dst_fd >= 0:
@@ -1177,9 +1294,17 @@ def stage_one(root_fd, scan_root_fd, rel):
             os.close(cur_fd)
 
 
-root_fd = os.open(repo_dir, dir_flags)
-scan_root_fd = os.open(scan_dir, dir_flags)
+root_fd = -1
+scan_root_fd = -1
 try:
+    try:
+        root_fd = os.open(repo_dir, dir_flags)
+    except OSError as exc:
+        fail(f"failed to open repository root for secret scan ({repo_dir}): {exc}")
+    try:
+        scan_root_fd = os.open(scan_dir, dir_flags)
+    except OSError as exc:
+        fail(f"failed to open staging root for secret scan ({scan_dir}): {exc}")
     seen = set()
     copied = 0
 
@@ -1203,14 +1328,17 @@ try:
         if stage_one(root_fd, scan_root_fd, rel):
             copied += 1
 finally:
-    os.close(scan_root_fd)
-    os.close(root_fd)
+    if scan_root_fd >= 0:
+        os.close(scan_root_fd)
+    if root_fd >= 0:
+        os.close(root_fd)
 
 sys.stdout.write(str(copied))
 PY
 }
 
 run_gitleaks_git() {
+  [[ -n "$GIT_BIN" && "$GIT_BIN" == /*/* ]] || die "Invalid GIT_BIN path: $GIT_BIN"
   local git_dir="${GIT_BIN%/*}"
   "$ENV_BIN" -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
     PATH="${git_dir}${PATH:+:$PATH}" \
@@ -1256,10 +1384,14 @@ run_gitleaks_scan() {
     "$GIT_BIN" ls-files -z --others --exclude-standard > "$wt_untracked" || die "git ls-files -z --others failed while enumerating untracked files"
     "$FIND_BIN" . \
       \( -type d \( -name '.git' -o -path './target' -o -path './launch/video/node_modules' -o -path './launch/artifacts' \) -prune \) \
-      -o \( ! -type d ! -type f ! -type l \) -print0 >> "$wt_untracked"
+      -o \( ! -type d ! -type f ! -type l \) -print0 >> "$wt_untracked" \
+      || die "find failed while enumerating special working-tree files"
 
     if [[ -s "$wt_tracked" || -s "$wt_untracked" ]]; then
-      copied="$(copy_for_scan_batch git "$wt_tracked" "$wt_untracked")"
+      local _py_rc=0
+      copied="$(copy_for_scan_batch git "$wt_tracked" "$wt_untracked")" || _py_rc=$?
+      (( _py_rc == 0 )) || return "$_py_rc"
+      [[ "$copied" =~ ^[0-9]+$ ]] || die "Invalid copied file count from copy_for_scan_batch: '$copied'"
     else
       copied=0
     fi
@@ -1274,9 +1406,13 @@ run_gitleaks_scan() {
     local nongit_files="$CI_WORK/nongit-files.nul"
     "$FIND_BIN" . \
       \( -type d \( -name '.git' -o -path './target' -o -path './launch/video/node_modules' -o -path './launch/artifacts' \) -prune \) \
-      -o \( ! -type d \) -print0 > "$nongit_files"
+      -o \( ! -type d \) -print0 > "$nongit_files" \
+      || die "find failed while enumerating non-git files"
 
-    copied="$(copy_for_scan_batch nongit "" "$nongit_files")"
+    local _py_rc=0
+    copied="$(copy_for_scan_batch nongit "" "$nongit_files")" || _py_rc=$?
+    (( _py_rc == 0 )) || return "$_py_rc"
+    [[ "$copied" =~ ^[0-9]+$ ]] || die "Invalid copied file count from copy_for_scan_batch: '$copied'"
     (( copied > 0 )) || die "No files found to scan in non-git directory $REPO_DIR"
     printf 'Scanning %d non-git file(s) with gitleaks dir...\n' "$copied"
     run_gitleaks_dir -- "$CI_WORK/wt-scan"
